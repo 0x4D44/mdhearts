@@ -283,34 +283,32 @@ impl Sim {
         let mut awarded = self.taken_points();
         if let Some(shooter) = (0..4).find(|&s| self.penalty[s] == 26) {
             let jd = |s: usize| {
-                if self.rules.jack_of_diamonds && self.jd_taker as usize == s { -10 } else { 0 }
+                if self.rules.jack_of_diamonds && self.jd_taker as usize == s {
+                    -10
+                } else {
+                    0
+                }
             };
             for (s, a) in awarded.iter_mut().enumerate() {
                 *a = match self.rules.moon {
                     MoonScoring::AddToOthers => {
-                        if s == shooter { jd(s) } else { 26 + jd(s) }
+                        if s == shooter {
+                            jd(s)
+                        } else {
+                            26 + jd(s)
+                        }
                     }
                     MoonScoring::SubtractFromShooter => {
-                        if s == shooter { -26 + jd(s) } else { jd(s) }
+                        if s == shooter {
+                            -26 + jd(s)
+                        } else {
+                            jd(s)
+                        }
                     }
                 };
             }
         }
         awarded
-    }
-
-    /// Seat that has taken every penalty point so far, if exactly one seat has any.
-    pub fn sole_point_taker(&self) -> Option<usize> {
-        let mut who = None;
-        for s in 0..4 {
-            if self.penalty[s] > 0 {
-                if who.is_some() {
-                    return None;
-                }
-                who = Some(s);
-            }
-        }
-        who
     }
 }
 
@@ -350,7 +348,11 @@ mod tests {
     fn matches_core_engine() {
         let variants = [
             Rules::default(),
-            Rules { queen_breaks_hearts: true, jack_of_diamonds: true, ..Rules::default() },
+            Rules {
+                queen_breaks_hearts: true,
+                jack_of_diamonds: true,
+                ..Rules::default()
+            },
             Rules {
                 points_on_first_trick: true,
                 moon: MoonScoring::SubtractFromShooter,

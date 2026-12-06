@@ -19,7 +19,8 @@ pub fn parse_spec(spec: &str) -> Result<AiConfig, String> {
             let text = if base.trim_start().starts_with('{') {
                 base.to_string()
             } else {
-                std::fs::read_to_string(base).map_err(|e| format!("cannot read bot config {base}: {e}"))?
+                std::fs::read_to_string(base)
+                    .map_err(|e| format!("cannot read bot config {base}: {e}"))?
             };
             serde_json::from_str(&text).map_err(|e| format!("bad bot config {base}: {e}"))?
         }
@@ -29,8 +30,11 @@ pub fn parse_spec(spec: &str) -> Result<AiConfig, String> {
     }
     let mut v = serde_json::to_value(&config).map_err(|e| e.to_string())?;
     for kv in overrides {
-        let (key, raw) = kv.split_once('=').ok_or_else(|| format!("override {kv:?} is not key=value"))?;
-        let value: Value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
+        let (key, raw) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("override {kv:?} is not key=value"))?;
+        let value: Value =
+            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
         set_path(&mut v, key, value)?;
     }
     serde_json::from_value(v).map_err(|e| format!("bad override in {spec:?}: {e}"))
@@ -54,7 +58,9 @@ fn set_path(v: &mut Value, path: &str, value: Value) -> Result<(), String> {
     let mut cur = v;
     let keys: Vec<&str> = path.split('.').collect();
     for (i, k) in keys.iter().enumerate() {
-        let obj = cur.as_object_mut().ok_or_else(|| format!("{path}: not an object at {k}"))?;
+        let obj = cur
+            .as_object_mut()
+            .ok_or_else(|| format!("{path}: not an object at {k}"))?;
         if i + 1 == keys.len() {
             if !obj.contains_key(*k) {
                 return Err(format!("unknown config key {path:?}"));
@@ -62,7 +68,9 @@ fn set_path(v: &mut Value, path: &str, value: Value) -> Result<(), String> {
             obj.insert(k.to_string(), value);
             return Ok(());
         }
-        cur = obj.get_mut(*k).ok_or_else(|| format!("unknown config key {path:?}"))?;
+        cur = obj
+            .get_mut(*k)
+            .ok_or_else(|| format!("unknown config key {path:?}"))?;
     }
     Ok(())
 }
@@ -73,13 +81,19 @@ mod tests {
 
     #[test]
     fn parses_names_and_overrides() {
-        assert_eq!(parse_spec("normal").unwrap(), AiConfig::for_difficulty(Difficulty::Normal));
+        assert_eq!(
+            parse_spec("normal").unwrap(),
+            AiConfig::for_difficulty(Difficulty::Normal)
+        );
         let AiConfig::Search(s) = parse_spec("hard,worlds=7,policy.point_cost=2.5").unwrap() else {
             panic!("expected search")
         };
         assert_eq!(s.worlds, 7);
         assert_eq!(s.policy.point_cost, 2.5);
         assert!(parse_spec("hard,nope=1").is_err());
-        assert!(matches!(parse_spec(r#"{"kind":"random"}"#).unwrap(), AiConfig::Random));
+        assert!(matches!(
+            parse_spec(r#"{"kind":"random"}"#).unwrap(),
+            AiConfig::Random
+        ));
     }
 }

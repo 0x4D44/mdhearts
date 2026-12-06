@@ -1,0 +1,144 @@
+# MDHearts AI (v2)
+
+The bots live in `crates/hearts-ai`; the benchmark and inspection tools in
+`crates/hearts-cli` (binary `mdhearts-cli`). Every bot implements `hearts_ai::Bot` and
+receives only a `PlayerView`, so no bot can see another player's hand. Bots are
+deterministic given their seed, use work budgets (samples, nodes) instead of wall-clock
+time, and compile for `wasm32-unknown-unknown`.
+
+```rust
+let bot = hearts_ai::make_bot(Difficulty::Hard, seed);            // default config
+let bot = hearts_ai::make_bot_with(&AiConfig::for_difficulty(Difficulty::Expert), seed);
+```
+
+## Levels
+
+| Level  | Bot            | Algorithm                                                        |
+|--------|----------------|------------------------------------------------------------------|
+| Easy   | `EasyBot`      | A few fixed rules, no card counting, 10% random cards            |
+| Normal | `HeuristicBot` | Card-scoring policy with card counting, void inference, moon attempts and blocking; heuristic passing |
+| Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC) with policy rollouts, exact endgame |
+| Expert | `SearchBot`    | Hard plus opponent-model inference, simulation-scored passing and a larger budget |
+
+RESULTS_PLACEHOLDER
+
+## Building blocks
+
+### Knowledge and sampling (`knowledge.rs`, `sampler.rs`)
+`Knowledge::from_view` derives, for each opponent, the set of cards it may hold:
+* suits it failed to follow are removed;
+* a seat that led a heart before hearts were broken holds only hearts;
+* a penalty-card discard on the first trick (when that is otherwise illegal) means the
+  seat holds only penalty cards;
+* cards this seat passed (and that are still unplayed) are pinned to the receiver
+  (`PlayerView::known_cards_of`).
+
+`Sampler` draws hidden hands **uniformly** among all deals consistent with those
+constraints and the hand sizes. Unseen cards are grouped by which opponents may hold
+them (at most 7 groups); a dynamic programme over the opponents' remaining capacities
+counts completions, and sampling walks that table. Sampling never fails or retries, and
+a unit test checks exact uniformity on a small case. Every sample is turned into a
+position with `PlayerView::world_with_hands`, which re-validates it.
+
+### Simulator (`sim.rs`)
+`Sim` is a copyable bitmask round state (no allocation) used for rollouts and the
+endgame solver. A test plays thousands of random rounds in lock-step with
+`hearts_core::Round` under all rule variants and checks legal moves, trick winners and
+moon-adjusted scores agree exactly.
+
+### Scoring policy (`policy.rs`) — Normal and the rollouts
+For each legal card the policy estimates, from the seat's own information only:
+* the probability of winning the trick (later players who are not known void may hold
+  higher cards and overtake with probability `overtake` each);
+* the points that would come with it (points on the table, hearts that must follow, and
+  expected discards from players who are or are likely void, including the queen being
+  dropped under a high spade);
+* the long-term value of getting rid of the card (`queen_danger`, `high_spade_danger`,
+  `heart_danger`, `high_card_danger`, scaled by how many lower cards are still out and
+  how well the spades are guarded), plus a bonus for creating a void.
+The score is `-(P(win) * (point_cost * points + win_cost)) + shed value` and leads get
+a small low-card bias and a bonus for leading low spades to flush the queen.
+
+**Moon blocking:** when one opponent holds every point taken so far (at least
+`moon_alarm_points`), feeding them points is penalized, while taking a point yourself or
+dumping one on a third player earns `moon_block_value`.
+
+**Moon attempts:** `moon_strength` rates a hand (cards that win by force, heart length,
+control of the queen) and is zero once anyone else has a point. Above
+`moon_attempt_strength` the bot switches to shooting rules: lead sure winners (long suits,
+hearts once broken), win every trick it can, and discard low non-penalty cards.
+
+### Passing (`pass.rs`, `search_pass.rs`)
+The heuristic scores all 286 triples as a sum of per-card values (unguarded queen,
+ace/king of spades, high hearts, high clubs and diamonds; low spades are kept as queen
+guards; the two of clubs is kept) plus a bonus for each side suit emptied. A moon-strength
+hand passes its weakest side cards instead.
+With `pass_worlds > 0` the search bots re-score the heuristic's top `pass_candidates`
+triples by simulation: deal the 39 unseen cards at random, let the other seats pass with
+the heuristic, and play each candidate to the end with the rollout policy (same worlds
+for all candidates).
+
+### Search (`search.rs`, `endgame.rs`, `inference.rs`)
+Perfect-information Monte Carlo:
+1. sample `worlds` consistent deals;
+2. optionally weight each by how well it explains the opponents' plays this round
+   (`inference_temperature`): every past opponent decision is replayed in that world and
+   scored with a softmax over the policy scores mixed with a uniform `inference_floor`;
+3. for each candidate card, play it and roll the world out with the scoring policy
+   (common random numbers across candidates); opponents whose sampled hand is moon-strong
+   play the shooting rules, as the Normal bot would;
+4. once this seat holds at most `endgame_cards` cards, replace the rollout with an exact
+   **max-n** solve (each player maximizes its own utility; interchangeable cards are
+   merged). Two-player alpha-beta would be unsound for four players, so it is not used;
+5. pick the card with the best weighted mean utility.
+
+The utility of a finished round for a seat is `-(own points - relative_weight * mean of
+the others' points)` with moon scoring applied, plus `game_win_value * (win share -
+0.25)` when the round ends the game. When the hand is strong (`moon_consider_strength`)
+each card is also evaluated with a *moon plan* (this seat keeps shooting in the rollout),
+so moon attempts are chosen by simulation, not by a fixed rule.
+
+`Evaluator` is the plug-in point for a learned model (for example from `hearts-nn`):
+`SearchBot::with_evaluator` attaches one, and its policy prior is blended into the root
+scores with weight `prior_weight`.
+
+## Configuration
+
+`AiConfig` (serde, `#[serde(tag = "kind")]`) is one of `random`, `easy(EasyConfig)`,
+`heuristic(HeuristicConfig)` or `search(SearchConfig)`. Every struct has defaults for
+missing fields, so a JSON file only needs the knobs it changes:
+
+```json
+{ "kind": "search", "worlds": 400, "inference_temperature": 1.0 }
+```
+
+| Struct | Knobs |
+|---|---|
+| `EasyConfig` | `mistake_rate` |
+| `PolicyConfig` | `point_cost`, `win_cost`, `overtake`, `queen_danger`, `high_spade_danger`, `heart_danger`, `high_card_danger`, `void_bonus`, `flush_queen_bonus`, `lead_rank_cost`, `moon_alarm_points`, `moon_feed_cost`, `moon_block_value`, `moon_attempt_strength` |
+| `PassConfig` | `queen`, `high_spade`, `heart_rank`, `rank`, `void_bonus`, `queen_guard` |
+| `HeuristicConfig` | `policy`, `pass`, `near_target_caution`, `attempt_moons` |
+| `EvalConfig` | `relative_weight`, `game_win_value` |
+| `SearchConfig` | `worlds`, `rollouts_per_world`, `endgame_cards`, `endgame_node_limit`, `consider_moon`, `moon_consider_strength`, `rollout_noise`, `inference_temperature`, `inference_floor`, `pass_worlds`, `pass_candidates`, `prior_weight`, `policy`, `pass`, `eval` |
+
+`SearchConfig::hard()` and `SearchConfig::expert()` are the presets used by the levels.
+
+## Benchmarking
+
+```bash
+cargo build --release -p hearts-cli
+target/release/mdhearts-cli bench --test hard --baseline normal --deals 200 --seed 1000 --threads 2
+# configs: level name, JSON file or inline JSON, plus dotted overrides
+target/release/mdhearts-cli bench --test "hard,worlds=300,policy.overtake=0.5" --baseline normal --deals 100
+target/release/mdhearts-cli explain --bot expert --seed 3 --after 20     # ranked decision
+target/release/mdhearts-cli play --bots "expert;hard;normal;easy" --seed 1 --out game.json
+target/release/mdhearts-cli replay game.json --tricks
+```
+
+`bench` uses the duplicate format (see `hearts_ai::arena`): each deal seed is played as
+four full games to 100 with the test bot rotated through every seat against three
+baseline bots. It reports the test bot's points per round minus the field average
+(negative = better) and its win rate (25% = parity), each with a 95% confidence interval
+over deals, plus moon rates and milliseconds per decision. The library functions
+(`arena::play_game`, `play_duplicate`, `summarize`) are single-threaded and clock-free;
+the CLI adds threads and timing.

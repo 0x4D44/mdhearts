@@ -29,7 +29,11 @@ pub fn heuristic_decision(view: &PlayerView, cfg: &HeuristicConfig) -> Decision 
     assert!(legal != 0, "bot asked to play with no legal cards");
     if cfg.attempt_moons && moon_strength(&ctx) >= cfg.policy.moon_attempt_strength {
         let c = Card::from_index(choose_shoot(&ctx));
-        return Decision { card: c, ranked: Vec::new(), reason: Some("shooting the moon".into()) };
+        return Decision {
+            card: c,
+            ranked: Vec::new(),
+            reason: Some("shooting the moon".into()),
+        };
     }
     let mut policy = cfg.policy.clone();
     let me = view.seat().index();
@@ -40,7 +44,11 @@ pub fn heuristic_decision(view: &PlayerView, cfg: &HeuristicConfig) -> Decision 
         .map(|c| (Card::from_index(c), score_card(&ctx, &policy, c)))
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    Decision { card: ranked[0].0, ranked, reason: None }
+    Decision {
+        card: ranked[0].0,
+        ranked,
+        reason: None,
+    }
 }
 
 impl Bot for HeuristicBot {
@@ -49,7 +57,12 @@ impl Bot for HeuristicBot {
     }
 
     fn choose_pass(&mut self, view: &PlayerView) -> [Card; 3] {
-        choose_pass(view, &self.cfg.pass, &self.cfg.policy, self.cfg.attempt_moons)
+        choose_pass(
+            view,
+            &self.cfg.pass,
+            &self.cfg.policy,
+            self.cfg.attempt_moons,
+        )
     }
 
     fn decide_play(&mut self, view: &PlayerView) -> Decision {

@@ -20,9 +20,17 @@ fn card_value(hand: u64, c: u8, cfg: &PassConfig) -> f32 {
     match suit {
         2 => {
             if bit == QS {
-                if low_spades >= cfg.queen_guard { 1.0 } else { cfg.queen }
+                if low_spades >= cfg.queen_guard {
+                    1.0
+                } else {
+                    cfg.queen
+                }
             } else if bit & (AS | KS) != 0 {
-                let base = if low_spades >= cfg.queen_guard { cfg.high_spade * 0.3 } else { cfg.high_spade };
+                let base = if low_spades >= cfg.queen_guard {
+                    cfg.high_spade * 0.3
+                } else {
+                    cfg.high_spade
+                };
                 if hand & QS != 0 { base * 0.8 } else { base }
             } else {
                 // Low spades protect against the queen: keep them.
@@ -53,7 +61,12 @@ fn moon_value(hand: u64, c: u8) -> f32 {
 }
 
 /// Picks three cards to pass.
-pub fn choose_pass(view: &PlayerView, cfg: &PassConfig, policy: &PolicyConfig, allow_moon: bool) -> [Card; 3] {
+pub fn choose_pass(
+    view: &PlayerView,
+    cfg: &PassConfig,
+    policy: &PolicyConfig,
+    allow_moon: bool,
+) -> [Card; 3] {
     ranked_passes(view, cfg, policy, allow_moon, 1)[0].0
 }
 
@@ -84,7 +97,13 @@ pub fn ranked_passes(
     let moon = allow_moon && moon_strength(&ctx) >= policy.moon_attempt_strength + 1.0;
     let values: Vec<f32> = cards
         .iter()
-        .map(|&c| if moon { moon_value(hand, c) } else { card_value(hand, c, cfg) })
+        .map(|&c| {
+            if moon {
+                moon_value(hand, c)
+            } else {
+                card_value(hand, c, cfg)
+            }
+        })
         .collect();
     let mut all: Vec<(f32, [usize; 3])> = Vec::with_capacity(286);
     for i in 0..cards.len() {
@@ -106,7 +125,9 @@ pub fn ranked_passes(
     // Stable order: score descending, then enumeration order.
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     all.truncate(n.max(1));
-    all.into_iter().map(|(s, t)| (t.map(|i| Card::from_index(cards[i])), s)).collect()
+    all.into_iter()
+        .map(|(s, t)| (t.map(|i| Card::from_index(cards[i])), s))
+        .collect()
 }
 
 #[cfg(test)]
@@ -129,11 +150,16 @@ mod tests {
 
     #[test]
     fn unguarded_queen_is_passed() {
-        let hand: u64 = ["QS", "3S", "2D", "5D", "7D", "9D", "3C", "4C", "6C", "8C", "2H", "3H", "4H"]
-            .iter()
-            .map(|c| 1u64 << c.parse::<Card>().unwrap().index())
-            .fold(0, |a, b| a | b);
+        let hand: u64 = [
+            "QS", "3S", "2D", "5D", "7D", "9D", "3C", "4C", "6C", "8C", "2H", "3H", "4H",
+        ]
+        .iter()
+        .map(|c| 1u64 << c.parse::<Card>().unwrap().index())
+        .fold(0, |a, b| a | b);
         let qs = Card::QUEEN_OF_SPADES.index();
-        assert!(card_value(hand, qs, &PassConfig::default()) > card_value(hand, 0, &PassConfig::default()));
+        assert!(
+            card_value(hand, qs, &PassConfig::default())
+                > card_value(hand, 0, &PassConfig::default())
+        );
     }
 }

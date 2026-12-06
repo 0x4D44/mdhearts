@@ -55,7 +55,11 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn run_deals(test_cfg: &AiConfig, base_cfg: &AiConfig, args: &BenchArgs) -> Result<Vec<DealResult>, String> {
+fn run_deals(
+    test_cfg: &AiConfig,
+    base_cfg: &AiConfig,
+    args: &BenchArgs,
+) -> Result<Vec<DealResult>, String> {
     let next = AtomicU64::new(0);
     let done = AtomicU64::new(0);
     let out = Mutex::new(Vec::with_capacity(args.deals as usize));
@@ -71,10 +75,17 @@ fn run_deals(test_cfg: &AiConfig, base_cfg: &AiConfig, args: &BenchArgs) -> Resu
                     if i >= args.deals {
                         break;
                     }
-                    let r = play_duplicate(Rules::default(), args.seed + i, &test, &base, Some(&clock), args.max_rounds);
+                    let r = play_duplicate(
+                        Rules::default(),
+                        args.seed + i,
+                        &test,
+                        &base,
+                        Some(&clock),
+                        args.max_rounds,
+                    );
                     out.lock().expect("no poisoned lock").push(r);
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if args.progress > 0 && d % args.progress == 0 {
+                    if args.progress > 0 && d.is_multiple_of(args.progress) {
                         let partial = summarize(&out.lock().expect("no poisoned lock"));
                         eprintln!(
                             "  {d}/{} deals: {:+.2} ±{:.2} pts/round",
@@ -97,23 +108,37 @@ fn print_summary(test: &str, baseline: &str, s: &BenchSummary) {
         s.deals,
         s.games,
         s.rounds,
-        if s.capped_games > 0 { format!("  (capped games: {})", s.capped_games) } else { String::new() }
+        if s.capped_games > 0 {
+            format!("  (capped games: {})", s.capped_games)
+        } else {
+            String::new()
+        }
     );
     println!(
         "points/round vs field  {:+.3} ± {:.3}   (negative = test bot better)",
         s.relative_points.mean, s.relative_points.ci95
     );
-    println!("win rate               {:.1}% ± {:.1}%  (parity 25%)", 100.0 * s.win_rate.mean, 100.0 * s.win_rate.ci95);
+    println!(
+        "win rate               {:.1}% ± {:.1}%  (parity 25%)",
+        100.0 * s.win_rate.mean,
+        100.0 * s.win_rate.ci95
+    );
     println!(
         "moons per 100 rounds   test {:.2}   each baseline {:.2}",
         s.test_moons_per_100, s.field_moons_per_100
     );
-    println!("ms per decision        test {:.3}   baseline {:.3}", s.test_ms_per_move, s.baseline_ms_per_move);
+    println!(
+        "ms per decision        test {:.3}   baseline {:.3}",
+        s.test_ms_per_move, s.baseline_ms_per_move
+    );
 }
 
 fn write_csv(path: &str, results: &[DealResult]) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
-    writeln!(f, "seed,rel_points_per_round,win_rate,rounds,test_moons,field_moons,test_secs,test_moves")?;
+    writeln!(
+        f,
+        "seed,rel_points_per_round,win_rate,rounds,test_moons,field_moons,test_secs,test_moves"
+    )?;
     for r in results {
         let (tm, fm) = r.moons();
         let (ts, tn, _, _) = r.timing();

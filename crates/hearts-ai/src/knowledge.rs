@@ -99,7 +99,11 @@ pub fn inferred_masks(view: &PlayerView) -> [u64; 4] {
                 *m &= !suit_mask(lead.index());
                 if ti == 0 && !rules.points_on_first_trick && c.penalty() > 0 {
                     // Only legal when holding nothing but penalty cards; hearts before the queen.
-                    *m &= if c == Card::QUEEN_OF_SPADES { QS } else { PENALTY };
+                    *m &= if c == Card::QUEEN_OF_SPADES {
+                        QS
+                    } else {
+                        PENALTY
+                    };
                 }
             }
             if c.is_heart() || (rules.queen_breaks_hearts && c == Card::QUEEN_OF_SPADES) {
@@ -142,7 +146,11 @@ mod tests {
                 } else {
                     let mut h = v.hand().to_vec();
                     rng.shuffle(&mut h);
-                    g.apply(Action::Pass { seat, cards: [h[0], h[1], h[2]] }).unwrap();
+                    g.apply(Action::Pass {
+                        seat,
+                        cards: [h[0], h[1], h[2]],
+                    })
+                    .unwrap();
                 }
             }
         }

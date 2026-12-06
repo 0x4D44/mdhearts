@@ -7,7 +7,11 @@ mod spec;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "mdhearts-cli", version, about = "MDHearts tools: benchmark, explain, replay")]
+#[command(
+    name = "mdhearts-cli",
+    version,
+    about = "MDHearts tools: benchmark, explain, replay"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

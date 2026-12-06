@@ -70,12 +70,15 @@ impl Ctx {
             trick[len as usize] = c.index();
             len += 1;
         }
-        let pts = view.completed_tricks().iter().fold([0u8; 4], |mut acc, tr| {
-            if let Some(w) = tr.winner() {
-                acc[w.index()] += tr.penalty();
-            }
-            acc
-        });
+        let pts = view
+            .completed_tricks()
+            .iter()
+            .fold([0u8; 4], |mut acc, tr| {
+                if let Some(w) = tr.winner() {
+                    acc[w.index()] += tr.penalty();
+                }
+                acc
+            });
         Ctx {
             seat: view.seat().index(),
             hand: view.hand().bits(),
@@ -99,8 +102,8 @@ impl Ctx {
     /// The seat holding every point so far with at least `alarm` points (not `self.seat`).
     pub fn moon_threat(&self, alarm: u8) -> Option<usize> {
         let mut who = None;
-        for s in 0..4 {
-            if self.penalty[s] > 0 {
+        for (s, &p) in self.penalty.iter().enumerate() {
+            if p > 0 {
                 if who.is_some() {
                     return None;
                 }
@@ -128,7 +131,10 @@ pub fn moon_strength(ctx: &Ctx) -> f32 {
         // Walk my cards from the top: a card is a winner if the outstanding cards above
         // it can be drawn by my higher cards.
         let mut mine_above = 0u32;
-        for c in Bits(mine).collect::<Vec<_>>().into_iter().rev() {
+        let mut rest = mine;
+        while rest != 0 {
+            let c = crate::sim::high(rest);
+            rest &= !(1u64 << c);
             let higher_out = (out & above_in_suit(c)).count_ones();
             if higher_out <= mine_above {
                 s += 1.0;
@@ -153,7 +159,11 @@ pub fn moon_strength(ctx: &Ctx) -> f32 {
 pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
     let bit = 1u64 << c;
     let leading = ctx.trick_len == 0;
-    let lead = if leading { suit_of(c) } else { suit_of(ctx.trick[0]) };
+    let lead = if leading {
+        suit_of(c)
+    } else {
+        suit_of(ctx.trick[0])
+    };
     let later = 3 - ctx.trick_len as usize;
     let mut trick_bits = bit;
     for &t in &ctx.trick[..ctx.trick_len as usize] {
@@ -176,13 +186,20 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
             }
         }
         let (bs, bc) = ((ctx.leader as usize + best) & 3, ctx.trick[best]);
-        if suit_of(c) == lead && c > bc { (ctx.seat, c) } else { (bs, bc) }
+        if suit_of(c) == lead && c > bc {
+            (ctx.seat, c)
+        } else {
+            (bs, bc)
+        }
     };
     let winning = current_seat == ctx.seat;
 
     // Later seats: void probabilities.
     let later_seats = (1..=later).map(|i| (ctx.seat + i) & 3);
-    let nonvoid_others = (1..4).filter(|&i| !ctx.is_void((ctx.seat + i) & 3, lead)).count().max(1) as f32;
+    let nonvoid_others = (1..4)
+        .filter(|&i| !ctx.is_void((ctx.seat + i) & 3, lead))
+        .count()
+        .max(1) as f32;
     let n_out_lead = out_lead.count_ones() as i32;
     let void_guess = if n_out_lead == 0 {
         1.0
@@ -216,7 +233,8 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
         let hearts_out = (ctx.outstanding & HEARTS).count_ones() as f32;
         let mut extra = 0.0f32;
         if !first_trick {
-            let dump = if qs_out { 13.0 / 3.0 + 0.5 } else { 0.0 } + if hearts_out > 0.0 { 1.5 } else { 0.0 };
+            let dump = if qs_out { 13.0 / 3.0 + 0.5 } else { 0.0 }
+                + if hearts_out > 0.0 { 1.5 } else { 0.0 };
             extra += void_later * dump;
         }
         if lead == 3 {
@@ -232,13 +250,13 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
             // Taking a point ends the threat.
             score += win * cfg.moon_block_value.min(cfg.point_cost * pts + 2.0);
         }
-    } else if let Some(t) = ctx.moon_threat(cfg.moon_alarm_points) {
-        if my_pts > 0.0 {
-            if current_seat == t {
-                score -= cfg.moon_feed_cost * my_pts;
-            } else {
-                score += cfg.moon_block_value * 0.5;
-            }
+    } else if let Some(t) = ctx.moon_threat(cfg.moon_alarm_points)
+        && my_pts > 0.0
+    {
+        if current_seat == t {
+            score -= cfg.moon_feed_cost * my_pts;
+        } else {
+            score += cfg.moon_block_value * 0.5;
         }
     }
 
@@ -247,7 +265,11 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
 
     if leading {
         score -= cfg.lead_rank_cost * (c % 13) as f32;
-        if lead == 2 && ctx.hand & (QS | KS | AS) == 0 && ctx.outstanding & QS != 0 && c < QS.trailing_zeros() as u8 {
+        if lead == 2
+            && ctx.hand & (QS | KS | AS) == 0
+            && ctx.outstanding & QS != 0
+            && c < QS.trailing_zeros() as u8
+        {
             score += cfg.flush_queen_bonus;
         }
     }
@@ -292,7 +314,11 @@ pub fn choose_shoot(ctx: &Ctx) -> u8 {
             let suit = suit_of(c);
             let higher_out = (ctx.outstanding & above_in_suit(c)).count_ones();
             let len = (ctx.hand & suit_mask(suit)).count_ones() as f32;
-            let mut s = if higher_out == 0 { 10.0 } else { -(higher_out as f32) };
+            let mut s = if higher_out == 0 {
+                10.0
+            } else {
+                -(higher_out as f32)
+            };
             s += 0.3 * len + (c % 13) as f32 * 0.05;
             if suit == 3 && higher_out == 0 {
                 s += 2.0;
@@ -370,7 +396,9 @@ mod tests {
     use hearts_core::{Card, Rules};
 
     fn cs(s: &str) -> u64 {
-        s.split_whitespace().map(|c| 1u64 << c.parse::<Card>().unwrap().index()).fold(0, |a, b| a | b)
+        s.split_whitespace()
+            .map(|c| 1u64 << c.parse::<Card>().unwrap().index())
+            .fold(0, |a, b| a | b)
     }
 
     fn ctx(hand: &str, trick: &[&str], leader: u8) -> Ctx {

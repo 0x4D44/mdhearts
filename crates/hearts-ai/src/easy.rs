@@ -14,7 +14,10 @@ pub struct EasyBot {
 
 impl EasyBot {
     pub fn new(cfg: EasyConfig, seed: u64) -> EasyBot {
-        EasyBot { cfg, rng: Rng64::new(seed) }
+        EasyBot {
+            cfg,
+            rng: Rng64::new(seed),
+        }
     }
 }
 
@@ -25,7 +28,11 @@ pub fn easy_play(view: &PlayerView) -> (Card, &'static str) {
     let Some(lead) = trick.lead_suit() else {
         // Lead the lowest card, avoiding hearts when possible.
         let non_hearts = legal & !HEARTS;
-        let pick = if non_hearts != 0 { lowest_rank(non_hearts) } else { low(legal) };
+        let pick = if non_hearts != 0 {
+            lowest_rank(non_hearts)
+        } else {
+            low(legal)
+        };
         return (Card::from_index(pick), "lead low");
     };
     let follow = legal & suit_mask(lead.index());
@@ -36,7 +43,11 @@ pub fn easy_play(view: &PlayerView) -> (Card, &'static str) {
             return (Card::from_index(high(under)), "duck under the winner");
         }
         if trick.len() == 3 && trick.penalty() == 0 {
-            let pick = if follow & !QS != 0 { high(follow & !QS) } else { low(follow) };
+            let pick = if follow & !QS != 0 {
+                high(follow & !QS)
+            } else {
+                low(follow)
+            };
             return (Card::from_index(pick), "win a clean trick high");
         }
         return (Card::from_index(low(follow)), "follow low");
@@ -76,10 +87,21 @@ impl Bot for EasyBot {
     fn decide_play(&mut self, view: &PlayerView) -> Decision {
         let legal = view.legal_plays().to_vec();
         if self.rng.unit_f64() < self.cfg.mistake_rate {
-            let c = *self.rng.choose(&legal).expect("bot asked to play with no legal cards");
-            return Decision { card: c, ranked: Vec::new(), reason: Some("random".into()) };
+            let c = *self
+                .rng
+                .choose(&legal)
+                .expect("bot asked to play with no legal cards");
+            return Decision {
+                card: c,
+                ranked: Vec::new(),
+                reason: Some("random".into()),
+            };
         }
         let (card, why) = easy_play(view);
-        Decision { card, ranked: Vec::new(), reason: Some(why.into()) }
+        Decision {
+            card,
+            ranked: Vec::new(),
+            reason: Some(why.into()),
+        }
     }
 }

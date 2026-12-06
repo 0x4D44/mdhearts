@@ -15,16 +15,35 @@ use hearts_core::{CardSet, PlayerView};
 
 /// Natural-log likelihood of the opponents' plays this round in the world `hands`
 /// (current hidden hands; `hands[me]` is ignored).
-pub fn log_likelihood(view: &PlayerView, hands: &[CardSet; 4], policy: &PolicyConfig, temperature: f32, floor: f32) -> f32 {
+pub fn log_likelihood(
+    view: &PlayerView,
+    hands: &[CardSet; 4],
+    policy: &PolicyConfig,
+    temperature: f32,
+    floor: f32,
+) -> f32 {
     let me = view.seat().index();
-    let tricks = view.completed_tricks().iter().chain(std::iter::once(view.current_trick()));
-    let plays: Vec<(usize, u8)> = tricks.flat_map(|t| t.plays().map(|(s, c)| (s.index(), c.index())).collect::<Vec<_>>()).collect();
+    let tricks = view
+        .completed_tricks()
+        .iter()
+        .chain(std::iter::once(view.current_trick()));
+    let plays: Vec<(usize, u8)> = tricks
+        .flat_map(|t| {
+            t.plays()
+                .map(|(s, c)| (s.index(), c.index()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     if plays.is_empty() {
         return 0.0;
     }
     let mut start = [0u64; 4];
     for s in 0..4 {
-        start[s] = if s == me { view.hand().bits() } else { hands[s].bits() };
+        start[s] = if s == me {
+            view.hand().bits()
+        } else {
+            hands[s].bits()
+        };
     }
     for &(s, c) in &plays {
         start[s] |= 1 << c;
@@ -87,7 +106,13 @@ mod tests {
         let policy = PolicyConfig::default();
         let (mut real_better, mut total) = (0, 0);
         for seed in 0..20u64 {
-            let mut g = Game::new(Rules { passing: false, ..Rules::default() }, seed);
+            let mut g = Game::new(
+                Rules {
+                    passing: false,
+                    ..Rules::default()
+                },
+                seed,
+            );
             let mut rng = Rng64::new(seed);
             for _ in 0..30 {
                 let seat = g.awaiting()[0];
@@ -95,7 +120,11 @@ mod tests {
                 let k = Knowledge::from_view(&v);
                 let ctx = Ctx::from_view(&v, &k);
                 let c = crate::policy::choose_normal(&ctx, &policy);
-                g.apply(Action::Play { seat, card: hearts_core::Card::from_index(c) }).unwrap();
+                g.apply(Action::Play {
+                    seat,
+                    card: hearts_core::Card::from_index(c),
+                })
+                .unwrap();
             }
             let v = g.view(Seat::South);
             let truth = Seat::ALL.map(|s| g.round().hand(s));

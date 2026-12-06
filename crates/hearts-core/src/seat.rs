@@ -124,7 +124,11 @@ mod tests {
     fn rotation() {
         assert_eq!(Seat::West.next(), Seat::North);
         assert_eq!(Seat::North.distance_to(Seat::West), 3);
-        for d in [PassDirection::Left, PassDirection::Right, PassDirection::Across] {
+        for d in [
+            PassDirection::Left,
+            PassDirection::Right,
+            PassDirection::Across,
+        ] {
             for s in Seat::ALL {
                 let r = d.receiver(s).unwrap();
                 assert_eq!(d.sender(r), Some(s));

@@ -46,7 +46,13 @@ pub struct Solver<'a> {
 
 impl<'a> Solver<'a> {
     pub fn new(limit: u32, scores: [i32; 4], target: i32, eval: &'a EvalConfig) -> Solver<'a> {
-        Solver { nodes: 0, limit, scores, target, eval }
+        Solver {
+            nodes: 0,
+            limit,
+            scores,
+            target,
+            eval,
+        }
     }
 
     /// Utility vector with best play by everyone, or `None` if the budget ran out.
@@ -149,7 +155,10 @@ mod tests {
             let a = solver.solve(&sim).unwrap();
             let b = brute(&sim, &eval);
             let seat = sim.to_play();
-            assert!((a[seat] - b[seat]).abs() < 1e-4, "seed {seed}: {a:?} vs {b:?}");
+            assert!(
+                (a[seat] - b[seat]).abs() < 1e-4,
+                "seed {seed}: {a:?} vs {b:?}"
+            );
         }
     }
 

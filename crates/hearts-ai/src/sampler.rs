@@ -97,7 +97,9 @@ impl Sampler {
             let g = cards.len();
             for c0 in 0..14 {
                 for c1 in 0..14 {
-                    let Some(c2) = self.suffix[k].checked_sub(c0 + c1) else { continue };
+                    let Some(c2) = self.suffix[k].checked_sub(c0 + c1) else {
+                        continue;
+                    };
                     if c2 > 13 {
                         continue;
                     }
@@ -132,7 +134,8 @@ impl Sampler {
             let mut options: Vec<([usize; 3], f64)> = Vec::new();
             let mut total = 0.0;
             for_splits(*mask, g, cap, |x| {
-                let w = f[g] / (f[x[0]] * f[x[1]] * f[x[2]]) * self.ways[k + 1][cap[0] - x[0]][cap[1] - x[1]];
+                let w = f[g] / (f[x[0]] * f[x[1]] * f[x[2]])
+                    * self.ways[k + 1][cap[0] - x[0]][cap[1] - x[1]];
                 if w > 0.0 {
                     total += w;
                     options.push((x, w));
@@ -172,7 +175,13 @@ impl Sampler {
 /// Calls `f` with every split of `g` cards among the opponents allowed by `mask`
 /// that fits the capacities.
 fn for_splits(mask: u8, g: usize, cap: [usize; 3], mut f: impl FnMut([usize; 3])) {
-    let lim = |i: usize| if mask & (1 << i) != 0 { cap[i].min(g) } else { 0 };
+    let lim = |i: usize| {
+        if mask & (1 << i) != 0 {
+            cap[i].min(g)
+        } else {
+            0
+        }
+    };
     for x0 in 0..=lim(0) {
         for x1 in 0..=lim(1).min(g - x0) {
             let x2 = g - x0 - x1;
@@ -239,7 +248,11 @@ mod tests {
                 } else {
                     let mut h = v.hand().to_vec();
                     rng.shuffle(&mut h);
-                    g.apply(Action::Pass { seat, cards: [h[0], h[1], h[2]] }).unwrap();
+                    g.apply(Action::Pass {
+                        seat,
+                        cards: [h[0], h[1], h[2]],
+                    })
+                    .unwrap();
                 }
             }
         }
@@ -252,7 +265,10 @@ mod tests {
         use crate::sim::suit_mask;
         use hearts_core::Card;
         // 6 unseen cards: 3 opponents hold 2 each; opp0 is void in clubs.
-        let cards: Vec<Card> = ["2C", "3C", "4C", "2D", "3D", "4D"].iter().map(|s| s.parse().unwrap()).collect();
+        let cards: Vec<Card> = ["2C", "3C", "4C", "2D", "3D", "4D"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
         let unseen: CardSet = cards.iter().collect();
         let me = Seat::North;
         let mut allowed = [unseen; 4];
@@ -275,6 +291,9 @@ mod tests {
             *counts.entry((h[1].bits(), h[2].bits())).or_insert(0u32) += 1;
         }
         assert_eq!(counts.len(), 18);
-        assert!(counts.values().all(|&c| (800..1200).contains(&c)), "{counts:?}");
+        assert!(
+            counts.values().all(|&c| (800..1200).contains(&c)),
+            "{counts:?}"
+        );
     }
 }
