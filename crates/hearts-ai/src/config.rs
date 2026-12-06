@@ -94,6 +94,8 @@ pub struct PolicyConfig {
     pub moon_feed_cost: f32,
     /// Value of taking a point (or giving one to a third player) to stop a moon.
     pub moon_block_value: f32,
+    /// Penalty for giving up the highest heart while a moon threat exists.
+    pub moon_keep_heart: f32,
     /// Hand-strength threshold (see `policy::moon_strength`) for attempting a moon.
     pub moon_attempt_strength: f32,
 }
@@ -115,6 +117,7 @@ impl Default for PolicyConfig {
             moon_alarm_points: 8,
             moon_feed_cost: 3.0,
             moon_block_value: 4.0,
+            moon_keep_heart: 0.0,
             moon_attempt_strength: 10.7,
         }
     }
