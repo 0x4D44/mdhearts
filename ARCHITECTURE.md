@@ -1,478 +1,95 @@
-# MDHearts Architecture Summary
+# MDHearts Architecture (v2)
 
-**Date:** 2025-11.06
-**Purpose:** High-level architecture overview synthesizing all component documentation
+This is the target architecture for the v2 rewrite. It answers one question: *if we
+built MDHearts from scratch today, how would we structure it?* The v1 code (Win32-only
+UI, 134 `MDH_*` environment variables, bots that read hidden hands) is parked in
+`legacy/` for reference only. It is not built and will be deleted once v2 reaches parity.
 
----
+## Principles
 
-## Executive Summary
+1. **Fair by construction.** Bots receive a `PlayerView` (one seat's information set). It
+   has no accessor for other hands, so peeking is impossible rather than merely forbidden.
+2. **Deterministic and replayable.** The engine owns a portable RNG (`Rng64`). A game is
+   `rules + seed + action log` (`GameRecord`). Save/restore, undo, replays, bug reports and
+   regression tests are all replays.
+3. **No environment variables.** Configuration is typed structs with defaults
+   (`Rules`, AI config, UI settings), serialized with serde, and set through UI settings or
+   CLI flags. Tuning experiments load a config file explicitly.
+4. **One UI for every platform.** A single `eframe`/`egui` front end runs natively on
+   Windows, macOS and Linux and in the browser via WebAssembly. No `unsafe`, no platform
+   code beyond what eframe provides.
+5. **Work budgets, not wall clocks.** AI effort is measured in iterations or samples, which
+   keeps decisions reproducible and avoids `std::time::Instant`, which panics on wasm32.
+6. **Small modules.** Target < 600 lines per file; split by responsibility.
+7. **Measured strength.** AI changes are judged by a duplicate-format benchmark (same deals,
+   rotated seats, full games) with confidence intervals, not by "golden" move snapshots.
 
-MDHearts is a production-quality Rust implementation of Microsoft Hearts featuring sophisticated multi-difficulty AI, native Win32/Direct2D UI, and comprehensive CLI evaluation tools. The architecture demonstrates clean separation of concerns across 3 Cargo crates with ~8,000 lines of code.
-
-**Key Metrics:**
-- 3 workspace crates (hearts-core, hearts-ui, hearts-app)
-- 4 AI difficulty levels with 60+ tunable parameters
-- <15ms Hard AI decisions, 60 FPS rendering
-- 74 test files, 14 evaluation scripts
-- 162 design documents
-
----
-
-## System Architecture
-
-### Three-Tier Design
-
-**Tier 1: hearts-core (Game Engine)**
-- Pure Rust, platform-independent
-- Deterministic Hearts rules implementation
-- ~2,500 lines, zero unsafe code
-- Key types: Card, Hand, Trick, RoundState, ScoreBoard
-- Snapshot serialization for testing
-
-**Tier 2: hearts-ui (Presentation)**
-- Asset and theme management
-- ~160 lines, foundational layer
-- Compile-time asset embedding
-- Platform-agnostic color schemes
-- Awaiting full integration into renderer
-
-**Tier 3: hearts-app (Platform + AI + CLI)**
-- Win32/Direct2D native UI (~5,700 lines platform code)
-- Sophisticated AI system (~3,700 lines bot code)
-- Comprehensive CLI tools for evaluation
-- Controller orchestrating all layers
-- Telemetry and dataset export
-
-### Dependency Graph
+## Crates
 
 ```
-hearts-app
-├── hearts-core (game rules)
-├── hearts-ui (presentation)
-├── windows 0.62 (Win32/D2D APIs)
-├── parking_lot (fast mutexes)
-└── serde ecosystem
-
-hearts-ui
-├── once_cell
-└── serde
-
-hearts-core
-├── rand
-└── serde
+crates/
+  hearts-core   rules engine. No I/O, no platform deps, no unsafe.
+  hearts-ai     bots: Bot trait, difficulty levels, heuristics, determinized search.
+  hearts-nn     neural-network feature encoding + pure-Rust inference (wasm-safe).
+  hearts-game   session layer for UIs: seats, undo, hints, history, stats, save/load.
+  hearts-gui    eframe app (binary `mdhearts`), native + wasm (trunk).
+  hearts-cli    tools (binary `mdhearts-cli`): benchmark, self-play, explain, data gen.
+training/       Python (PyTorch) scripts that train networks from self-play data.
+assets/         card atlas, card backs (CC0).
 ```
 
-Clean separation: no circular dependencies, core is fully portable.
-
----
-
-## AI System Architecture
-
-### Four Difficulty Levels
-
-**1. Easy (Legacy)**
-- Simple heuristics
-- <1μs per decision
-- Beginner level
-
-**2. Normal (Heuristic) - Default**
-- Feature-based scoring with ~15 weighted factors
-- Single-trick simulation
-- 5-50μs per decision
-- Intermediate level
-- 9 tunable weights via environment variables
-
-**3. Hard (Search) - Advanced**
-- Shallow search with continuation scoring
-- Top-K candidate selection (default K=6)
-- Belief-guided opponent modeling
-- Leverage-based adaptive search depth
-- 2-15ms per decision (deterministic 120 steps)
-- 30+ tunable parameters
-
-**4. Search (Ultra-Hard) - Expert**
-- Deep multi-ply search with alpha-beta pruning (up to 10 plies)
-- Transposition tables (10M positions, ~160MB)
-- Iterative deepening with aspiration windows
-- Killer move heuristic for move ordering
-- Belief-state sampling (100 samples for imperfect information)
-- Perfect endgame solver (up to 13 cards)
-- Moon shooting detection and scoring
-- 0.5-2 second decisions with timeout protection
-- 20+ tunable search parameters
-
-### AI Decision Flow
-
-**Normal AI:**
-1. Generate legal cards
-2. Score each with weighted features
-3. Simulate trick outcome
-4. Select highest score
-
-**Hard AI:**
-1. Base score all candidates (Normal AI)
-2. Select top-K by base score
-3. For each top-K:
-   - Simulate playing card
-   - Probe M next-trick scenarios (M=3)
-   - Compute continuation score
-4. Total = base + continuation
-5. Select highest total
-
-**Search AI (Ultra-Hard):**
-1. Check if endgame (≤13 cards remaining)
-   - If yes: Use perfect minimax solver with belief sampling
-   - If no: Continue to deep search
-2. Generate 100 belief-state samples (opponent hand distributions)
-3. For each legal move:
-   - Iterative deepening (depth 1→10):
-     - Try aspiration window search first (narrow bounds)
-     - If fail, re-search with full window
-   - Alpha-beta pruning with transposition table
-   - Order moves by: killer moves → heuristic score
-   - Simulate opponent responses recursively
-   - Cache positions in transposition table (10M entries)
-4. Return best move from deepest completed depth
-5. Timeout protection: return best move found so far
-
-**Endgame Solver (Perfect Play):**
-1. Build position: hands + trick + penalties
-2. Minimax with memoization:
-   - Base case: all hands empty → return penalties (with moon check)
-   - Recursive case: try all legal moves
-   - Minimize our penalties, assume opponents minimize theirs
-3. Cache results by (position, perspective)
-4. Timeout protection: return None if exceeded
-
-### Bot Components
-
-- **mod.rs:** Core types (BotContext, BotDifficulty, BotStyle, DecisionLimit)
-- **play.rs:** PlayPlanner (Normal heuristic AI, ~1,700 lines)
-- **search.rs:** PlayPlannerHard (Hard search AI, ~1,900 lines)
-- **search_deep.rs:** DeepSearchEngine (Search AI with alpha-beta, ~776 lines)
-- **endgame.rs:** EndgameSolver (Perfect endgame play, ~400 lines)
-- **pass.rs:** PassPlanner (card passing logic, ~600 lines)
-- **tracker.rs:** UnseenTracker (void inference, beliefs, sampling, ~700 lines)
-- **adviser.rs:** Optional external bias system (~65 lines)
-
----
-
-## Platform Integration
-
-### Win32/Direct2D Stack
-
-**Window Management:**
-- RegisterClassW + CreateWindowExW
-- Standard Win32 message loop
-- Per-monitor V2 DPI awareness
-
-**Rendering:**
-- Hardware-accelerated Direct2D
-- Device loss recovery
-- 60 FPS with animations
-- Card atlas (1248×384, 96×96 per card)
-- 10 card back variants
-
-**Animations:**
-- Play: 260ms ease-out
-- Collect: 350ms + 320ms two-phase
-- Pass: Three-phase simultaneous
-
-**Safety:**
-- 211 unsafe blocks (all FFI)
-- Documented invariants for each
-- Isolated in platform/ module
-
----
-
-## CLI Evaluation System
-
-### Command Categories
-
-**1. Snapshot Management**
-- `--export-snapshot`: Save game state to JSON
-- `--import-snapshot`: Load and inspect state
-
-**2. AI Explanation**
-- `--explain-once <seed> <seat>`: Single decision analysis
-- `--explain-batch <seat> <start> <count>`: Multi-seed analysis
-- `--explain-json`: Detailed JSON with candidate breakdown
-
-**3. AI Comparison**
-- `--compare-once`: Normal vs Hard single decision
-- `--compare-batch`: CSV comparison across seeds
-- `--only-disagree`: Filter to disagreements only
-
-**4. Head-to-Head Evaluation**
-- `--match-batch`: Simulate games A vs B, output penalty CSVs
-- `--match-mixed-file`: Mixed-seat tournaments (NNHH, HHNN, etc.)
-
-**5. Utility**
-- `--show-weights`: Display active AI weights
-- `--show-hard-telemetry`: Export decision data to NDJSON
-
-### Evaluation Scripts (14 total)
-
-**Bash/PowerShell:**
-- `run_eval.sh` / `run_eval.ps1`: Full deterministic evaluation
-- `smoke_fast.sh`: Ultra-fast CI smoke (1 seed per seat)
-- `compare_small.sh` / `compare_medium.sh`: Quick comparisons
-- `check_smoke_artifacts.sh`: Validate CSV outputs
-- `index_compare.sh`: Generate markdown indexes
-
-### Deterministic Evaluation
-
-```bash
-MDH_HARD_DETERMINISTIC=1
-MDH_HARD_TEST_STEPS=120
-mdhearts --compare-batch west 1000 50 --out results.csv
-```
-
-Critical for reproducible AI research and regression testing.
-
----
-
-## Controller Orchestration
-
-### Responsibilities
-
-1. **Game State Management**
-   - Owns MatchState, ScoreBoard, UnseenTracker
-   - Enforces game rules via hearts-core
-   - Validates all state transitions
-
-2. **Bot Integration**
-   - Spawns worker threads for bot thinking
-   - Enforces timeout with fallback strategies
-   - Provides immutable BotContext snapshot
-
-3. **State Coordination**
-   - Match → Round → Trick → Play flow
-   - Passing phase → Playing phase transitions
-   - Round scoring with shoot-the-moon detection
-
-4. **Telemetry Collection**
-   - Records Hard AI decision data
-   - Exports to NDJSON for analysis
-   - Manages telemetry retention (default 20 exports)
-
-### Threading Model
+Dependency graph (arrows point at dependencies):
 
 ```
-Main Thread (UI)              Worker Thread (Bot)
-      │                              │
-      ├─ Start bot thinking ────────►│
-      │                              │ Compute decision
-      │                              │ (with timeout)
-      │◄─── Return card ─────────────┤
-      ├─ Validate & apply
-      └─ Update UI
+hearts-gui ──► hearts-game ──► hearts-ai ──► hearts-nn ──► hearts-core
+hearts-cli ──► hearts-game, hearts-ai, hearts-nn, hearts-core
 ```
 
----
+### hearts-core
+* `Card`, `Rank`, `Suit`, `CardSet` (u64 bitmask), `Seat`, `PassDirection`, `Trick`.
+* `Rules`: target score, moon variant, queen breaks hearts, jack of diamonds, points on the
+  first trick, passing on or off. Defaults are classic Windows Hearts.
+* `Round`: passing then 13 tricks. Every mutation validates fully first (atomic).
+* `Game`: rounds to the target, ties share the win, `RoundResult` history with tricks.
+  `apply(Action) -> Vec<Event>`; `record()`, `from_record()`, `replay_prefix(n)` for undo.
+* `PlayerView`: hand, legal plays, public history, passed and received cards, known voids,
+  unseen cards, and `world_with_hands()` to build a determinized `Round` for search.
 
-## Build System & CI
+### hearts-ai
+* `trait Bot { name, choose_pass(&PlayerView), decide_play(&PlayerView) -> Decision }`.
+* `Difficulty::{Easy, Normal, Hard, Expert}` and `make_bot(difficulty, seed)`.
+* Typed `AiConfig` (serde, defaults) replaces every `MDH_*` variable.
+* Easy: simple sensible rules. Normal: feature heuristic. Hard: determinized Monte Carlo
+  search (PIMC/ISMCTS) using belief sampling consistent with voids and passes. Expert:
+  search guided by a neural policy/value from `hearts-nn` if it beats Hard in benchmarks.
 
-### Workspace Structure
+### hearts-nn
+* Fixed feature encoding of a `PlayerView`.
+* Small MLP inference in plain Rust (no BLAS, compiles to wasm). Weights are embedded or
+  loaded from a compact file exported by `training/`.
 
-```
-Cargo.toml (workspace root)
-.cargo/config.toml (-D warnings)
-├── crates/hearts-core/
-├── crates/hearts-ui/
-└── crates/hearts-app/
-    ├── src/
-    ├── benches/ (2 Criterion suites)
-    └── build.rs (timestamp, Windows resources)
-```
+### hearts-game
+* `Session`: one human seat plus three bots (any seat can be a bot for demos).
+* Drives bots step by step so UIs can animate; `bot_step()` returns the next event.
+* Undo (to the human's previous decision), hints (an Expert or Hard bot on the human's
+  view), trick history, last trick, score sheet (`RoundResult`s), lifetime stats,
+  save/load (`GameRecord` JSON plus settings).
+* Persistence goes through a small `Storage` trait: files on native, `localStorage` on web.
 
-### CI Pipeline (GitHub Actions)
+### hearts-gui
+* eframe app with custom-painted table, card sprites from `assets/cards.png`, tweened
+  animations (deal, play, trick collection), synthesized sound effects, and panels for
+  history, score sheet, stats and settings.
+* Bots think on a background thread on native and in small slices per frame on web.
 
-**Job 1: test (Linux + Windows matrix)**
-- Build --all --release
-- Test --all --verbose
-- Cached cargo registry
+### hearts-cli
+* `bench`: duplicate-format strength evaluation with confidence intervals.
+* `selfplay`/`datagen`: training data for `hearts-nn`.
+* `explain`, `replay`: inspect decisions and saved games.
 
-**Job 2: eval-smoke (Linux, PR only)**
-- Deterministic Hard AI (60 steps)
-- 5 seeds per seat
-- Compare & match evaluation
+## Evaluation methodology
 
-**Job 3: ultra-smoke (Linux, PR only)**
-- 1 seed per seat, 2 configs (NNHH + HHNN)
-- Artifact validation
-- Upload CSVs
-
-### Quality Gates
-
-- ✅ Zero warnings (`-D warnings` enforced)
-- ✅ Clippy passes
-- ✅ All tests pass
-- ✅ Smoke tests succeed (PR only)
-- ✅ Format check (cargo fmt)
-
----
-
-## Key Design Decisions
-
-### 1. Cargo Workspace (3 Crates)
-**Rationale:** Clean separation without over-fragmentation. Core is portable, UI is presentation layer, app is platform-specific.
-
-### 2. Win32/Direct2D (Not WinUI 3)
-**Rationale:** Maximum control, best performance, no framework overhead. Acceptable trade-off: Windows-only.
-
-### 3. Shallow Search (Not Deep Search)
-**Rationale:** 1-ply fits in <15ms, significant strength gain, interpretable, deterministic for testing. Hearts variance limits deep search benefits.
-
-### 4. Deterministic Mode
-**Rationale:** Critical for reproducible testing, fair benchmarking, AI research. Step-based budget instead of wall-clock time.
-
-### 5. Extensive CLI Tooling
-**Rationale:** AI research requires batch evaluation, automated testing, external analysis. 20+ commands enable rigorous development.
-
----
-
-## Data Flow
-
-### Player Turn
-```
-Human Click
-  → Platform (WM_LBUTTONDOWN, pixel to card)
-  → Controller (validate against legal moves)
-  → RoundState (play_card, update state)
-  → Check trick complete (4 cards)
-  → Determine winner (highest of led suit)
-  → Award penalties, update UnseenTracker
-  → Check round end (no cards left)
-  → Score round (shoot moon detection)
-  → Update ScoreBoard
-  → Check match end (player ≥ 100)
-  → UI refresh
-```
-
-### Bot Turn
-```
-Controller spawns worker thread
-  → Bot receives immutable BotContext
-  → Bot computes decision (Normal or Hard AI)
-  → Worker returns card (with timeout)
-  → Controller validates card is legal
-  → Apply to RoundState
-  → Continue game flow
-```
-
----
-
-## Quality Attributes Achieved
-
-**Performance:**
-- ✅ Normal AI: 5-50μs (target: <100μs)
-- ✅ Hard AI: 2-15ms deterministic (target: <30ms)
-- ✅ Rendering: 60 FPS (target: 60 FPS)
-- ✅ Startup: <1s cold start
-
-**Testability:**
-- ✅ 74 test files
-- ✅ Deterministic gameplay
-- ✅ Snapshot-based regression tests
-- ✅ CLI evaluation framework
-
-**Maintainability:**
-- ✅ Clean layer separation
-- ✅ Zero warnings enforced
-- ✅ 162 design documents
-- ✅ Comprehensive code docs
-
-**Tunability:**
-- ✅ 60+ configuration parameters
-- ✅ CLI flags for overrides
-- ✅ External adviser bias
-- ✅ Feature flags for staging work
-
-
-## Reliability Enhancements (2025-11-18)
-
-- **Rules Fidelity:** `RoundState::validate_play`/`legal_cards` centralize legality checks so bots/UI share the same logic without cloning entire rounds.
-- **Tracker Integrity:** Passing no longer reveals cards; `UnseenTracker` rebuilds after passes so the unseen set always reflects 52 minus played cards.
-- **Telemetry Retention:** `TelemetrySink::push` now enforces retention caps immediately, turning the sink into a ring buffer for long GUI sessions.
-- **Regression Coverage:** Stage 1 guard tests (`hard_guard_round_leader_saturated_blocks_feed`, `hard_flat_scores_uses_round_leader_penalties_gt0`) run in CI via deterministic fixtures guarded by feature flags and mutexes.---
-
-## Component Documentation
-
-Detailed architecture documentation for each component:
-
-1. **hearts-core crate:** `wrk_docs/2025.11.06 - Architecture - hearts-core crate.md`
-   - Complete model breakdown (Card, Hand, Trick, Round, Score, etc.)
-   - Game rules implementation
-   - Serialization system
-
-2. **hearts-ui crate:** `wrk_docs/2025.11.06 - Architecture - hearts-ui crate.md`
-   - Asset management (card atlas metadata)
-   - Theme system (color schemes)
-   - Resource loading patterns
-
-3. **AI Bot System:** `wrk_docs/2025.11.06 - Architecture - AI Bot System.md`
-   - All 6 modules detailed
-   - Normal vs Hard AI algorithms
-   - 60+ configuration parameters
-   - Belief system and void inference
-   - Performance characteristics
-
-4. **Platform Layer:** `wrk_docs/2025.11.06 - Architecture - Platform Layer.md`
-   - Win32 window management
-   - Direct2D rendering pipeline
-   - Animation system (3 types)
-   - Asset loading (WIC-based)
-   - Safety considerations (211 unsafe blocks)
-
-5. **Controller & Orchestration:** `wrk_docs/2025.11.06 - Architecture - Controller and Orchestration.md`
-   - Game flow state machines
-   - Bot integration patterns
-   - Threading model
-   - Telemetry collection
-
-6. **CLI & Evaluation:** `wrk_docs/2025.11.06 - Architecture - CLI and Evaluation System.md`
-   - 20+ CLI commands
-   - Output formats (console, CSV, JSON, NDJSON)
-   - Deterministic evaluation support
-
-7. **Build & Tooling:** `wrk_docs/2025.11.06 - Architecture - Build System and Tooling.md`
-   - Workspace structure and dependencies
-   - CI pipeline (3 jobs)
-   - 14 evaluation scripts
-   - Quality gates
-   - Testing infrastructure (74 files, 2 benchmarks)
-
----
-
-## Conclusion
-
-MDHearts demonstrates a **production-quality architecture** for a sophisticated card game implementation:
-
-- ✅ Clean 3-tier architecture with no circular dependencies
-- ✅ Sophisticated AI with 4 difficulty levels and 60+ tunable parameters
-- ✅ Native platform integration with hardware-accelerated rendering
-- ✅ Comprehensive evaluation tooling for AI research
-- ✅ Deterministic gameplay enabling reproducible testing
-- ✅ Type-safe Rust with zero warnings policy
-- ✅ Extensive documentation (162 design docs + comprehensive architecture analysis)
-
-**Architectural Highlights:**
-- Immutability and snapshot isolation for thread safety
-- Shallow search proving sufficient for strong play
-- Leverage-based adaptive search depth
-- Belief-guided opponent modeling
-- Extensive telemetry for AI research
-- Rich CLI tooling ecosystem
-
-**Recommended For:**
-- Card game AI implementations
-- Game AI research and education
-- Real-time AI systems requiring explainability
-- Native Windows game development
-- Rust game development patterns
-
-This architecture proves that **well-engineered heuristics + shallow search + opponent modeling** can produce expert-level play without deep search or machine learning, while maintaining real-time performance and full explainability.
-
-
-
+A test bot T plays against three copies of a baseline B. Each deal seed is played four
+times with T rotated through every seat, as full games to 100. Report T's points per round
+relative to the field (negative is better), win rate (25% is parity), moon rate and time
+per move, with 95% confidence intervals over seeds.

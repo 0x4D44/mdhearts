@@ -1,0 +1,128 @@
+//! # hearts-ai
+//!
+//! AI players for Hearts. Every bot implements [`Bot`] and receives only a
+//! [`PlayerView`] — the information its seat legitimately has — so no bot can peek at
+//! hidden hands. Bots are deterministic given their seed and use work budgets (not
+//! wall-clock time), which keeps them reproducible and WebAssembly-friendly.
+//!
+//! This file defines the stable contract used by the game session, UI and tools.
+
+use hearts_core::{Card, PlayerView, Rng64};
+use serde::{Deserialize, Serialize};
+
+/// A Hearts-playing agent.
+pub trait Bot: Send + std::fmt::Debug {
+    /// Short display name, e.g. `"Normal"`.
+    fn name(&self) -> &str;
+
+    /// Chooses three cards to pass. Called only during a passing round.
+    fn choose_pass(&mut self, view: &PlayerView) -> [Card; 3];
+
+    /// Chooses a card to play. Must return a card from `view.legal_plays()`.
+    fn choose_play(&mut self, view: &PlayerView) -> Card {
+        self.decide_play(view).card
+    }
+
+    /// Chooses a card and explains the choice (used for hints and debugging).
+    fn decide_play(&mut self, view: &PlayerView) -> Decision;
+}
+
+/// A play decision with optional per-card evaluations (higher = better for the bot).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub card: Card,
+    /// Candidate cards with scores, best first. May be empty if the bot does not rank.
+    pub ranked: Vec<(Card, f32)>,
+    /// A short human-readable reason, if the bot can give one.
+    pub reason: Option<String>,
+}
+
+impl Decision {
+    pub fn simple(card: Card) -> Decision {
+        Decision { card, ranked: Vec::new(), reason: None }
+    }
+}
+
+/// Player-facing difficulty levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Difficulty {
+    Easy,
+    #[default]
+    Normal,
+    Hard,
+    Expert,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 4] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard, Difficulty::Expert];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "Easy",
+            Difficulty::Normal => "Normal",
+            Difficulty::Hard => "Hard",
+            Difficulty::Expert => "Expert",
+        }
+    }
+}
+
+/// Creates a bot for a difficulty level.
+///
+/// Placeholder implementation: every level is currently the random bot until the AI
+/// strand lands the real players.
+pub fn make_bot(difficulty: Difficulty, seed: u64) -> Box<dyn Bot> {
+    let _ = difficulty;
+    Box::new(RandomBot::new(seed))
+}
+
+/// Plays uniformly random legal cards and passes three random cards. A baseline only.
+#[derive(Debug, Clone)]
+pub struct RandomBot {
+    rng: Rng64,
+}
+
+impl RandomBot {
+    pub fn new(seed: u64) -> RandomBot {
+        RandomBot { rng: Rng64::new(seed) }
+    }
+}
+
+impl Bot for RandomBot {
+    fn name(&self) -> &str {
+        "Random"
+    }
+
+    fn choose_pass(&mut self, view: &PlayerView) -> [Card; 3] {
+        let mut cards = view.hand().to_vec();
+        self.rng.shuffle(&mut cards);
+        [cards[0], cards[1], cards[2]]
+    }
+
+    fn decide_play(&mut self, view: &PlayerView) -> Decision {
+        let legal = view.legal_plays().to_vec();
+        Decision::simple(*self.rng.choose(&legal).expect("bot asked to play with no legal cards"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearts_core::{Action, Game, Rules};
+
+    #[test]
+    fn random_bots_finish_a_game() {
+        let mut g = Game::new(Rules::default(), 1);
+        let mut bots: Vec<Box<dyn Bot>> = (0..4).map(|i| make_bot(Difficulty::Normal, i)).collect();
+        while !g.is_over() {
+            let seat = g.awaiting()[0];
+            let v = g.view(seat);
+            let bot = &mut bots[seat.index()];
+            let a = if v.is_my_turn() {
+                Action::Play { seat, card: bot.choose_play(&v) }
+            } else {
+                Action::Pass { seat, cards: bot.choose_pass(&v) }
+            };
+            g.apply(a).unwrap();
+        }
+    }
+}

@@ -1,11 +1,15 @@
 [package]
 name = "hearts-core"
-version = "1.0.1"
-edition = "2024"
+description = "Deterministic Hearts rules engine: cards, rules, rounds, games, player views and replayable game records."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
-rand = { version = "0.8", features = ["std", "small_rng"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
-
+[lints]
+workspace = true
