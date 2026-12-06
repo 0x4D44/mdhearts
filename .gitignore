@@ -9,3 +9,6 @@ venv/
 env/
 *.tmp
 *.log
+
+# Agent worktrees (local only)
+.claude/worktrees/
