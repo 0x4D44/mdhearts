@@ -464,4 +464,25 @@ mod tests {
         c.penalty = [0, 0, 5, 0];
         assert_eq!(name(choose_shoot(&c)), "KH");
     }
+
+    #[test]
+    fn does_not_feed_a_moon_threat() {
+        let cfg = PolicyConfig::default();
+        let mut c = ctx("KH 2D", &["KC"], 1);
+        assert_eq!(name(choose_normal(&c, &cfg)), "KH");
+        c.penalty = [0, 20, 0, 0];
+        assert_eq!(name(choose_normal(&c, &cfg)), "2D");
+    }
+
+    #[test]
+    fn moon_strength_rates_dominant_hands() {
+        let strong = ctx("AH KH QH JH TH 9H 8H AS KS QS AC KC AD", &[], 0);
+        let weak = ctx("2H 3H 4C 5C 6D 7D 8S 9S 2S 3S 4D 5D 6C", &[], 0);
+        let cfg = PolicyConfig::default();
+        assert!(moon_strength(&strong) >= cfg.moon_attempt_strength);
+        assert!(moon_strength(&weak) < 5.0);
+        let mut blocked = strong;
+        blocked.penalty = [0, 1, 0, 0];
+        assert_eq!(moon_strength(&blocked), 0.0);
+    }
 }

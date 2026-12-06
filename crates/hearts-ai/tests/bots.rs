@@ -139,3 +139,40 @@ fn no_panics_over_many_games() {
         assert!(!stats.capped);
     }
 }
+
+/// With an overwhelming hand the search bot shoots the moon.
+#[test]
+fn search_bot_shoots_with_a_dominant_hand() {
+    use hearts_core::{Card, CardSet, PassDirection, PlayerView, Round, Seat};
+    let north: CardSet = [
+        "AH", "KH", "QH", "JH", "TH", "9H", "8H", "7H", "AS", "KS", "QS", "AC", "KC",
+    ]
+    .iter()
+    .map(|c| c.parse::<Card>().unwrap())
+    .collect();
+    let mut rest: Vec<Card> = (CardSet::FULL - north).to_vec();
+    let mut rng = hearts_core::Rng64::new(9);
+    rng.shuffle(&mut rest);
+    let mut hands = [north, CardSet::EMPTY, CardSet::EMPTY, CardSet::EMPTY];
+    for (i, c) in rest.into_iter().enumerate() {
+        hands[1 + i % 3].insert(c);
+    }
+    let mut round = Round::from_hands(Rules::default(), PassDirection::Hold, hands).unwrap();
+    let hard = AiConfig::Search(SearchConfig {
+        worlds: 30,
+        ..SearchConfig::hard()
+    });
+    let mut bots: Vec<Box<dyn Bot>> = vec![
+        make_bot_with(&hard, 1),
+        make_bot(Difficulty::Normal, 2),
+        make_bot(Difficulty::Normal, 3),
+        make_bot(Difficulty::Normal, 4),
+    ];
+    while !round.is_complete() {
+        let seat = round.to_play().unwrap();
+        let v = PlayerView::of_round(seat, &round);
+        let d = bots[seat.index()].decide_play(&v);
+        round.play(seat, d.card).unwrap();
+    }
+    assert_eq!(round.score().moon, Some(Seat::North));
+}
