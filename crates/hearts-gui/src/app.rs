@@ -478,11 +478,11 @@ impl HeartsApp {
 
 impl eframe::App for HeartsApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Animation clock: follows real time but advances at most 50 ms per frame, so a slow
+        // Animation clock: follows real time but advances at most 100 ms per frame, so a slow
         // first frame (texture upload) or a hidden tab does not skip animations.
         let real = ctx.input(|i| i.time);
         let dt = match self.last_real {
-            Some(prev) => (real - prev).clamp(0.0, 0.05),
+            Some(prev) => (real - prev).clamp(0.0, 0.1),
             None => 0.0,
         };
         self.last_real = Some(real);

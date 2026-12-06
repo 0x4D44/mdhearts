@@ -2,6 +2,11 @@
 //!
 //! Every effect is a short mono `f32` buffer built from noise bursts and bell-like tones.
 //! Generation is deterministic and fast (well under a millisecond per effect).
+// Desktop builds without the `native-audio` feature never play these buffers.
+#![cfg_attr(
+    all(not(target_arch = "wasm32"), not(feature = "native-audio")),
+    allow(dead_code)
+)]
 
 use std::f32::consts::TAU;
 

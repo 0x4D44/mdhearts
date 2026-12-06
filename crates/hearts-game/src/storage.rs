@@ -126,8 +126,10 @@ mod tests {
         save_settings(&mut st, &settings).unwrap();
         assert_eq!(load_settings(&st), settings);
 
-        let mut stats = LifetimeStats::default();
-        stats.games_played = 3;
+        let stats = LifetimeStats {
+            games_played: 3,
+            ..LifetimeStats::default()
+        };
         save_stats(&mut st, &stats).unwrap();
         assert_eq!(load_stats(&st), stats);
 

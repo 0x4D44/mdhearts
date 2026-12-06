@@ -205,7 +205,7 @@ impl Timeline {
             if let StepKind::Deal = head.kind {
                 // A soft card sound every few cards while dealing.
                 let p = head.progress(now);
-                if p < 1.0 && ((p * 52.0) as usize) % 4 == 0 {
+                if p < 1.0 && ((p * 52.0) as usize).is_multiple_of(4) {
                     cues.push(Sfx::Deal);
                 }
             }

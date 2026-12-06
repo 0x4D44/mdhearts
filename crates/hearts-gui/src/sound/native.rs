@@ -36,10 +36,10 @@ impl NativeAudio {
         let config = supported.config();
         let voices: Voices = Arc::new(Mutex::new(Vec::new()));
         let stream = match format {
-            SampleFormat::F32 => build::<f32>(&device, config.clone(), voices.clone()),
-            SampleFormat::I16 => build::<i16>(&device, config.clone(), voices.clone()),
-            SampleFormat::U16 => build::<u16>(&device, config.clone(), voices.clone()),
-            SampleFormat::I32 => build::<i32>(&device, config.clone(), voices.clone()),
+            SampleFormat::F32 => build::<f32>(&device, config, voices.clone()),
+            SampleFormat::I16 => build::<i16>(&device, config, voices.clone()),
+            SampleFormat::U16 => build::<u16>(&device, config, voices.clone()),
+            SampleFormat::I32 => build::<i32>(&device, config, voices.clone()),
             _ => None,
         }?;
         stream.play().ok()?;
