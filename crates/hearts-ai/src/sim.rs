@@ -302,8 +302,8 @@ impl Sim {
     /// Seat that has taken every penalty point so far, if exactly one seat has any.
     pub fn sole_point_taker(&self) -> Option<usize> {
         let mut who = None;
-        for s in 0..4 {
-            if self.penalty[s] > 0 {
+        for (s, &p) in self.penalty.iter().enumerate() {
+            if p > 0 {
                 if who.is_some() {
                     return None;
                 }

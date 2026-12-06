@@ -74,7 +74,7 @@ fn run_deals(test_cfg: &AiConfig, base_cfg: &AiConfig, args: &BenchArgs) -> Resu
                     let r = play_duplicate(Rules::default(), args.seed + i, &test, &base, Some(&clock), args.max_rounds);
                     out.lock().expect("no poisoned lock").push(r);
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if args.progress > 0 && d % args.progress == 0 {
+                    if args.progress > 0 && d.is_multiple_of(args.progress) {
                         let partial = summarize(&out.lock().expect("no poisoned lock"));
                         eprintln!(
                             "  {d}/{} deals: {:+.2} ±{:.2} pts/round",

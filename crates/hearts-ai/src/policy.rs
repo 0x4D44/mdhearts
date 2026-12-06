@@ -99,8 +99,8 @@ impl Ctx {
     /// The seat holding every point so far with at least `alarm` points (not `self.seat`).
     pub fn moon_threat(&self, alarm: u8) -> Option<usize> {
         let mut who = None;
-        for s in 0..4 {
-            if self.penalty[s] > 0 {
+        for (s, &p) in self.penalty.iter().enumerate() {
+            if p > 0 {
                 if who.is_some() {
                     return None;
                 }
@@ -127,15 +127,13 @@ pub fn moon_strength(ctx: &Ctx) -> f32 {
         let out = ctx.outstanding & suit_mask(suit);
         // Walk my cards from the top: a card is a winner if the outstanding cards above
         // it can be drawn by my higher cards.
-        let mut mine_above = 0u32;
-        for c in Bits(mine).collect::<Vec<_>>().into_iter().rev() {
+        for (mine_above, c) in Bits(mine).collect::<Vec<_>>().into_iter().rev().enumerate() {
             let higher_out = (out & above_in_suit(c)).count_ones();
-            if higher_out <= mine_above {
+            if higher_out <= mine_above as u32 {
                 s += 1.0;
             } else if c % 13 >= 9 {
                 s += 0.3;
             }
-            mine_above += 1;
         }
         if suit == 3 {
             s += 0.5 * mine.count_ones() as f32;
@@ -232,13 +230,13 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
             // Taking a point ends the threat.
             score += win * cfg.moon_block_value.min(cfg.point_cost * pts + 2.0);
         }
-    } else if let Some(t) = ctx.moon_threat(cfg.moon_alarm_points) {
-        if my_pts > 0.0 {
-            if current_seat == t {
-                score -= cfg.moon_feed_cost * my_pts;
-            } else {
-                score += cfg.moon_block_value * 0.5;
-            }
+    } else if let Some(t) = ctx.moon_threat(cfg.moon_alarm_points)
+        && my_pts > 0.0
+    {
+        if current_seat == t {
+            score -= cfg.moon_feed_cost * my_pts;
+        } else {
+            score += cfg.moon_block_value * 0.5;
         }
     }
 

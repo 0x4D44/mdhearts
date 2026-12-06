@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(s.first().unwrap().to_string(), "2C");
         assert_eq!(s.last().unwrap().to_string(), "3H");
         assert_eq!(s.highest_of(Suit::Spades).unwrap().to_string(), "AS");
-        assert_eq!(s.iter().rev().next().unwrap().to_string(), "3H");
+        assert_eq!(s.iter().next_back().unwrap().to_string(), "3H");
     }
 
     #[test]
