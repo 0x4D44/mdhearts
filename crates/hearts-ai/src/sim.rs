@@ -310,20 +310,6 @@ impl Sim {
         }
         awarded
     }
-
-    /// Seat that has taken every penalty point so far, if exactly one seat has any.
-    pub fn sole_point_taker(&self) -> Option<usize> {
-        let mut who = None;
-        for (s, &p) in self.penalty.iter().enumerate() {
-            if p > 0 {
-                if who.is_some() {
-                    return None;
-                }
-                who = Some(s);
-            }
-        }
-        who
-    }
 }
 
 /// Iterates the card indices of a mask, lowest first.

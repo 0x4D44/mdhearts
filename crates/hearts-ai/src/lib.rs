@@ -22,6 +22,7 @@ pub mod config;
 pub mod easy;
 pub mod endgame;
 pub mod evaluator;
+pub mod inference;
 pub mod knowledge;
 pub mod normal;
 pub mod pass;

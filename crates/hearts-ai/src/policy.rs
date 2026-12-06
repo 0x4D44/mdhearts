@@ -130,13 +130,18 @@ pub fn moon_strength(ctx: &Ctx) -> f32 {
         let out = ctx.outstanding & suit_mask(suit);
         // Walk my cards from the top: a card is a winner if the outstanding cards above
         // it can be drawn by my higher cards.
-        for (mine_above, c) in Bits(mine).collect::<Vec<_>>().into_iter().rev().enumerate() {
+        let mut mine_above = 0u32;
+        let mut rest = mine;
+        while rest != 0 {
+            let c = crate::sim::high(rest);
+            rest &= !(1u64 << c);
             let higher_out = (out & above_in_suit(c)).count_ones();
-            if higher_out <= mine_above as u32 {
+            if higher_out <= mine_above {
                 s += 1.0;
             } else if c % 13 >= 9 {
                 s += 0.3;
             }
+            mine_above += 1;
         }
         if suit == 3 {
             s += 0.5 * mine.count_ones() as f32;
@@ -458,5 +463,26 @@ mod tests {
         let mut c = ctx("2H 9H KH 3C", &["TH", "4H"], 0);
         c.penalty = [0, 0, 5, 0];
         assert_eq!(name(choose_shoot(&c)), "KH");
+    }
+
+    #[test]
+    fn does_not_feed_a_moon_threat() {
+        let cfg = PolicyConfig::default();
+        let mut c = ctx("KH 2D", &["KC"], 1);
+        assert_eq!(name(choose_normal(&c, &cfg)), "KH");
+        c.penalty = [0, 20, 0, 0];
+        assert_eq!(name(choose_normal(&c, &cfg)), "2D");
+    }
+
+    #[test]
+    fn moon_strength_rates_dominant_hands() {
+        let strong = ctx("AH KH QH JH TH 9H 8H AS KS QS AC KC AD", &[], 0);
+        let weak = ctx("2H 3H 4C 5C 6D 7D 8S 9S 2S 3S 4D 5D 6C", &[], 0);
+        let cfg = PolicyConfig::default();
+        assert!(moon_strength(&strong) >= cfg.moon_attempt_strength);
+        assert!(moon_strength(&weak) < 5.0);
+        let mut blocked = strong;
+        blocked.penalty = [0, 1, 0, 0];
+        assert_eq!(moon_strength(&blocked), 0.0);
     }
 }
