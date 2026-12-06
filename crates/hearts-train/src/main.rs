@@ -93,7 +93,8 @@ enum Cmd {
     /// Duplicate-format evaluation of a test bot against a field of three copies of another.
     ///
     /// Bot specs: random, first, heuristic, pimc[:WORLDS], nn:PATH[:TEMP], nn:shipped,
-    /// value:PATH[:WORLDS[:DEPTH]], ai:easy|normal|hard|expert.
+    /// value:PATH[:WORLDS[:DEPTH]], search[:WORLDS], prior:PATH:WEIGHT[:WORLDS],
+    /// ai:easy|normal|hard|expert.
     Bench {
         #[arg(long)]
         test: String,
