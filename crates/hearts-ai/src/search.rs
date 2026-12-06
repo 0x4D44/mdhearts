@@ -16,6 +16,7 @@
 use crate::config::SearchConfig;
 use crate::endgame::{Solver, utilities};
 use crate::evaluator::Evaluator;
+use crate::inference::log_likelihood;
 use crate::knowledge::Knowledge;
 use crate::pass::choose_pass;
 use crate::policy::{Ctx, Mode, choose, moon_strength};
@@ -110,9 +111,24 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
     let target = view.rules().target_score;
     let worlds = cfg.worlds.max(1);
     let rollouts = cfg.rollouts_per_world.max(1);
-    let mut n = 0u32;
-    for _ in 0..worlds {
-        let hands = sampler.sample(rng);
+    // Sample all worlds first so their inference weights can be normalized.
+    let mut sampled: Vec<([hearts_core::CardSet; 4], f64)> = (0..worlds)
+        .map(|_| {
+            let hands = sampler.sample(rng);
+            let ll = if cfg.inference_temperature > 0.0 {
+                log_likelihood(view, &hands, &cfg.policy, cfg.inference_temperature, cfg.inference_floor) as f64
+            } else {
+                0.0
+            };
+            (hands, ll)
+        })
+        .collect();
+    let max_ll = sampled.iter().map(|w| w.1).fold(f64::MIN, f64::max);
+    for w in sampled.iter_mut() {
+        w.1 = (w.1 - max_ll).exp();
+    }
+    let mut total_weight = 0.0f64;
+    for (hands, weight) in sampled {
         let world = view.world_with_hands(hands).expect("sampled worlds are consistent");
         let base = Sim::from_round(&world);
         let mut modes = [Mode::Normal; 4];
@@ -134,14 +150,15 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
             }
             if values.len() == cands.len() {
                 for (cand, v) in cands.iter_mut().zip(values) {
-                    cand.sum += v * rollouts as f64;
+                    cand.sum += weight * v;
                 }
-                n += rollouts;
+                total_weight += weight;
                 continue;
             }
         }
         for _ in 0..rollouts {
             let seed = rng.next_u64();
+            let w = weight / rollouts as f64;
             for cand in cands.iter_mut() {
                 let mut sim = base;
                 sim.play(cand.card);
@@ -149,14 +166,15 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
                 m[me] = cand.plan;
                 let mut r = Rng64::new(seed);
                 rollout(&mut sim, &m, cfg, &mut r);
-                cand.sum += utilities(sim.awards(), scores, target, &cfg.eval)[me] as f64;
+                cand.sum += w * utilities(sim.awards(), scores, target, &cfg.eval)[me] as f64;
             }
-            n += 1;
         }
+        total_weight += weight;
     }
+    let n = total_weight.max(1e-12);
     let mut out: Vec<(Card, Mode, f32)> = cands
         .iter()
-        .map(|c| (Card::from_index(c.card), c.plan, (c.sum / n.max(1) as f64) as f32))
+        .map(|c| (Card::from_index(c.card), c.plan, (c.sum / n) as f32))
         .collect();
     out.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
     out
