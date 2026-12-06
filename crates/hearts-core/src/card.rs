@@ -252,10 +252,7 @@ mod tests {
             let s = c.to_string();
             assert_eq!(s.parse::<Card>().unwrap(), c);
         }
-        assert_eq!(
-            "10h".parse::<Card>().unwrap(),
-            Card::new(Rank::Ten, Suit::Hearts)
-        );
+        assert_eq!("10h".parse::<Card>().unwrap(), Card::new(Rank::Ten, Suit::Hearts));
         assert!("1H".parse::<Card>().is_err());
         assert!("QX".parse::<Card>().is_err());
         assert!("".parse::<Card>().is_err());

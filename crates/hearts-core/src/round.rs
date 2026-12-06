@@ -112,11 +112,7 @@ impl Round {
             }
             all |= h;
         }
-        let direction = if rules.passing {
-            direction
-        } else {
-            PassDirection::Hold
-        };
+        let direction = if rules.passing { direction } else { PassDirection::Hold };
         let mut round = Round {
             rules,
             direction,
@@ -337,13 +333,7 @@ impl Round {
         if !self.legal_plays(seat).contains(card) {
             return Err(RuleError::IllegalPlay {
                 card,
-                reason: illegal_reason(
-                    hand,
-                    &self.trick,
-                    self.is_first_trick(),
-                    self.hearts_broken,
-                    card,
-                ),
+                reason: illegal_reason(hand, &self.trick, self.is_first_trick(), self.hearts_broken, card),
             });
         }
         // Validation complete; apply.
@@ -379,9 +369,7 @@ impl Round {
         let mut awarded = taken;
         if let Some(shooter) = moon {
             let jd = |s: Seat| {
-                if self.rules.jack_of_diamonds
-                    && self.taken[s.index()].contains(Card::JACK_OF_DIAMONDS)
-                {
+                if self.rules.jack_of_diamonds && self.taken[s.index()].contains(Card::JACK_OF_DIAMONDS) {
                     -10
                 } else {
                     0
@@ -390,18 +378,10 @@ impl Round {
             for s in Seat::ALL {
                 awarded[s.index()] = match self.rules.moon {
                     MoonScoring::AddToOthers => {
-                        if s == shooter {
-                            jd(s)
-                        } else {
-                            26 + jd(s)
-                        }
+                        if s == shooter { jd(s) } else { 26 + jd(s) }
                     }
                     MoonScoring::SubtractFromShooter => {
-                        if s == shooter {
-                            -26 + jd(s)
-                        } else {
-                            jd(s)
-                        }
+                        if s == shooter { -26 + jd(s) } else { jd(s) }
                     }
                 };
             }
@@ -460,17 +440,9 @@ pub(crate) fn legal_from(
     }
 }
 
-fn illegal_reason(
-    hand: CardSet,
-    trick: &Trick,
-    first_trick: bool,
-    hearts_broken: bool,
-    card: Card,
-) -> &'static str {
+fn illegal_reason(hand: CardSet, trick: &Trick, first_trick: bool, hearts_broken: bool, card: Card) -> &'static str {
     match trick.lead_suit() {
-        None if first_trick && hand.contains(Card::TWO_OF_CLUBS) => {
-            "the two of clubs must lead the first trick"
-        }
+        None if first_trick && hand.contains(Card::TWO_OF_CLUBS) => "the two of clubs must lead the first trick",
         None if card.is_heart() && !hearts_broken => "hearts have not been broken",
         Some(lead) if card.suit != lead && hand.has_suit(lead) => "you must follow suit",
         Some(_) if first_trick => "penalty cards cannot be played on the first trick",
@@ -484,10 +456,7 @@ mod tests {
     use crate::rng::Rng64;
 
     fn cs(cards: &str) -> CardSet {
-        cards
-            .split_whitespace()
-            .map(|c| c.parse::<Card>().unwrap())
-            .collect()
+        cards.split_whitespace().map(|c| c.parse::<Card>().unwrap()).collect()
     }
 
     /// Builds hands: seat N/E/S/W get the given cards, padded to 13 from the remaining deck
@@ -526,10 +495,7 @@ mod tests {
         let mut r = Round::deal(Rules::default(), PassDirection::Left, &mut rng);
         let before = r.clone();
         let c = r.hand(Seat::North).first().unwrap();
-        assert_eq!(
-            r.submit_pass(Seat::North, [c, c, c]),
-            Err(RuleError::DuplicatePassCard)
-        );
+        assert_eq!(r.submit_pass(Seat::North, [c, c, c]), Err(RuleError::DuplicatePassCard));
         let foreign = r.hand(Seat::East).first().unwrap();
         let mine = r.hand(Seat::North).to_vec();
         assert!(matches!(
@@ -541,11 +507,7 @@ mod tests {
 
     #[test]
     fn passes_resolve_in_each_direction() {
-        for dir in [
-            PassDirection::Left,
-            PassDirection::Right,
-            PassDirection::Across,
-        ] {
+        for dir in [PassDirection::Left, PassDirection::Right, PassDirection::Across] {
             let mut rng = Rng64::new(11);
             let mut r = Round::deal(Rules::default(), dir, &mut rng);
             let picks: Vec<[Card; 3]> = Seat::ALL
@@ -612,19 +574,12 @@ mod tests {
         let east = "AH KH QH JH TH 9H 8H 7H 6H 5H 4H 3H QS";
         let mut r = playing(["2C", east, "", ""]);
         r.play(Seat::North, Card::TWO_OF_CLUBS).unwrap();
-        assert_eq!(
-            r.legal_plays(Seat::East),
-            r.hand(Seat::East).of_suit(Suit::Hearts)
-        );
+        assert_eq!(r.legal_plays(Seat::East), r.hand(Seat::East).of_suit(Suit::Hearts));
 
         // With the rule relaxed, anything goes.
-        let rules = Rules {
-            points_on_first_trick: true,
-            ..Rules::default()
-        };
+        let rules = Rules { points_on_first_trick: true, ..Rules::default() };
         let east = "2D 3D AH KH QH JH TH 9H 8H 7H 6H 5H QS";
-        let mut r =
-            Round::from_hands(rules, PassDirection::Hold, hands(["2C", east, "", ""])).unwrap();
+        let mut r = Round::from_hands(rules, PassDirection::Hold, hands(["2C", east, "", ""])).unwrap();
         r.play(Seat::North, Card::TWO_OF_CLUBS).unwrap();
         assert_eq!(r.legal_plays(Seat::East).len(), 13);
     }
@@ -665,10 +620,7 @@ mod tests {
     #[test]
     fn queen_breaks_hearts_only_when_enabled() {
         let make = |qbh: bool| {
-            let rules = Rules {
-                queen_breaks_hearts: qbh,
-                ..Rules::default()
-            };
+            let rules = Rules { queen_breaks_hearts: qbh, ..Rules::default() };
             let mut r = Round::from_parts(
                 rules,
                 PassDirection::Hold,
@@ -734,17 +686,9 @@ mod tests {
         let s = moon_round(Rules::default()).score();
         assert_eq!(s.moon, Some(Seat::East));
         assert_eq!(s.awarded, [26, 0, 26, 26]);
-        let s = moon_round(Rules {
-            moon: MoonScoring::SubtractFromShooter,
-            ..Rules::default()
-        })
-        .score();
+        let s = moon_round(Rules { moon: MoonScoring::SubtractFromShooter, ..Rules::default() }).score();
         assert_eq!(s.awarded, [0, -26, 0, 0]);
-        let s = moon_round(Rules {
-            jack_of_diamonds: true,
-            ..Rules::default()
-        })
-        .score();
+        let s = moon_round(Rules { jack_of_diamonds: true, ..Rules::default() }).score();
         assert_eq!(s.awarded, [26, 0, 16, 26]);
         assert_eq!(s.taken, [0, 26, -10, 0]);
     }

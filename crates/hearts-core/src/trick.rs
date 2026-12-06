@@ -57,7 +57,8 @@ impl Trick {
 
     /// Plays in order as `(seat, card)`.
     pub fn plays(&self) -> impl Iterator<Item = (Seat, Card)> + '_ {
-        (0..self.len()).filter_map(move |i| self.cards[i].map(|c| (self.leader.offset(i), c)))
+        (0..self.len())
+            .filter_map(move |i| self.cards[i].map(|c| (self.leader.offset(i), c)))
     }
 
     /// The card `seat` played to this trick, if any.

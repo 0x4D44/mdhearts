@@ -34,11 +34,7 @@ impl Action {
 pub enum Event {
     /// A pass was recorded; `exchanged` is true when it was the last one and cards moved.
     Passed { seat: Seat, exchanged: bool },
-    Played {
-        seat: Seat,
-        card: Card,
-        outcome: PlayOutcome,
-    },
+    Played { seat: Seat, card: Card, outcome: PlayOutcome },
     /// The round finished and was scored; a new round has been dealt unless the game ended.
     RoundScored(Box<RoundResult>),
 }
@@ -53,10 +49,7 @@ pub enum GameError {
     #[error("unsupported record format {0}")]
     UnsupportedFormat(u32),
     #[error("record action {index} is invalid: {source}")]
-    BadRecord {
-        index: usize,
-        source: Box<GameError>,
-    },
+    BadRecord { index: usize, source: Box<GameError> },
     #[error("could not parse record: {0}")]
     Parse(String),
 }
@@ -230,11 +223,7 @@ impl Game {
             }
             Action::Play { seat, card } => {
                 let outcome = self.round.play(seat, card)?;
-                events.push(Event::Played {
-                    seat,
-                    card,
-                    outcome,
-                });
+                events.push(Event::Played { seat, card, outcome });
             }
         }
         self.actions.push(action);
@@ -287,20 +276,12 @@ mod tests {
     /// Plays a whole game with a trivial policy: pass the three highest, play the lowest.
     fn autoplay(g: &mut Game, max_actions: usize) {
         for _ in 0..max_actions {
-            let Some(&seat) = g.awaiting().first() else {
-                return;
-            };
+            let Some(&seat) = g.awaiting().first() else { return };
             let action = if g.round().to_play().is_some() {
-                Action::Play {
-                    seat,
-                    card: g.round().legal_plays(seat).first().unwrap(),
-                }
+                Action::Play { seat, card: g.round().legal_plays(seat).first().unwrap() }
             } else {
                 let v = g.round().hand(seat).to_vec();
-                Action::Pass {
-                    seat,
-                    cards: [v[12], v[11], v[10]],
-                }
+                Action::Pass { seat, cards: [v[12], v[11], v[10]] }
             };
             g.apply(action).unwrap();
         }
@@ -336,38 +317,20 @@ mod tests {
     #[test]
     fn invalid_record_is_rejected_not_panicking() {
         let mut rec = Game::new(Rules::default(), 1).record();
-        rec.actions.push(Action::Play {
-            seat: Seat::North,
-            card: Card::QUEEN_OF_SPADES,
-        });
-        assert!(matches!(
-            Game::from_record(&rec),
-            Err(GameError::BadRecord { index: 0, .. })
-        ));
+        rec.actions.push(Action::Play { seat: Seat::North, card: Card::QUEEN_OF_SPADES });
+        assert!(matches!(Game::from_record(&rec), Err(GameError::BadRecord { index: 0, .. })));
         assert!(GameRecord::from_json("{not json").is_err());
         rec.format = 99;
-        assert!(matches!(
-            Game::from_record(&rec),
-            Err(GameError::UnsupportedFormat(99))
-        ));
+        assert!(matches!(Game::from_record(&rec), Err(GameError::UnsupportedFormat(99))));
     }
 
     #[test]
     fn ties_share_the_win() {
-        let mut g = Game::new(
-            Rules {
-                target_score: 1,
-                ..Rules::default()
-            },
-            3,
-        );
+        let mut g = Game::new(Rules { target_score: 1, ..Rules::default() }, 3);
         autoplay(&mut g, 100_000);
         let out = g.outcome().unwrap();
         let low = out.scores.iter().min().unwrap();
-        let expected: Vec<Seat> = Seat::ALL
-            .into_iter()
-            .filter(|s| out.scores[s.index()] == *low)
-            .collect();
+        let expected: Vec<Seat> = Seat::ALL.into_iter().filter(|s| out.scores[s.index()] == *low).collect();
         assert_eq!(out.winners, expected);
     }
 
@@ -376,10 +339,7 @@ mod tests {
         let a = deal_round(&Rules::default(), 5, 3);
         let b = deal_round(&Rules::default(), 5, 3);
         assert_eq!(a, b);
-        assert_ne!(
-            deal_round(&Rules::default(), 5, 4).hand(Seat::North),
-            a.hand(Seat::North)
-        );
+        assert_ne!(deal_round(&Rules::default(), 5, 4).hand(Seat::North), a.hand(Seat::North));
         assert_eq!(a.direction(), PassDirection::Hold);
     }
 }
