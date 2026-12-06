@@ -18,7 +18,12 @@ pub struct TrickRecord {
 }
 
 impl TrickRecord {
-    pub fn from_trick(round_index: u32, number: usize, trick: &Trick, rules: &Rules) -> Option<TrickRecord> {
+    pub fn from_trick(
+        round_index: u32,
+        number: usize,
+        trick: &Trick,
+        rules: &Rules,
+    ) -> Option<TrickRecord> {
         let winner = trick.winner()?;
         Some(TrickRecord {
             round_index,
@@ -126,7 +131,10 @@ impl ScoreSheet {
     /// Seats currently on the lowest total (the leaders).
     pub fn leaders(&self) -> Vec<Seat> {
         let low = *self.totals.iter().min().expect("four totals");
-        Seat::ALL.into_iter().filter(|s| self.totals[s.index()] == low).collect()
+        Seat::ALL
+            .into_iter()
+            .filter(|s| self.totals[s.index()] == low)
+            .collect()
     }
 }
 
@@ -137,13 +145,21 @@ mod tests {
 
     fn play_actions(g: &mut Game, n: usize) {
         for _ in 0..n {
-            let Some(&seat) = g.awaiting().first() else { return };
+            let Some(&seat) = g.awaiting().first() else {
+                return;
+            };
             let v = g.view(seat);
             let a = if v.phase() == Phase::Passing {
                 let h = v.hand().to_vec();
-                Action::Pass { seat, cards: [h[0], h[1], h[2]] }
+                Action::Pass {
+                    seat,
+                    cards: [h[0], h[1], h[2]],
+                }
             } else {
-                Action::Play { seat, card: v.legal_plays().first().unwrap() }
+                Action::Play {
+                    seat,
+                    card: v.legal_plays().first().unwrap(),
+                }
             };
             g.apply(a).unwrap();
         }
@@ -192,7 +208,10 @@ mod tests {
 
     #[test]
     fn trick_points_sum_to_round_points_with_jack_of_diamonds() {
-        let rules = Rules { jack_of_diamonds: true, ..Rules::default() };
+        let rules = Rules {
+            jack_of_diamonds: true,
+            ..Rules::default()
+        };
         let mut g = Game::new(rules, 31);
         play_actions(&mut g, 56);
         let tricks = tricks_of_round(&g, 0);

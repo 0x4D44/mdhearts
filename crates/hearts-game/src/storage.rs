@@ -119,7 +119,10 @@ mod tests {
     #[test]
     fn settings_stats_and_game_round_trip() {
         let mut st = MemoryStorage::new();
-        let settings = Settings { difficulty: Difficulty::Expert, ..Settings::default() };
+        let settings = Settings {
+            difficulty: Difficulty::Expert,
+            ..Settings::default()
+        };
         save_settings(&mut st, &settings).unwrap();
         assert_eq!(load_settings(&st), settings);
 
@@ -128,7 +131,11 @@ mod tests {
         save_stats(&mut st, &stats).unwrap();
         assert_eq!(load_stats(&st), stats);
 
-        let mut session = Session::new(SessionConfig { seed: 77, difficulty: Difficulty::Hard, ..SessionConfig::default() });
+        let mut session = Session::new(SessionConfig {
+            seed: 77,
+            difficulty: Difficulty::Hard,
+            ..SessionConfig::default()
+        });
         session.run_bots_until_human();
         save_session(&mut st, &session).unwrap();
         let back = load_session(&st).unwrap();

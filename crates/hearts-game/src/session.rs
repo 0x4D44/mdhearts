@@ -195,7 +195,10 @@ impl Session {
 
     /// Identifies the current position; replies for other tickets are stale.
     pub fn ticket(&self) -> Ticket {
-        Ticket { generation: self.generation, action_count: self.game.actions().len() }
+        Ticket {
+            generation: self.generation,
+            action_count: self.game.actions().len(),
+        }
     }
 
     /// The human's information set (the only view a UI should render from).
@@ -225,7 +228,10 @@ impl Session {
 
     /// The next computer seat that must act, if any.
     pub fn bot_to_act(&self) -> Option<Seat> {
-        self.game.awaiting().into_iter().find(|&s| Some(s) != self.human)
+        self.game
+            .awaiting()
+            .into_iter()
+            .find(|&s| Some(s) != self.human)
     }
 
     /// The next bot decision to compute, if a bot must act.
@@ -274,14 +280,20 @@ impl Session {
 
     /// Turns a hint reply into advice, or `None` if the position has changed since.
     pub fn accept_hint(&self, reply: &BotReply) -> Option<Hint> {
-        if reply.purpose != Purpose::Hint || reply.ticket != self.ticket() || Some(reply.seat) != self.human {
+        if reply.purpose != Purpose::Hint
+            || reply.ticket != self.ticket()
+            || Some(reply.seat) != self.human
+        {
             return None;
         }
         let cards = match reply.action {
             Action::Pass { cards, .. } => cards.to_vec(),
             Action::Play { card, .. } => vec![card],
         };
-        Some(Hint { cards, reason: reply.reason.clone().unwrap_or_default() })
+        Some(Hint {
+            cards,
+            reason: reply.reason.clone().unwrap_or_default(),
+        })
     }
 
     /// A safe move for the bot due to act, used if its computation failed.
@@ -289,10 +301,23 @@ impl Session {
         let seat = self.bot_to_act()?;
         let view = self.game.view(seat);
         let action = match view.phase() {
-            Phase::Passing => Action::Pass { seat, cards: safe_pass(&view) },
-            _ => Action::Play { seat, card: safe_play(&view) },
+            Phase::Passing => Action::Pass {
+                seat,
+                cards: safe_pass(&view),
+            },
+            _ => Action::Play {
+                seat,
+                card: safe_play(&view),
+            },
         };
-        Some(BotReply { ticket: self.ticket(), purpose: Purpose::Move, seat, action, reason: None, fallback: true })
+        Some(BotReply {
+            ticket: self.ticket(),
+            purpose: Purpose::Move,
+            seat,
+            action,
+            reason: None,
+            fallback: true,
+        })
     }
 
     /// Computes and applies one bot move synchronously (tests, tools, simple front ends).
@@ -302,14 +327,12 @@ impl Session {
         self.apply_reply(&reply).ok()
     }
 
-    /// Steps bots until the human must act or the game ends. Returns all events.
+    /// Steps bots until no bot needs to act (the human must act, or the game is over).
+    /// During passing every bot passes, even though the human may pass first.
     pub fn run_bots_until_human(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        while self.human_turn().is_none() {
-            match self.step_bot() {
-                Some(e) => events.extend(e),
-                None => break,
-            }
+        while let Some(e) = self.step_bot() {
+            events.extend(e);
         }
         events
     }
@@ -348,7 +371,9 @@ impl Session {
     /// Rewinds to just before the human's previous decision. Pending bot replies become
     /// stale. Not available once the game is over (results are final).
     pub fn undo(&mut self) -> bool {
-        let Some(n) = self.undo_target() else { return false };
+        let Some(n) = self.undo_target() else {
+            return false;
+        };
         self.game = self.game.replay_prefix(n);
         self.generation += 1;
         true

@@ -79,12 +79,23 @@ impl BotJob {
                 let mut sorted = cards;
                 sorted.sort();
                 let reason = explain.then(|| explain_pass(&view, &sorted));
-                (Action::Pass { seat: self.seat, cards }, reason, !valid)
+                (
+                    Action::Pass {
+                        seat: self.seat,
+                        cards,
+                    },
+                    reason,
+                    !valid,
+                )
             }
             _ => {
                 let decision = bot.decide_play(&view);
                 let valid = view.legal_plays().contains(decision.card);
-                let card = if valid { decision.card } else { safe_play(&view) };
+                let card = if valid {
+                    decision.card
+                } else {
+                    safe_play(&view)
+                };
                 let reason = if !explain {
                     decision.reason
                 } else if valid {
@@ -92,10 +103,24 @@ impl BotJob {
                 } else {
                     Some(explain_play(&view, card))
                 };
-                (Action::Play { seat: self.seat, card }, reason, !valid)
+                (
+                    Action::Play {
+                        seat: self.seat,
+                        card,
+                    },
+                    reason,
+                    !valid,
+                )
             }
         };
-        Ok(BotReply { ticket: self.ticket, purpose: self.purpose, seat: self.seat, action, reason, fallback })
+        Ok(BotReply {
+            ticket: self.ticket,
+            purpose: self.purpose,
+            seat: self.seat,
+            action,
+            reason,
+            fallback,
+        })
     }
 
     pub fn to_json(&self) -> String {
@@ -142,9 +167,15 @@ pub fn safe_play(view: &PlayerView) -> Card {
                 .max()
                 .unwrap_or_else(|| follow.first().expect("non-empty"));
         }
-        return legal.iter().max_by_key(|c| danger(*c)).expect("a legal card exists");
+        return legal
+            .iter()
+            .max_by_key(|c| danger(*c))
+            .expect("a legal card exists");
     }
-    legal.iter().min_by_key(|c| (c.rank, c.suit == Suit::Hearts)).expect("a legal card exists")
+    legal
+        .iter()
+        .min_by_key(|c| (c.rank, c.suit == Suit::Hearts))
+        .expect("a legal card exists")
 }
 
 fn danger(card: Card) -> u32 {
@@ -167,7 +198,10 @@ mod tests {
 
     fn job_for(game: &Game, purpose: Purpose) -> BotJob {
         BotJob {
-            ticket: Ticket { generation: 0, action_count: game.actions().len() },
+            ticket: Ticket {
+                generation: 0,
+                action_count: game.actions().len(),
+            },
             purpose,
             seat: game.awaiting()[0],
             difficulty: Difficulty::Normal,
@@ -202,13 +236,24 @@ mod tests {
 
     #[test]
     fn rejects_seats_that_are_not_awaited() {
-        let mut game = Game::new(Rules { passing: false, ..Rules::default() }, 3);
+        let mut game = Game::new(
+            Rules {
+                passing: false,
+                ..Rules::default()
+            },
+            3,
+        );
         let mut job = job_for(&game, Purpose::Move);
         job.seat = job.seat.next();
         assert!(matches!(job.run(), Err(JobError::NothingToDecide(_))));
-        job.record.actions.push(Action::Play { seat: Seat::North, card: Card::QUEEN_OF_SPADES });
+        job.record.actions.push(Action::Play {
+            seat: Seat::North,
+            card: Card::QUEEN_OF_SPADES,
+        });
         assert!(matches!(job.run(), Err(JobError::Record(_))));
-        let _ = game.apply(job_for(&game, Purpose::Move).run().unwrap().action).unwrap();
+        let _ = game
+            .apply(job_for(&game, Purpose::Move).run().unwrap().action)
+            .unwrap();
     }
 
     #[test]

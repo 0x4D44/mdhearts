@@ -30,6 +30,15 @@ pub fn suit_name(suit: Suit) -> &'static str {
     }
 }
 
+fn singular(suit: Suit) -> &'static str {
+    match suit {
+        Suit::Clubs => "club",
+        Suit::Diamonds => "diamond",
+        Suit::Spades => "spade",
+        Suit::Hearts => "heart",
+    }
+}
+
 /// Why playing `card` is reasonable in `view`.
 pub fn explain_play(view: &PlayerView, card: Card) -> String {
     let trick = view.current_trick();
@@ -42,33 +51,66 @@ pub fn explain_play(view: &PlayerView, card: Card) -> String {
         return explain_lead(view, card);
     };
     let points: i32 = trick.cards().penalty() as i32;
-    let Some((_, winning)) = trick.current_winner() else {
+    let Some((winner, winning)) = trick.current_winner() else {
         return format!("Play {label}.");
     };
     if card.suit == lead {
         if card.rank < winning.rank {
             if points > 0 {
-                format!("Play under the {} so you don't take the {points} points in this trick.", card_label(winning))
+                format!(
+                    "Play under the {} so you don't take the {points} points in this trick.",
+                    card_label(winning)
+                )
             } else {
-                format!("Duck under the {} and let someone else take the trick.", card_label(winning))
+                format!(
+                    "Duck under the {} and let someone else take the trick.",
+                    card_label(winning)
+                )
             }
         } else if trick.len() == 3 && points == 0 {
-            format!("You play last and the trick is clean, so win it cheaply with {label} and shed a high {}.", suit_name(lead).trim_end_matches('s'))
+            format!(
+                "You play last and the trick is clean, so win it with {label} and shed a high {}.",
+                singular(lead)
+            )
         } else if legal.iter().all(|c| c.rank > winning.rank) {
-            format!("You can't duck the {}, so win with your highest {} and keep low cards for later.", card_label(winning), suit_name(lead))
+            let follow = legal.of_suit(lead);
+            let w = card_label(winning);
+            if follow.last() == Some(card) {
+                format!(
+                    "You can't duck the {w}, so win with your highest {} and keep low cards for later.",
+                    singular(lead)
+                )
+            } else if follow.first() == Some(card) {
+                format!("You can't duck the {w}; {label} wins it as cheaply as possible.")
+            } else {
+                format!("You can't duck the {w}; win the trick with {label}.")
+            }
         } else {
             format!("Take control with {label}.")
         }
     } else if card.is_queen_of_spades() {
-        format!("You're out of {}: dump the Q♠ on {}!", suit_name(lead), "the trick winner")
+        format!(
+            "You're out of {}: dump the Q♠ on {winner}!",
+            suit_name(lead)
+        )
     } else if card.is_heart() {
-        format!("You're out of {}, so unload the {label} — a heart someone else must take.", suit_name(lead))
+        format!(
+            "You're out of {}, so unload the {label} — a heart someone else must take.",
+            suit_name(lead)
+        )
     } else if card.rank >= Rank::Queen {
-        format!("You're out of {}: discard the dangerous {label} while it's safe.", suit_name(lead))
+        format!(
+            "You're out of {}: discard the dangerous {label} while it's safe.",
+            suit_name(lead)
+        )
     } else {
         let left = view.hand().count_suit(card.suit);
         if left == 1 {
-            format!("You're out of {}: discard {label} to void {} too.", suit_name(lead), suit_name(card.suit))
+            format!(
+                "You're out of {}: discard {label} to void {} too.",
+                suit_name(lead),
+                suit_name(card.suit)
+            )
         } else {
             format!("You're out of {}: discard {label}.", suit_name(lead))
         }
@@ -85,11 +127,17 @@ fn explain_lead(view: &PlayerView, card: Card) -> String {
         return format!("Lead the {label} to flush out the Q♠ safely.");
     }
     if card.rank <= Rank::Six {
-        return format!("Lead a low {} — someone else will most likely win the trick.", suit_name(card.suit).trim_end_matches('s'));
+        return format!(
+            "Lead a low {} — someone else will most likely win the trick.",
+            singular(card.suit)
+        );
     }
     let count = view.hand().count_suit(card.suit);
     if count <= 2 {
-        return format!("Lead {label} to run your short {} and create a void.", suit_name(card.suit));
+        return format!(
+            "Lead {label} to run your short {} and create a void.",
+            suit_name(card.suit)
+        );
     }
     format!("Lead {label}: it is the safest lead in your hand.")
 }
@@ -107,11 +155,22 @@ pub fn explain_pass(view: &PlayerView, cards: &[Card]) -> String {
         .filter(|c| c.rank > Rank::Queen)
         .collect();
     if !high_spades.is_empty() {
-        reasons.push(format!("shed {} that could catch the queen", cards_label(&high_spades)));
+        reasons.push(format!(
+            "shed {} that could catch the queen",
+            cards_label(&high_spades)
+        ));
     }
-    let high_hearts = set.of_suit(Suit::Hearts).iter().filter(|c| c.rank >= Rank::Ten).count();
+    let high_hearts = set
+        .of_suit(Suit::Hearts)
+        .iter()
+        .filter(|c| c.rank >= Rank::Ten)
+        .count();
     if high_hearts > 0 {
-        reasons.push(if high_hearts == 1 { "lose a high heart".to_string() } else { "lose high hearts".to_string() });
+        reasons.push(if high_hearts == 1 {
+            "lose a high heart".to_string()
+        } else {
+            "lose high hearts".to_string()
+        });
     }
     let remaining = view.hand() - set;
     for suit in [Suit::Clubs, Suit::Diamonds] {
@@ -122,17 +181,13 @@ pub fn explain_pass(view: &PlayerView, cards: &[Card]) -> String {
     if reasons.is_empty() {
         reasons.push("pass your most dangerous high cards".to_string());
     }
-    let mut text = reasons.join(", ");
-    if let Some(first) = text.get(..1) {
-        text = first.to_uppercase() + &text[1..];
-    }
-    format!("Pass {}: {text}.", cards_label(cards))
+    format!("Pass {}: {}.", cards_label(cards), reasons.join(", "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hearts_core::{CardSet, PassDirection, Round, Rules, Seat};
+    use hearts_core::{PassDirection, Round, Rules, Seat};
 
     fn c(s: &str) -> Card {
         s.parse().unwrap()
@@ -155,9 +210,11 @@ mod tests {
         let text = explain_pass(&view, &hand[10..13]);
         assert!(text.starts_with("Pass "), "{text}");
         let hold = Round::deal(Rules::default(), PassDirection::Hold, &mut rng);
-        let leader = Seat::ALL.into_iter().find(|&s| hold.hand(s).contains(Card::TWO_OF_CLUBS)).unwrap();
+        let leader = Seat::ALL
+            .into_iter()
+            .find(|&s| hold.hand(s).contains(Card::TWO_OF_CLUBS))
+            .unwrap();
         let v = PlayerView::of_round(leader, &hold);
         assert!(explain_play(&v, Card::TWO_OF_CLUBS).contains("2♣"));
-        let _ = CardSet::EMPTY;
     }
 }

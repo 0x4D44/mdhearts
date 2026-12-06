@@ -180,7 +180,9 @@ impl Settings {
 
     /// Parses settings, falling back to defaults for anything missing or invalid.
     pub fn from_json(s: &str) -> Option<Settings> {
-        serde_json::from_str::<Settings>(s).ok().map(Settings::sanitized)
+        serde_json::from_str::<Settings>(s)
+            .ok()
+            .map(Settings::sanitized)
     }
 }
 
@@ -202,7 +204,8 @@ mod tests {
 
     #[test]
     fn missing_and_unknown_fields_default() {
-        let s = Settings::from_json(r#"{"difficulty":"Hard","card_back":"from-the-future","x":1}"#).unwrap();
+        let s = Settings::from_json(r#"{"difficulty":"Hard","card_back":"from-the-future","x":1}"#)
+            .unwrap();
         assert_eq!(s.difficulty, Difficulty::Hard);
         assert_eq!(s.card_back, CardBack::Classic);
         assert_eq!(s.rules, Rules::default());

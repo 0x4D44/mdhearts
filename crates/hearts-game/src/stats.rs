@@ -20,8 +20,16 @@ pub struct GameSummary {
 }
 
 impl GameSummary {
-    pub fn new(human: Seat, difficulty: Difficulty, outcome: &GameOutcome, results: &[RoundResult]) -> GameSummary {
-        let moons = results.iter().filter(|r| r.score.moon == Some(human)).count() as u32;
+    pub fn new(
+        human: Seat,
+        difficulty: Difficulty,
+        outcome: &GameOutcome,
+        results: &[RoundResult],
+    ) -> GameSummary {
+        let moons = results
+            .iter()
+            .filter(|r| r.score.moon == Some(human))
+            .count() as u32;
         let moons_against = results
             .iter()
             .filter(|r| r.score.moon.is_some_and(|s| s != human))
@@ -95,7 +103,10 @@ impl LifetimeStats {
         } else {
             self.current_streak = 0;
         }
-        let level = self.by_difficulty.entry(game.difficulty.name().to_string()).or_default();
+        let level = self
+            .by_difficulty
+            .entry(game.difficulty.name().to_string())
+            .or_default();
         level.games += 1;
         if won {
             level.wins += 1;
@@ -112,7 +123,10 @@ impl LifetimeStats {
     }
 
     pub fn level(&self, difficulty: Difficulty) -> LevelStats {
-        self.by_difficulty.get(difficulty.name()).copied().unwrap_or_default()
+        self.by_difficulty
+            .get(difficulty.name())
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn to_json(&self) -> String {
@@ -134,7 +148,10 @@ mod tests {
             human: Seat::South,
             difficulty: Difficulty::Hard,
             scores,
-            winners: Seat::ALL.into_iter().filter(|s| scores[s.index()] == low).collect(),
+            winners: Seat::ALL
+                .into_iter()
+                .filter(|s| scores[s.index()] == low)
+                .collect(),
             rounds: 7,
             moons,
             moons_against: 1,
