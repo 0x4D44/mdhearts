@@ -1,0 +1,72 @@
+[package]
+name = "hearts-gui"
+description = "MDHearts: a cross-platform Hearts game (eframe/egui) for Windows, macOS, Linux and the web."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mdhearts"
+path = "src/main.rs"
+
+[features]
+default = ["native-audio"]
+# Sound output on desktop through cpal (Linux needs the ALSA headers: libasound2-dev).
+native-audio = ["dep:cpal"]
+
+[dependencies]
+hearts-core.workspace = true
+hearts-ai.workspace = true
+hearts-game.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "web_screen_reader",
+    "x11",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+directories = "6"
+cpal = { version = "0.18", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "BaseAudioContext",
+    "DedicatedWorkerGlobalScope",
+    "Document",
+    "Element",
+    "ErrorEvent",
+    "GainNode",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "MessageEvent",
+    "Storage",
+    "Window",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

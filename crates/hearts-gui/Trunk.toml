@@ -1,0 +1,8 @@
+# trunk configuration for the web build (see README.md).
+[build]
+target = "index.html"
+dist = "dist"
+# Relative URLs, so the site works from any sub-path.
+public_url = "./"
+# Stable file names: web/worker.js imports ./mdhearts.js.
+filehash = false

@@ -1,0 +1,17 @@
+[package]
+name = "hearts-game"
+description = "Game-session layer for Hearts UIs: seats, stepped bots, undo, hints, history, score sheet, stats, settings and save/restore."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hearts-core.workspace = true
+hearts-ai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

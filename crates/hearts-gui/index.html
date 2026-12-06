@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0b3a1e">
+    <meta name="description" content="MDHearts: the classic card game Hearts, in your browser.">
+    <title>MDHearts</title>
+    <base data-trunk-public-url />
+
+    <link data-trunk rel="rust" href="Cargo.toml" data-bin="mdhearts" data-target-name="mdhearts" />
+    <link data-trunk rel="copy-file" href="web/worker.js" />
+    <link data-trunk rel="icon" href="../../packaging/icons/png/mdhearts-32.png" />
+
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #0b3a1e;
+            color: #f0f0f0;
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        }
+        canvas#mdhearts_canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+            touch-action: none;
+        }
+        #loading {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            font-size: 20px;
+        }
+        #loading .suit { font-size: 48px; color: #ff6e6e; animation: pulse 1s ease-in-out infinite alternate; }
+        @keyframes pulse { from { opacity: 0.4; } to { opacity: 1; } }
+    </style>
+</head>
+<body>
+    <canvas id="mdhearts_canvas"></canvas>
+    <div id="loading"><div class="suit">&hearts;</div><p>Shuffling the deck&hellip;</p></div>
+    <noscript>MDHearts needs JavaScript and WebAssembly.</noscript>
+</body>
+</html>
