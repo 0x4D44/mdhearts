@@ -6,6 +6,36 @@
 //! wall-clock time), which keeps them reproducible and WebAssembly-friendly.
 //!
 //! This file defines the stable contract used by the game session, UI and tools.
+//!
+//! Levels (see `docs/ai.md` for the algorithms and benchmark results):
+//! * **Easy** ([`EasyBot`]): a few simple rules and occasional random cards.
+//! * **Normal** ([`HeuristicBot`]): a card-scoring policy with card counting, void
+//!   inference, moon attempts and moon blocking.
+//! * **Hard** and **Expert** ([`SearchBot`]): determinized Monte Carlo search over
+//!   hidden hands sampled consistently with voids and passes, with policy rollouts and
+//!   an exact endgame solver. Expert uses a larger budget.
+//!
+//! Every bot is configured by a typed [`AiConfig`]; [`make_bot_with`] builds one.
+
+pub mod arena;
+pub mod config;
+pub mod easy;
+pub mod endgame;
+pub mod evaluator;
+pub mod knowledge;
+pub mod normal;
+pub mod pass;
+pub mod policy;
+pub mod sampler;
+pub mod search;
+pub mod search_pass;
+pub mod sim;
+
+pub use config::{AiConfig, EasyConfig, EvalConfig, HeuristicConfig, PassConfig, PolicyConfig, SearchConfig};
+pub use easy::EasyBot;
+pub use evaluator::Evaluator;
+pub use normal::HeuristicBot;
+pub use search::SearchBot;
 
 use hearts_core::{Card, PlayerView, Rng64};
 use serde::{Deserialize, Serialize};
@@ -66,13 +96,19 @@ impl Difficulty {
     }
 }
 
-/// Creates a bot for a difficulty level.
-///
-/// Placeholder implementation: every level is currently the random bot until the AI
-/// strand lands the real players.
+/// Creates a bot for a difficulty level with its default configuration.
 pub fn make_bot(difficulty: Difficulty, seed: u64) -> Box<dyn Bot> {
-    let _ = difficulty;
-    Box::new(RandomBot::new(seed))
+    make_bot_with(&AiConfig::for_difficulty(difficulty), seed)
+}
+
+/// Creates a bot from an explicit configuration. Bots are deterministic given the seed.
+pub fn make_bot_with(config: &AiConfig, seed: u64) -> Box<dyn Bot> {
+    match config {
+        AiConfig::Random => Box::new(RandomBot::new(seed)),
+        AiConfig::Easy(c) => Box::new(EasyBot::new(c.clone(), seed)),
+        AiConfig::Heuristic(c) => Box::new(HeuristicBot::new(c.clone())),
+        AiConfig::Search(c) => Box::new(SearchBot::new(c.clone(), seed, config.name())),
+    }
 }
 
 /// Plays uniformly random legal cards and passes three random cards. A baseline only.

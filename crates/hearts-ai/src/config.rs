@@ -1,0 +1,280 @@
+//! Typed configuration for every bot. All structs deserialize with defaults for missing
+//! fields, so a settings file only needs the knobs it changes.
+
+use crate::Difficulty;
+use serde::{Deserialize, Serialize};
+
+/// Which bot to build and how it is tuned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AiConfig {
+    /// Uniformly random legal cards (a baseline for benchmarks).
+    Random,
+    /// Simple rules (the Easy level).
+    Easy(EasyConfig),
+    /// One-trick heuristic with card counting (the Normal level).
+    Heuristic(HeuristicConfig),
+    /// Determinized Monte Carlo search (the Hard and Expert levels).
+    Search(SearchConfig),
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        AiConfig::for_difficulty(Difficulty::Normal)
+    }
+}
+
+impl AiConfig {
+    /// The configuration used for a difficulty level.
+    pub fn for_difficulty(d: Difficulty) -> AiConfig {
+        match d {
+            Difficulty::Easy => AiConfig::Easy(EasyConfig::default()),
+            Difficulty::Normal => AiConfig::Heuristic(HeuristicConfig::default()),
+            Difficulty::Hard => AiConfig::Search(SearchConfig::hard()),
+            Difficulty::Expert => AiConfig::Search(SearchConfig::expert()),
+        }
+    }
+
+    /// Display name of the bot this config builds.
+    pub fn name(&self) -> &'static str {
+        match self {
+            AiConfig::Random => "Random",
+            AiConfig::Easy(_) => "Easy",
+            AiConfig::Heuristic(_) => "Normal",
+            AiConfig::Search(s) if *s == SearchConfig::expert() => "Expert",
+            AiConfig::Search(s) if *s == SearchConfig::hard() => "Hard",
+            AiConfig::Search(_) => "Search",
+        }
+    }
+}
+
+/// Easy: plays by a handful of simple rules with occasional mistakes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EasyConfig {
+    /// Probability of playing a random legal card instead of the rule-based choice.
+    pub mistake_rate: f64,
+}
+
+impl Default for EasyConfig {
+    fn default() -> Self {
+        EasyConfig { mistake_rate: 0.1 }
+    }
+}
+
+/// Weights of the card-scoring policy, in units of expected penalty points.
+///
+/// The same policy drives the Normal bot and the rollouts of the search bots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyConfig {
+    /// Cost per expected penalty point taken in the current trick.
+    pub point_cost: f32,
+    /// Cost of winning a trick at all (taking the lead).
+    pub win_cost: f32,
+    /// Chance that a later player holding a higher card of the led suit overtakes.
+    pub overtake: f32,
+    /// Danger of keeping the queen of spades with few spades to guard it.
+    pub queen_danger: f32,
+    /// Danger of keeping the ace or king of spades while the queen is out.
+    pub high_spade_danger: f32,
+    /// Danger of keeping the highest heart (scaled by rank).
+    pub heart_danger: f32,
+    /// Danger of keeping the highest card of another suit (scaled by rank).
+    pub high_card_danger: f32,
+    /// Bonus for playing the last card of a non-heart suit (scaled by tricks left).
+    pub void_bonus: f32,
+    /// Bonus for leading a low spade to flush out the queen.
+    pub flush_queen_bonus: f32,
+    /// Extra cost per rank step when leading (prefers low leads).
+    pub lead_rank_cost: f32,
+    /// A seat holding every point so far with at least this many is a moon threat.
+    pub moon_alarm_points: u8,
+    /// Cost per point fed to a moon threat.
+    pub moon_feed_cost: f32,
+    /// Value of taking a point (or giving one to a third player) to stop a moon.
+    pub moon_block_value: f32,
+    /// Hand-strength threshold (see `policy::moon_strength`) for attempting a moon.
+    pub moon_attempt_strength: f32,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        PolicyConfig {
+            point_cost: 1.0,
+            win_cost: 0.3,
+            overtake: 0.6,
+            queen_danger: 5.0,
+            high_spade_danger: 3.0,
+            heart_danger: 1.5,
+            high_card_danger: 0.8,
+            void_bonus: 1.0,
+            flush_queen_bonus: 1.0,
+            lead_rank_cost: 0.05,
+            moon_alarm_points: 8,
+            moon_feed_cost: 3.0,
+            moon_block_value: 8.0,
+            moon_attempt_strength: 10.0,
+        }
+    }
+}
+
+/// Card-passing heuristic weights.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassConfig {
+    /// Value of passing the queen of spades (when not well guarded).
+    pub queen: f32,
+    /// Value of passing the ace/king of spades (when the queen is not held).
+    pub high_spade: f32,
+    /// Value per rank step of passing a heart.
+    pub heart_rank: f32,
+    /// Value per rank step of passing a high club or diamond.
+    pub rank: f32,
+    /// Bonus for emptying a suit (clubs or diamonds).
+    pub void_bonus: f32,
+    /// Spades (besides the queen) needed to keep the queen guarded.
+    pub queen_guard: usize,
+}
+
+impl Default for PassConfig {
+    fn default() -> Self {
+        PassConfig {
+            queen: 12.0,
+            high_spade: 8.0,
+            heart_rank: 0.6,
+            rank: 0.5,
+            void_bonus: 4.0,
+            queen_guard: 4,
+        }
+    }
+}
+
+/// Normal: the scoring policy plus passing and game-score adjustments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeuristicConfig {
+    pub policy: PolicyConfig,
+    pub pass: PassConfig,
+    /// Extra weight on points taken once this seat is within 15 of the target.
+    pub near_target_caution: f32,
+    /// Allow deliberate moon attempts.
+    pub attempt_moons: bool,
+}
+
+impl Default for HeuristicConfig {
+    fn default() -> Self {
+        HeuristicConfig {
+            policy: PolicyConfig::default(),
+            pass: PassConfig::default(),
+            near_target_caution: 0.5,
+            attempt_moons: true,
+        }
+    }
+}
+
+/// How finished rollouts are scored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EvalConfig {
+    /// Weight of own points relative to the field average (1 = pure relative score).
+    pub relative_weight: f32,
+    /// Value (in points) of winning the game when the round ends it.
+    pub game_win_value: f32,
+}
+
+impl Default for EvalConfig {
+    fn default() -> Self {
+        EvalConfig {
+            relative_weight: 1.0,
+            game_win_value: 20.0,
+        }
+    }
+}
+
+/// Determinized Monte Carlo search (PIMC).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    /// Sampled worlds per decision (the work budget).
+    pub worlds: u32,
+    /// Rollouts per candidate move per world.
+    pub rollouts_per_world: u32,
+    /// Solve exactly once the seat to move holds at most this many cards (0 = never).
+    pub endgame_cards: u8,
+    /// Node limit for one exact solve (falls back to a rollout beyond it).
+    pub endgame_node_limit: u32,
+    /// Also evaluate a moon-shooting plan for this seat when the hand looks strong.
+    pub consider_moon: bool,
+    /// Hand-strength threshold for considering the moon plan (lower = more often).
+    pub moon_consider_strength: f32,
+    /// Probability that a rollout player picks a random legal card.
+    pub rollout_noise: f64,
+    /// Sampled deals for scoring candidate passes (0 = heuristic passing only).
+    pub pass_worlds: u32,
+    /// Candidate passes (best by heuristic) scored by simulation.
+    pub pass_candidates: u32,
+    /// Weight of a learned policy prior (see `Evaluator`) added to the search scores.
+    /// Ignored when no evaluator is attached.
+    pub prior_weight: f32,
+    /// Rollout policy weights.
+    pub policy: PolicyConfig,
+    /// Passing heuristic.
+    pub pass: PassConfig,
+    pub eval: EvalConfig,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig::hard()
+    }
+}
+
+impl SearchConfig {
+    pub fn hard() -> SearchConfig {
+        SearchConfig {
+            worlds: 60,
+            rollouts_per_world: 1,
+            endgame_cards: 3,
+            endgame_node_limit: 20_000,
+            consider_moon: true,
+            moon_consider_strength: 8.0,
+            rollout_noise: 0.0,
+            pass_worlds: 0,
+            pass_candidates: 10,
+            prior_weight: 0.0,
+            policy: PolicyConfig::default(),
+            pass: PassConfig::default(),
+            eval: EvalConfig::default(),
+        }
+    }
+
+    pub fn expert() -> SearchConfig {
+        SearchConfig {
+            worlds: 240,
+            endgame_cards: 4,
+            endgame_node_limit: 60_000,
+            ..SearchConfig::hard()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configs_round_trip_and_default_missing_fields() {
+        for d in Difficulty::ALL {
+            let c = AiConfig::for_difficulty(d);
+            let json = serde_json::to_string(&c).unwrap();
+            let back: AiConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, c);
+            assert_eq!(c.name(), d.name());
+        }
+        let c: AiConfig = serde_json::from_str(r#"{"kind":"search","worlds":7}"#).unwrap();
+        let AiConfig::Search(s) = c else { panic!() };
+        assert_eq!(s.worlds, 7);
+        assert_eq!(s.policy, PolicyConfig::default());
+    }
+}

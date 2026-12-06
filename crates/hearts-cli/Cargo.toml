@@ -1,0 +1,21 @@
+[package]
+name = "hearts-cli"
+description = "Command-line tools for MDHearts: AI benchmarks, decision explanations and game replays."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mdhearts-cli"
+path = "src/main.rs"
+
+[dependencies]
+hearts-core.workspace = true
+hearts-ai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true
