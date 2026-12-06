@@ -148,14 +148,20 @@ impl PlayerView {
         if self.round.phase() == Phase::Passing || self.passed_to() != Some(other) {
             return CardSet::EMPTY;
         }
-        let passed: CardSet = self.passed().map(|p| p.iter().collect()).unwrap_or_default();
+        let passed: CardSet = self
+            .passed()
+            .map(|p| p.iter().collect())
+            .unwrap_or_default();
         passed - self.played()
     }
 
     /// Suits `other` is known to be void in, from failing to follow suit.
     pub fn known_voids(&self, other: Seat) -> [bool; 4] {
         let mut void = [false; 4];
-        let tricks = self.completed_tricks().iter().chain(std::iter::once(self.current_trick()));
+        let tricks = self
+            .completed_tricks()
+            .iter()
+            .chain(std::iter::once(self.current_trick()));
         for t in tricks {
             if let Some(lead) = t.lead_suit()
                 && let Some(c) = t.card_of(other)
@@ -207,12 +213,16 @@ impl PlayerView {
                 return Err(RuleError::InvalidDeal("a card appears in two hands"));
             }
             if !self.known_cards_of(s).is_subset(h) {
-                return Err(RuleError::InvalidDeal("a passed card was moved away from its receiver"));
+                return Err(RuleError::InvalidDeal(
+                    "a passed card was moved away from its receiver",
+                ));
             }
             all |= h;
         }
         if all != self.unseen() {
-            return Err(RuleError::InvalidDeal("hidden hands must cover exactly the unseen cards"));
+            return Err(RuleError::InvalidDeal(
+                "hidden hands must cover exactly the unseen cards",
+            ));
         }
         let mut passes = [None; 4];
         passes[self.seat.index()] = self.passed();
@@ -247,7 +257,11 @@ mod tests {
             })
             .collect();
         for s in Seat::ALL {
-            g.apply(Action::Pass { seat: s, cards: picks[s.index()] }).unwrap();
+            g.apply(Action::Pass {
+                seat: s,
+                cards: picks[s.index()],
+            })
+            .unwrap();
         }
         let v = g.view(Seat::South);
         let to = v.passed_to().unwrap();
@@ -267,7 +281,10 @@ mod tests {
         let mut bad = truth;
         let x = bad[to.index()].first().unwrap();
         bad[to.index()].remove(x);
-        let other = Seat::ALL.into_iter().find(|&s| s != to && s != Seat::South).unwrap();
+        let other = Seat::ALL
+            .into_iter()
+            .find(|&s| s != to && s != Seat::South)
+            .unwrap();
         let y = bad[other.index()].first().unwrap();
         bad[other.index()].remove(y);
         bad[other.index()].insert(x);

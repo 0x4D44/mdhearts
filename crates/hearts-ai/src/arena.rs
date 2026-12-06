@@ -43,7 +43,11 @@ impl GameStats {
 
     /// Share of the win for `seat` (ties split).
     pub fn win_share(&self, seat: Seat) -> f64 {
-        if self.winners.contains(&seat) { 1.0 / self.winners.len() as f64 } else { 0.0 }
+        if self.winners.contains(&seat) {
+            1.0 / self.winners.len() as f64
+        } else {
+            0.0
+        }
     }
 }
 
@@ -51,7 +55,13 @@ impl GameStats {
 ///
 /// # Panics
 /// If a bot returns an illegal action: that is a bot bug.
-pub fn play_game(rules: Rules, seed: u64, bots: &mut [Box<dyn Bot>; 4], clock: Clock<'_>, max_rounds: u32) -> GameStats {
+pub fn play_game(
+    rules: Rules,
+    seed: u64,
+    bots: &mut [Box<dyn Bot>; 4],
+    clock: Clock<'_>,
+    max_rounds: u32,
+) -> GameStats {
     let mut g = Game::new(rules, seed);
     let mut stats = GameStats {
         seed,
@@ -76,9 +86,15 @@ pub fn play_game(rules: Rules, seed: u64, bots: &mut [Box<dyn Bot>; 4], clock: C
         let t0 = now();
         let action = if view.is_my_turn() {
             stats.moves[seat.index()] += 1;
-            Action::Play { seat, card: bot.choose_play(&view) }
+            Action::Play {
+                seat,
+                card: bot.choose_play(&view),
+            }
         } else {
-            Action::Pass { seat, cards: bot.choose_pass(&view) }
+            Action::Pass {
+                seat,
+                cards: bot.choose_pass(&view),
+            }
         };
         stats.think_secs[seat.index()] += now() - t0;
         let events = g
@@ -98,7 +114,10 @@ pub fn play_game(rules: Rules, seed: u64, bots: &mut [Box<dyn Bot>; 4], clock: C
         Some(o) => o.winners.clone(),
         None => {
             let low = *stats.final_scores.iter().min().expect("four scores");
-            Seat::ALL.into_iter().filter(|s| stats.final_scores[s.index()] == low).collect()
+            Seat::ALL
+                .into_iter()
+                .filter(|s| stats.final_scores[s.index()] == low)
+                .collect()
         }
     };
     stats.record = g.record();
@@ -129,7 +148,12 @@ impl DealResult {
     /// Test bot's average win share over the four games (0.25 = parity).
     pub fn win_rate(&self) -> f64 {
         let n = self.games.len().max(1) as f64;
-        self.games.iter().enumerate().map(|(i, g)| g.win_share(Seat::from_index(i))).sum::<f64>() / n
+        self.games
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g.win_share(Seat::from_index(i)))
+            .sum::<f64>()
+            / n
     }
 
     pub fn rounds(&self) -> usize {
@@ -189,7 +213,10 @@ pub fn play_duplicate(
             play_game(rules, deal_seed, &mut bots, clock, max_rounds)
         })
         .collect();
-    DealResult { seed: deal_seed, games }
+    DealResult {
+        seed: deal_seed,
+        games,
+    }
 }
 
 /// A mean with a 95% confidence half-width.
@@ -203,11 +230,21 @@ impl Stat {
     pub fn of(xs: &[f64]) -> Stat {
         let n = xs.len();
         if n == 0 {
-            return Stat { mean: 0.0, ci95: 0.0 };
+            return Stat {
+                mean: 0.0,
+                ci95: 0.0,
+            };
         }
         let mean = xs.iter().sum::<f64>() / n as f64;
-        let var = if n > 1 { xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64 } else { 0.0 };
-        Stat { mean, ci95: 1.96 * (var / n as f64).sqrt() }
+        let var = if n > 1 {
+            xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+        } else {
+            0.0
+        };
+        Stat {
+            mean,
+            ci95: 1.96 * (var / n as f64).sqrt(),
+        }
     }
 }
 
@@ -231,7 +268,10 @@ pub struct BenchSummary {
 }
 
 pub fn summarize(results: &[DealResult]) -> BenchSummary {
-    let rel: Vec<f64> = results.iter().map(DealResult::relative_points_per_round).collect();
+    let rel: Vec<f64> = results
+        .iter()
+        .map(DealResult::relative_points_per_round)
+        .collect();
     let win: Vec<f64> = results.iter().map(DealResult::win_rate).collect();
     let rounds: usize = results.iter().map(DealResult::rounds).sum();
     let (mut tm, mut fm) = (0u32, 0u32);
@@ -246,7 +286,13 @@ pub fn summarize(results: &[DealResult]) -> BenchSummary {
         timing.2 += t.2;
         timing.3 += t.3;
     }
-    let per100 = |m: f64| if rounds > 0 { 100.0 * m / rounds as f64 } else { 0.0 };
+    let per100 = |m: f64| {
+        if rounds > 0 {
+            100.0 * m / rounds as f64
+        } else {
+            0.0
+        }
+    };
     BenchSummary {
         deals: results.len(),
         games: results.iter().map(|r| r.games.len()).sum(),
@@ -257,7 +303,11 @@ pub fn summarize(results: &[DealResult]) -> BenchSummary {
         field_moons_per_100: per100(fm as f64 / 3.0),
         test_ms_per_move: 1000.0 * timing.0 / timing.1.max(1) as f64,
         baseline_ms_per_move: 1000.0 * timing.2 / timing.3.max(1) as f64,
-        capped_games: results.iter().flat_map(|r| &r.games).filter(|g| g.capped).count(),
+        capped_games: results
+            .iter()
+            .flat_map(|r| &r.games)
+            .filter(|g| g.capped)
+            .count(),
     }
 }
 

@@ -31,7 +31,9 @@ pub mod search;
 pub mod search_pass;
 pub mod sim;
 
-pub use config::{AiConfig, EasyConfig, EvalConfig, HeuristicConfig, PassConfig, PolicyConfig, SearchConfig};
+pub use config::{
+    AiConfig, EasyConfig, EvalConfig, HeuristicConfig, PassConfig, PolicyConfig, SearchConfig,
+};
 pub use easy::EasyBot;
 pub use evaluator::Evaluator;
 pub use normal::HeuristicBot;
@@ -69,7 +71,11 @@ pub struct Decision {
 
 impl Decision {
     pub fn simple(card: Card) -> Decision {
-        Decision { card, ranked: Vec::new(), reason: None }
+        Decision {
+            card,
+            ranked: Vec::new(),
+            reason: None,
+        }
     }
 }
 
@@ -84,7 +90,12 @@ pub enum Difficulty {
 }
 
 impl Difficulty {
-    pub const ALL: [Difficulty; 4] = [Difficulty::Easy, Difficulty::Normal, Difficulty::Hard, Difficulty::Expert];
+    pub const ALL: [Difficulty; 4] = [
+        Difficulty::Easy,
+        Difficulty::Normal,
+        Difficulty::Hard,
+        Difficulty::Expert,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -119,7 +130,9 @@ pub struct RandomBot {
 
 impl RandomBot {
     pub fn new(seed: u64) -> RandomBot {
-        RandomBot { rng: Rng64::new(seed) }
+        RandomBot {
+            rng: Rng64::new(seed),
+        }
     }
 }
 
@@ -136,7 +149,12 @@ impl Bot for RandomBot {
 
     fn decide_play(&mut self, view: &PlayerView) -> Decision {
         let legal = view.legal_plays().to_vec();
-        Decision::simple(*self.rng.choose(&legal).expect("bot asked to play with no legal cards"))
+        Decision::simple(
+            *self
+                .rng
+                .choose(&legal)
+                .expect("bot asked to play with no legal cards"),
+        )
     }
 }
 
@@ -154,9 +172,15 @@ mod tests {
             let v = g.view(seat);
             let bot = &mut bots[seat.index()];
             let a = if v.is_my_turn() {
-                Action::Play { seat, card: bot.choose_play(&v) }
+                Action::Play {
+                    seat,
+                    card: bot.choose_play(&v),
+                }
             } else {
-                Action::Pass { seat, cards: bot.choose_pass(&v) }
+                Action::Pass {
+                    seat,
+                    cards: bot.choose_pass(&v),
+                }
             };
             g.apply(a).unwrap();
         }

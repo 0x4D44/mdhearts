@@ -35,7 +35,12 @@ pub struct SearchBot {
 
 impl SearchBot {
     pub fn new(cfg: SearchConfig, seed: u64, name: &str) -> SearchBot {
-        SearchBot { cfg, rng: Rng64::new(seed), name: name.to_string(), evaluator: None }
+        SearchBot {
+            cfg,
+            rng: Rng64::new(seed),
+            name: name.to_string(),
+            evaluator: None,
+        }
     }
 
     /// Attaches a learned policy/value model (see [`Evaluator`]).
@@ -99,11 +104,23 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
     let k = Knowledge::from_view(view);
     let sampler = Sampler::new(&k);
     let root_ctx = Ctx::from_view(view, &k);
-    let mut cands: Vec<Candidate> = Bits(legal).map(|card| Candidate { card, plan: Mode::Normal, sum: 0.0 }).collect();
+    let mut cands: Vec<Candidate> = Bits(legal)
+        .map(|card| Candidate {
+            card,
+            plan: Mode::Normal,
+            sum: 0.0,
+        })
+        .collect();
     let my_cards = view.hand().len() as u8;
     let use_endgame = cfg.endgame_cards > 0 && my_cards <= cfg.endgame_cards;
     if cfg.consider_moon && !use_endgame && moon_strength(&root_ctx) >= cfg.moon_consider_strength {
-        let extra: Vec<Candidate> = Bits(legal).map(|card| Candidate { card, plan: Mode::Shoot, sum: 0.0 }).collect();
+        let extra: Vec<Candidate> = Bits(legal)
+            .map(|card| Candidate {
+                card,
+                plan: Mode::Shoot,
+                sum: 0.0,
+            })
+            .collect();
         cands.extend(extra);
     }
     let scores = view.scores();
@@ -113,11 +130,14 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
     let mut n = 0u32;
     for _ in 0..worlds {
         let hands = sampler.sample(rng);
-        let world = view.world_with_hands(hands).expect("sampled worlds are consistent");
+        let world = view
+            .world_with_hands(hands)
+            .expect("sampled worlds are consistent");
         let base = Sim::from_round(&world);
         let mut modes = [Mode::Normal; 4];
         for (s, m) in modes.iter_mut().enumerate() {
-            if s != me && moon_strength(&ctx_for_seat(&base, s)) >= cfg.policy.moon_attempt_strength {
+            if s != me && moon_strength(&ctx_for_seat(&base, s)) >= cfg.policy.moon_attempt_strength
+            {
                 *m = Mode::Shoot;
             }
         }
@@ -156,7 +176,13 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
     }
     let mut out: Vec<(Card, Mode, f32)> = cands
         .iter()
-        .map(|c| (Card::from_index(c.card), c.plan, (c.sum / n.max(1) as f64) as f32))
+        .map(|c| {
+            (
+                Card::from_index(c.card),
+                c.plan,
+                (c.sum / n.max(1) as f64) as f32,
+            )
+        })
         .collect();
     out.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
     out
@@ -171,14 +197,23 @@ impl Bot for SearchBot {
         if self.cfg.pass_worlds > 0 {
             return crate::search_pass::search_pass(view, &self.cfg, &mut self.rng)[0].0;
         }
-        choose_pass(view, &self.cfg.pass, &self.cfg.policy, self.cfg.consider_moon)
+        choose_pass(
+            view,
+            &self.cfg.pass,
+            &self.cfg.policy,
+            self.cfg.consider_moon,
+        )
     }
 
     fn decide_play(&mut self, view: &PlayerView) -> Decision {
         let legal = view.legal_plays();
         if legal.len() == 1 {
             let card = legal.first().expect("one legal card");
-            return Decision { card, ranked: vec![(card, 0.0)], reason: Some("only legal card".into()) };
+            return Decision {
+                card,
+                ranked: vec![(card, 0.0)],
+                reason: Some("only legal card".into()),
+            };
         }
         let mut ranked = search(view, &self.cfg, &mut self.rng);
         if let Some(ev) = &self.evaluator
@@ -208,6 +243,10 @@ impl Bot for SearchBot {
             })
             .map(|(c, _, v)| (c, v))
             .collect();
-        Decision { card, ranked, reason }
+        Decision {
+            card,
+            ranked,
+            reason,
+        }
     }
 }

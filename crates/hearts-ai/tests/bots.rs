@@ -6,7 +6,12 @@ use hearts_core::{Action, Game, MoonScoring, Rules};
 
 /// A small search budget so debug-mode tests stay fast.
 fn quick_search() -> AiConfig {
-    AiConfig::Search(SearchConfig { worlds: 6, pass_worlds: 4, pass_candidates: 4, ..SearchConfig::hard() })
+    AiConfig::Search(SearchConfig {
+        worlds: 6,
+        pass_worlds: 4,
+        pass_candidates: 4,
+        ..SearchConfig::hard()
+    })
 }
 
 fn configs() -> Vec<AiConfig> {
@@ -24,15 +29,31 @@ fn configs() -> Vec<AiConfig> {
 fn mixed_tables_play_legal_games_under_all_rule_variants() {
     let variants = [
         Rules::default(),
-        Rules { queen_breaks_hearts: true, jack_of_diamonds: true, ..Rules::default() },
-        Rules { points_on_first_trick: true, moon: MoonScoring::SubtractFromShooter, ..Rules::default() },
-        Rules { passing: false, target_score: 50, ..Rules::default() },
+        Rules {
+            queen_breaks_hearts: true,
+            jack_of_diamonds: true,
+            ..Rules::default()
+        },
+        Rules {
+            points_on_first_trick: true,
+            moon: MoonScoring::SubtractFromShooter,
+            ..Rules::default()
+        },
+        Rules {
+            passing: false,
+            target_score: 50,
+            ..Rules::default()
+        },
     ];
     let cfgs = configs();
     for (vi, rules) in variants.into_iter().enumerate() {
         for seed in 0..3u64 {
-            let mut bots: [Box<dyn Bot>; 4] =
-                std::array::from_fn(|s| make_bot_with(&cfgs[(s + seed as usize + vi) % cfgs.len()], seed * 10 + s as u64));
+            let mut bots: [Box<dyn Bot>; 4] = std::array::from_fn(|s| {
+                make_bot_with(
+                    &cfgs[(s + seed as usize + vi) % cfgs.len()],
+                    seed * 10 + s as u64,
+                )
+            });
             let stats = play_game(rules, seed + 100 * vi as u64, &mut bots, None, 300);
             assert!(!stats.capped, "variant {vi} seed {seed} did not finish");
             let replay = Game::from_record(&stats.record).expect("record replays");
@@ -47,8 +68,22 @@ fn mixed_tables_play_legal_games_under_all_rule_variants() {
 fn bots_are_deterministic() {
     for cfg in configs() {
         let f: BotFactory = &|s| make_bot_with(&cfg, s);
-        let a = play_duplicate(Rules::default(), 42, f, &|s| make_bot(Difficulty::Normal, s), None, 60);
-        let b = play_duplicate(Rules::default(), 42, f, &|s| make_bot(Difficulty::Normal, s), None, 60);
+        let a = play_duplicate(
+            Rules::default(),
+            42,
+            f,
+            &|s| make_bot(Difficulty::Normal, s),
+            None,
+            60,
+        );
+        let b = play_duplicate(
+            Rules::default(),
+            42,
+            f,
+            &|s| make_bot(Difficulty::Normal, s),
+            None,
+            60,
+        );
         assert_eq!(a, b, "{} is not deterministic", cfg.name());
     }
 }
@@ -80,7 +115,10 @@ fn decisions_rank_legal_cards() {
             plays += 1;
             Action::Play { seat, card: d.card }
         } else {
-            Action::Pass { seat, cards: bot.choose_pass(&v) }
+            Action::Pass {
+                seat,
+                cards: bot.choose_pass(&v),
+            }
         };
         g.apply(a).unwrap();
     }
@@ -89,9 +127,14 @@ fn decisions_rank_legal_cards() {
 /// Many fast games with the cheap bots: no panics, every game ends.
 #[test]
 fn no_panics_over_many_games() {
-    let cfgs = [AiConfig::Random, AiConfig::for_difficulty(Difficulty::Easy), AiConfig::for_difficulty(Difficulty::Normal)];
+    let cfgs = [
+        AiConfig::Random,
+        AiConfig::for_difficulty(Difficulty::Easy),
+        AiConfig::for_difficulty(Difficulty::Normal),
+    ];
     for seed in 0..60u64 {
-        let mut bots: [Box<dyn Bot>; 4] = std::array::from_fn(|s| make_bot_with(&cfgs[(s + seed as usize) % 3], seed + s as u64));
+        let mut bots: [Box<dyn Bot>; 4] =
+            std::array::from_fn(|s| make_bot_with(&cfgs[(s + seed as usize) % 3], seed + s as u64));
         let stats = play_game(Rules::default(), seed, &mut bots, None, 300);
         assert!(!stats.capped);
     }

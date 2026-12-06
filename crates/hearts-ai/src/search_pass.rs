@@ -14,9 +14,19 @@ use crate::sim::Sim;
 use hearts_core::{Card, CardSet, PlayerView, Rng64, Round, Seat};
 
 /// Scores candidate passes; returns them best first with their mean utilities.
-pub fn search_pass(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<([Card; 3], f32)> {
+pub fn search_pass(
+    view: &PlayerView,
+    cfg: &SearchConfig,
+    rng: &mut Rng64,
+) -> Vec<([Card; 3], f32)> {
     let me = view.seat();
-    let cands = ranked_passes(view, &cfg.pass, &cfg.policy, cfg.consider_moon, cfg.pass_candidates as usize);
+    let cands = ranked_passes(
+        view,
+        &cfg.pass,
+        &cfg.policy,
+        cfg.consider_moon,
+        cfg.pass_candidates as usize,
+    );
     if cands.len() <= 1 || cfg.pass_worlds == 0 {
         return cands;
     }
@@ -33,7 +43,9 @@ pub fn search_pass(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Ve
         for (i, c) in deck.into_iter().enumerate() {
             hands[others[i % 3].index()].insert(c);
         }
-        let Ok(round) = Round::from_hands(rules, view.direction(), hands) else { continue };
+        let Ok(round) = Round::from_hands(rules, view.direction(), hands) else {
+            continue;
+        };
         let passes: Vec<(Seat, [Card; 3])> = others
             .iter()
             .map(|&o| {
@@ -46,7 +58,8 @@ pub fn search_pass(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Ve
             for &(o, p) in &passes {
                 r.submit_pass(o, p).expect("heuristic passes are legal");
             }
-            r.submit_pass(me, *mine).expect("candidate passes are legal");
+            r.submit_pass(me, *mine)
+                .expect("candidate passes are legal");
             let mut sim = Sim::from_round(&r);
             let mut modes = [Mode::Normal; 4];
             for (s, m) in modes.iter_mut().enumerate() {
@@ -72,11 +85,16 @@ pub fn search_pass(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Ve
                 let ctx = Ctx::from_sim(&sim);
                 sim.play(choose(&ctx, modes[ctx.seat], &cfg.policy));
             }
-            sums[ci] += utilities(sim.awards(), scores, rules.target_score, &cfg.eval)[me.index()] as f64;
+            sums[ci] +=
+                utilities(sim.awards(), scores, rules.target_score, &cfg.eval)[me.index()] as f64;
         }
     }
     let n = cfg.pass_worlds as f64;
-    let mut out: Vec<([Card; 3], f32)> = cands.iter().zip(sums).map(|((t, _), s)| (*t, (s / n) as f32)).collect();
+    let mut out: Vec<([Card; 3], f32)> = cands
+        .iter()
+        .zip(sums)
+        .map(|((t, _), s)| (*t, (s / n) as f32))
+        .collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1));
     out
 }
