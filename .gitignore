@@ -12,3 +12,4 @@ env/
 
 # Agent worktrees (local only)
 .claude/worktrees/
+crates/hearts-gui/dist/
