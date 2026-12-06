@@ -70,16 +70,9 @@ pub fn choose_pass(
     ranked_passes(view, cfg, policy, allow_moon, 1)[0].0
 }
 
-/// The `n` best-scoring triples (best first) with their heuristic scores.
-pub fn ranked_passes(
-    view: &PlayerView,
-    cfg: &PassConfig,
-    policy: &PolicyConfig,
-    allow_moon: bool,
-    n: usize,
-) -> Vec<([Card; 3], f32)> {
+/// Moon strength of the hand before passing.
+pub fn hand_moon_strength(view: &PlayerView) -> f32 {
     let hand = view.hand().bits();
-    let cards: Vec<u8> = crate::sim::Bits(hand).collect();
     let ctx = Ctx {
         seat: view.seat().index(),
         hand,
@@ -93,8 +86,31 @@ pub fn ranked_passes(
         penalty: [0; 4],
         voids: [0; 4],
     };
+    moon_strength(&ctx)
+}
+
+/// The `n` best-scoring triples (best first) with their heuristic scores.
+pub fn ranked_passes(
+    view: &PlayerView,
+    cfg: &PassConfig,
+    policy: &PolicyConfig,
+    allow_moon: bool,
+    n: usize,
+) -> Vec<([Card; 3], f32)> {
     // Passing away three cards makes the hand weaker; require a clear margin.
-    let moon = allow_moon && moon_strength(&ctx) >= policy.moon_attempt_strength + 1.0;
+    let moon = allow_moon && hand_moon_strength(view) >= policy.moon_attempt_strength + 1.0;
+    ranked_with(view, cfg, moon, n)
+}
+
+/// The `n` best triples for a normal (`moon = false`) or moon-shooting hand.
+pub fn ranked_with(
+    view: &PlayerView,
+    cfg: &PassConfig,
+    moon: bool,
+    n: usize,
+) -> Vec<([Card; 3], f32)> {
+    let hand = view.hand().bits();
+    let cards: Vec<u8> = crate::sim::Bits(hand).collect();
     let values: Vec<f32> = cards
         .iter()
         .map(|&c| {
