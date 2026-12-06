@@ -119,7 +119,14 @@ pub fn make_bot_with(config: &AiConfig, seed: u64) -> Box<dyn Bot> {
         AiConfig::Random => Box::new(RandomBot::new(seed)),
         AiConfig::Easy(c) => Box::new(EasyBot::new(c.clone(), seed)),
         AiConfig::Heuristic(c) => Box::new(HeuristicBot::new(c.clone())),
-        AiConfig::Search(c) => Box::new(SearchBot::new(c.clone(), seed, config.name())),
+        AiConfig::Search(c) => {
+            let bot = SearchBot::new(c.clone(), seed, config.name());
+            if c.prior_weight > 0.0 {
+                Box::new(bot.with_evaluator(Box::new(evaluator::NnEvaluator::shipped())))
+            } else {
+                Box::new(bot)
+            }
+        }
     }
 }
 

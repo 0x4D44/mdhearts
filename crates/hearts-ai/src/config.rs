@@ -101,20 +101,21 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
-            point_cost: 1.0,
-            win_cost: 0.3,
-            overtake: 0.6,
+            // Tuned by coordinate search in self-play (2000 duplicate deals per step).
+            point_cost: 1.25,
+            win_cost: 0.18,
+            overtake: 0.45,
             queen_danger: 5.0,
             high_spade_danger: 3.0,
-            heart_danger: 1.5,
-            high_card_danger: 0.8,
+            heart_danger: 1.05,
+            high_card_danger: 1.04,
             void_bonus: 1.0,
-            flush_queen_bonus: 1.0,
+            flush_queen_bonus: 2.5,
             lead_rank_cost: 0.05,
             moon_alarm_points: 8,
             moon_feed_cost: 3.0,
-            moon_block_value: 8.0,
-            moon_attempt_strength: 10.0,
+            moon_block_value: 4.0,
+            moon_attempt_strength: 10.7,
         }
     }
 }
@@ -140,12 +141,13 @@ pub struct PassConfig {
 impl Default for PassConfig {
     fn default() -> Self {
         PassConfig {
+            // Tuned by coordinate search in self-play (2000 duplicate deals per step).
             queen: 12.0,
-            high_spade: 8.0,
-            heart_rank: 0.6,
-            rank: 0.5,
-            void_bonus: 4.0,
-            queen_guard: 4,
+            high_spade: 12.0,
+            heart_rank: 0.36,
+            rank: 0.3,
+            void_bonus: 6.4,
+            queen_guard: 3,
         }
     }
 }

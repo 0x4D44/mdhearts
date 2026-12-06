@@ -1477,6 +1477,7 @@ name = "hearts-ai"
 version = "2.0.0"
 dependencies = [
  "hearts-core",
+ "hearts-nn",
  "serde",
  "serde_json",
 ]
