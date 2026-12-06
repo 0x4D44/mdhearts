@@ -210,6 +210,11 @@ pub struct SearchConfig {
     pub moon_consider_strength: f32,
     /// Probability that a rollout player picks a random legal card.
     pub rollout_noise: f64,
+    /// Softmax temperature (in points) of the opponent model used to weight sampled
+    /// worlds by how well they explain the opponents' plays (0 = uniform weights).
+    pub inference_temperature: f32,
+    /// Uniform probability mixed into the opponent model so no world is ruled out.
+    pub inference_floor: f32,
     /// Sampled deals for scoring candidate passes (0 = heuristic passing only).
     pub pass_worlds: u32,
     /// Candidate passes (best by heuristic) scored by simulation.
@@ -240,6 +245,8 @@ impl SearchConfig {
             consider_moon: true,
             moon_consider_strength: 8.0,
             rollout_noise: 0.0,
+            inference_temperature: 0.0,
+            inference_floor: 0.1,
             pass_worlds: 0,
             pass_candidates: 10,
             prior_weight: 0.0,
