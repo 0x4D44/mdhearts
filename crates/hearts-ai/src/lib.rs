@@ -28,6 +28,7 @@ pub mod pass;
 pub mod policy;
 pub mod sampler;
 pub mod search;
+pub mod search_pass;
 pub mod sim;
 
 pub use config::{AiConfig, EasyConfig, EvalConfig, HeuristicConfig, PassConfig, PolicyConfig, SearchConfig};

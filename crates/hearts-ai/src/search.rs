@@ -168,6 +168,9 @@ impl Bot for SearchBot {
     }
 
     fn choose_pass(&mut self, view: &PlayerView) -> [Card; 3] {
+        if self.cfg.pass_worlds > 0 {
+            return crate::search_pass::search_pass(view, &self.cfg, &mut self.rng)[0].0;
+        }
         choose_pass(view, &self.cfg.pass, &self.cfg.policy, self.cfg.consider_moon)
     }
 

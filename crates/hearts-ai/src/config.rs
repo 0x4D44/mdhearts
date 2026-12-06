@@ -210,6 +210,10 @@ pub struct SearchConfig {
     pub moon_consider_strength: f32,
     /// Probability that a rollout player picks a random legal card.
     pub rollout_noise: f64,
+    /// Sampled deals for scoring candidate passes (0 = heuristic passing only).
+    pub pass_worlds: u32,
+    /// Candidate passes (best by heuristic) scored by simulation.
+    pub pass_candidates: u32,
     /// Weight of a learned policy prior (see `Evaluator`) added to the search scores.
     /// Ignored when no evaluator is attached.
     pub prior_weight: f32,
@@ -236,6 +240,8 @@ impl SearchConfig {
             consider_moon: true,
             moon_consider_strength: 8.0,
             rollout_noise: 0.0,
+            pass_worlds: 0,
+            pass_candidates: 10,
             prior_weight: 0.0,
             policy: PolicyConfig::default(),
             pass: PassConfig::default(),

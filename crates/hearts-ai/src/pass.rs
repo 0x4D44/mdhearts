@@ -54,6 +54,17 @@ fn moon_value(hand: u64, c: u8) -> f32 {
 
 /// Picks three cards to pass.
 pub fn choose_pass(view: &PlayerView, cfg: &PassConfig, policy: &PolicyConfig, allow_moon: bool) -> [Card; 3] {
+    ranked_passes(view, cfg, policy, allow_moon, 1)[0].0
+}
+
+/// The `n` best-scoring triples (best first) with their heuristic scores.
+pub fn ranked_passes(
+    view: &PlayerView,
+    cfg: &PassConfig,
+    policy: &PolicyConfig,
+    allow_moon: bool,
+    n: usize,
+) -> Vec<([Card; 3], f32)> {
     let hand = view.hand().bits();
     let cards: Vec<u8> = crate::sim::Bits(hand).collect();
     let ctx = Ctx {
@@ -75,7 +86,7 @@ pub fn choose_pass(view: &PlayerView, cfg: &PassConfig, policy: &PolicyConfig, a
         .iter()
         .map(|&c| if moon { moon_value(hand, c) } else { card_value(hand, c, cfg) })
         .collect();
-    let mut best = (f32::MIN, [0usize, 1, 2]);
+    let mut all: Vec<(f32, [usize; 3])> = Vec::with_capacity(286);
     for i in 0..cards.len() {
         for j in i + 1..cards.len() {
             for k in j + 1..cards.len() {
@@ -88,13 +99,14 @@ pub fn choose_pass(view: &PlayerView, cfg: &PassConfig, policy: &PolicyConfig, a
                         s += cfg.void_bonus;
                     }
                 }
-                if s > best.0 {
-                    best = (s, [i, j, k]);
-                }
+                all.push((s, [i, j, k]));
             }
         }
     }
-    best.1.map(|i| Card::from_index(cards[i]))
+    // Stable order: score descending, then enumeration order.
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    all.truncate(n.max(1));
+    all.into_iter().map(|(s, t)| (t.map(|i| Card::from_index(cards[i])), s)).collect()
 }
 
 #[cfg(test)]
