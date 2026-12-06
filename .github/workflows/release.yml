@@ -1,0 +1,214 @@
+name: Release
+
+# Push a tag such as v2.0.0 (or v2.1.0-rc.1 for a pre-release) to build every
+# package and publish a GitHub release. Run it by hand (workflow_dispatch) to
+# build the packages as workflow artifacts without publishing anything.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            base=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            version="$base-dev.${GITHUB_SHA::7}"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$version' is not a semantic version (tag must look like v2.0.0)"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Version: $version (prerelease: $prerelease)"
+
+  windows:
+    name: Windows x64
+    needs: meta
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          save-if: false
+      - run: cargo build --release -p hearts-gui -p hearts-cli
+      - name: Zip
+        shell: pwsh
+        run: |
+          $name = "mdhearts-$env:VERSION-windows-x64"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item target/release/mdhearts.exe, target/release/mdhearts-cli.exe $stage
+          foreach ($doc in 'README.md', 'LICENSE', 'CHANGELOG.md') {
+            if (Test-Path $doc) { Copy-Item $doc $stage }
+          }
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $roots = @(${env:ProgramFiles(x86)}, $env:ProgramFiles)
+          $iscc = Get-ChildItem -Path ($roots | ForEach-Object { Join-Path $_ 'Inno Setup*\ISCC.exe' }) -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --yes --no-progress
+            $iscc = Get-ChildItem -Path ($roots | ForEach-Object { Join-Path $_ 'Inno Setup*\ISCC.exe' }) |
+              Select-Object -First 1
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
+          & $iscc.FullName "/DMyAppVersion=$env:VERSION" "/DSourceDir=$PWD\target\release" "/O$PWD\dist" installers\Hearts.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    needs: meta
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          save-if: false
+      - run: cargo build --release -p hearts-gui -p hearts-cli --target aarch64-apple-darwin
+      - run: cargo build --release -p hearts-gui -p hearts-cli --target x86_64-apple-darwin
+      - name: lipo
+        run: |
+          mkdir -p universal dist
+          for bin in mdhearts mdhearts-cli; do
+            lipo -create -output "universal/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin"
+            lipo -info "universal/$bin"
+          done
+      - name: App bundle, dmg and zip
+        run: |
+          app=$(packaging/macos/make_app.sh universal/mdhearts "$VERSION" "$RUNNER_TEMP/app")
+          packaging/macos/make_dmg.sh "$app" "dist/mdhearts-$VERSION-macos-universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/mdhearts-$VERSION-macos-universal.zip"
+          tar -C universal -czf "dist/mdhearts-cli-$VERSION-macos-universal.tar.gz" mdhearts-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64
+    needs: meta
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/linux-deps
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          save-if: false
+      - run: cargo build --release -p hearts-gui -p hearts-cli
+      - name: Tarball
+        run: packaging/linux/make_tarball.sh target/release "$VERSION" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: dist/*
+          if-no-files-found: error
+
+  web:
+    name: Web (wasm)
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          save-if: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      # A relative public URL lets the zip be served from any path.
+      - name: trunk build --release
+        working-directory: crates/hearts-gui
+        run: trunk build --release --public-url ./ --dist dist
+      - name: Zip
+        run: |
+          mkdir -p dist
+          name="mdhearts-$VERSION-web"
+          cp -R crates/hearts-gui/dist "$RUNNER_TEMP/$name"
+          (cd "$RUNNER_TEMP" && zip -qr "$GITHUB_WORKSPACE/dist/$name.zip" "$name")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-web
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: github.ref_type == 'tag'
+    needs: [meta, windows, macos, linux, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: MD Hearts ${{ needs.meta.outputs.version }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

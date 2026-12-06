@@ -1,0 +1,22 @@
+[package]
+name = "hearts-train"
+description = "Self-play data generation, neural-network training and duplicate-format evaluation for hearts-nn."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hearts-train"
+path = "src/main.rs"
+
+[dependencies]
+hearts-core.workspace = true
+hearts-ai.workspace = true
+hearts-nn = { path = "../hearts-nn" }
+ndarray = { version = "0.16", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true

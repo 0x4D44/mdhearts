@@ -2,90 +2,90 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   pull_request:
-    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/linux-deps
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
   test:
-    name: Tests (Rust stable)
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    env:
-      CARGO_TERM_COLOR: always
-      MDH_DEBUG_LOGS: "0"
-      MDH_CLI_POPUPS: "0"
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - name: Build
-        run: cargo build --all --release
-      - name: Test
-        run: cargo test --all --verbose
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace
 
-  eval-smoke:
-    name: Eval helper smoke (Linux)
+  wasm:
+    name: wasm32 + trunk
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    env:
-      CARGO_TERM_COLOR: always
-      MDH_DEBUG_LOGS: "0"
-      MDH_HARD_DETERMINISTIC: "1"
-      MDH_HARD_TEST_STEPS: "60"
-      MDH_FEATURE_HARD_STAGE12: "1"
-      SEAT_START_WEST: "1000"
-      SEAT_START_SOUTH: "1080"
-      SEAT_START_EAST: "2000"
-      SEAT_START_NORTH: "1100"
-      COUNT_WEST: "5"
-      COUNT_SOUTH: "5"
-      COUNT_EAST: "5"
-      COUNT_NORTH: "5"
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Run eval helper (bash)
-        run: |
-          chmod +x tools/run_eval.sh
-          ./tools/run_eval.sh
-
-  ultra-smoke:
-    name: Ultra-fast smoke (Linux, PR)
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    env:
-      CARGO_TERM_COLOR: always
-      MDH_DEBUG_LOGS: "0"
-      MDH_HARD_DETERMINISTIC: "1"
-      MDH_HARD_TEST_STEPS: "60"
-      MDH_FEATURE_HARD_STAGE12: "1"
-      SMOKE_COUNT: "2"
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Ultra-fast smokes (1-seed per seat, NNHH+HHNN)
-        run: |
-          chmod +x tools/smoke_fast.sh
-          ./tools/smoke_fast.sh 100
-      - name: Validate smoke CSVs
-        run: |
-          chmod +x tools/check_smoke_artifacts.sh
-          ./tools/check_smoke_artifacts.sh designs/tuning/stage1/smoke_release
-      - name: Upload smoke CSVs
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
         with:
-          name: stage1-ultra-smoke-csv
-          path: designs/tuning/stage1/smoke_release/*.csv
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The crates that must run in the browser (see ARCHITECTURE.md).
+      - name: Build library crates and GUI for wasm32
+        run: >-
+          cargo build --target wasm32-unknown-unknown
+          -p hearts-core -p hearts-ai -p hearts-nn -p hearts-game -p hearts-gui
+      - name: Clippy for wasm32 (checks cfg(target_arch = "wasm32") code)
+        run: >-
+          cargo clippy --target wasm32-unknown-unknown
+          -p hearts-core -p hearts-ai -p hearts-nn -p hearts-game -p hearts-gui
+          -- -D warnings
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: trunk build --release
+        working-directory: crates/hearts-gui
+        run: trunk build --release --dist dist

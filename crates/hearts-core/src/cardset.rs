@@ -97,7 +97,12 @@ impl CardSet {
     /// Sum of standard penalty points (hearts 1, queen of spades 13).
     pub fn penalty(self) -> u8 {
         let hearts = self.count_suit(Suit::Hearts) as u8;
-        hearts + if self.contains(Card::QUEEN_OF_SPADES) { 13 } else { 0 }
+        hearts
+            + if self.contains(Card::QUEEN_OF_SPADES) {
+                13
+            } else {
+                0
+            }
     }
 
     /// Lowest card by index order (lowest club first), if any.
@@ -279,11 +284,14 @@ mod tests {
 
     #[test]
     fn ordering_and_extremes() {
-        let s: CardSet = ["2C", "KD", "AS", "3H"].iter().map(|x| x.parse::<Card>().unwrap()).collect();
+        let s: CardSet = ["2C", "KD", "AS", "3H"]
+            .iter()
+            .map(|x| x.parse::<Card>().unwrap())
+            .collect();
         assert_eq!(s.first().unwrap().to_string(), "2C");
         assert_eq!(s.last().unwrap().to_string(), "3H");
         assert_eq!(s.highest_of(Suit::Spades).unwrap().to_string(), "AS");
-        assert_eq!(s.iter().rev().next().unwrap().to_string(), "3H");
+        assert_eq!(s.iter().next_back().unwrap().to_string(), "3H");
     }
 
     #[test]
