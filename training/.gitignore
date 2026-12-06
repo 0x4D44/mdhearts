@@ -1,0 +1,5 @@
+# Generated datasets, intermediate models and logs (never commit these).
+data/
+runs/
+*.hnd
+*.log
