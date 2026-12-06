@@ -98,9 +98,11 @@ the others' points)` with moon scoring applied, plus `game_win_value * (win shar
 each card is also evaluated with a *moon plan* (this seat keeps shooting in the rollout),
 so moon attempts are chosen by simulation, not by a fixed rule.
 
-`Evaluator` is the plug-in point for a learned model (for example from `hearts-nn`):
-`SearchBot::with_evaluator` attaches one, and its policy prior is blended into the root
-scores with weight `prior_weight`.
+`Evaluator` is the plug-in point for a learned model: `SearchBot::with_evaluator`
+attaches one, and its policy prior (probability of each legal card) is added to the root
+scores with weight `prior_weight`. `NnEvaluator` adapts the `hearts-nn` model;
+`make_bot_with` attaches the shipped network automatically when `prior_weight > 0`. The
+default presets keep it at 0 (see the results below).
 
 ## Configuration
 

@@ -141,12 +141,13 @@ pub struct PassConfig {
 impl Default for PassConfig {
     fn default() -> Self {
         PassConfig {
+            // Tuned by coordinate search in self-play (2000 duplicate deals per step).
             queen: 12.0,
-            high_spade: 8.0,
-            heart_rank: 0.6,
-            rank: 0.5,
-            void_bonus: 4.0,
-            queen_guard: 4,
+            high_spade: 12.0,
+            heart_rank: 0.36,
+            rank: 0.3,
+            void_bonus: 6.4,
+            queen_guard: 3,
         }
     }
 }
