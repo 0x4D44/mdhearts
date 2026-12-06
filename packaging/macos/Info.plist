@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for "MD Hearts.app/Contents/Info.plist".
+  packaging/macos/make_app.sh replaces @VERSION@ and @BUILD@.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>MD Hearts</string>
+	<key>CFBundleName</key>
+	<string>MD Hearts</string>
+	<key>CFBundleExecutable</key>
+	<string>mdhearts</string>
+	<key>CFBundleIconFile</key>
+	<string>mdhearts</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.0x4d44.mdhearts</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.card-games</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 0x4D44 Software. MIT licensed.</string>
+</dict>
+</plist>

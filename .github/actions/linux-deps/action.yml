@@ -1,0 +1,20 @@
+name: Install Linux GUI build dependencies
+description: >
+  System libraries that eframe/egui (winit, glow/wgpu, xkbcommon) and audio
+  output (cpal/ALSA) need to build and link on Ubuntu runners.
+
+runs:
+  using: composite
+  steps:
+    - name: apt-get install
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends \
+          pkg-config \
+          libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev \
+          libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+          libwayland-dev \
+          libgl-dev libegl-dev \
+          libasound2-dev

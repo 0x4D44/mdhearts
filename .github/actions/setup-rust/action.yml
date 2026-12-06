@@ -1,0 +1,40 @@
+name: Set up Rust
+description: >
+  Install the Rust toolchain pinned in rust-toolchain.toml (the single source of
+  truth for the version) plus any extra targets and components.
+
+inputs:
+  targets:
+    description: Comma-separated extra targets, e.g. wasm32-unknown-unknown
+    required: false
+    default: ""
+  components:
+    description: Comma-separated extra components, e.g. clippy,rustfmt
+    required: false
+    default: ""
+
+outputs:
+  toolchain:
+    description: The toolchain version that was installed
+    value: ${{ steps.pin.outputs.toolchain }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned toolchain
+      id: pin
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+        if [[ -z "$channel" ]]; then
+          echo "::error file=rust-toolchain.toml::no channel found"
+          exit 1
+        fi
+        echo "toolchain=$channel" >> "$GITHUB_OUTPUT"
+
+    - name: Install Rust ${{ steps.pin.outputs.toolchain }}
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.pin.outputs.toolchain }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}

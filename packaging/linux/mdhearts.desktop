@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MD Hearts
+GenericName=Hearts card game
+Comment=Play the classic Hearts card game against computer opponents
+Exec=mdhearts
+Icon=mdhearts
+Terminal=false
+Categories=Game;CardGame;
+Keywords=hearts;cards;card game;
