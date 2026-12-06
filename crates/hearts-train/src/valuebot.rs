@@ -26,7 +26,13 @@ pub struct ValueBot {
 
 impl ValueBot {
     pub fn new(model: Arc<Model>, seed: u64, worlds: usize, depth: usize) -> ValueBot {
-        ValueBot { model, rng: Rng64::new(seed), worlds, depth, nn_pass: true }
+        ValueBot {
+            model,
+            rng: Rng64::new(seed),
+            worlds,
+            depth,
+            nn_pass: true,
+        }
     }
 }
 
@@ -49,7 +55,11 @@ fn leaf(model: &Model, round: &Round, me: Seat) -> f32 {
         return crate::pimc::relative_points(round, me);
     }
     let v = model.values(&PlayerView::of_round(me, round));
-    let others: f32 = Seat::ALL.iter().filter(|&&s| s != me).map(|s| v[s.index()]).sum();
+    let others: f32 = Seat::ALL
+        .iter()
+        .filter(|&&s| s != me)
+        .map(|s| v[s.index()])
+        .sum();
     v[me.index()] - others / 3.0
 }
 
@@ -59,7 +69,11 @@ impl Bot for ValueBot {
     }
 
     fn choose_pass(&mut self, view: &PlayerView) -> [Card; 3] {
-        if self.nn_pass { self.model.choose_pass(view) } else { heuristic::choose_pass(view.hand()) }
+        if self.nn_pass {
+            self.model.choose_pass(view)
+        } else {
+            heuristic::choose_pass(view.hand())
+        }
     }
 
     fn decide_play(&mut self, view: &PlayerView) -> Decision {
@@ -78,9 +92,17 @@ impl Bot for ValueBot {
                 totals[i] += leaf(&self.model, &r, view.seat());
             }
         }
-        let mut ranked: Vec<(Card, f32)> = legal.into_iter().zip(totals).map(|(c, t)| (c, -t / self.worlds as f32)).collect();
+        let mut ranked: Vec<(Card, f32)> = legal
+            .into_iter()
+            .zip(totals)
+            .map(|(c, t)| (c, -t / self.worlds as f32))
+            .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        Decision { card: ranked[0].0, ranked, reason: None }
+        Decision {
+            card: ranked[0].0,
+            ranked,
+            reason: None,
+        }
     }
 }
 
@@ -92,7 +114,13 @@ mod tests {
 
     #[test]
     fn truncated_rollouts_stop_at_trick_boundaries() {
-        let mut g = Game::new(Rules { passing: false, ..Rules::default() }, 8);
+        let mut g = Game::new(
+            Rules {
+                passing: false,
+                ..Rules::default()
+            },
+            8,
+        );
         let seat = g.awaiting()[0];
         let c = g.view(seat).legal_plays().first().unwrap();
         g.apply(Action::Play { seat, card: c }).unwrap();
@@ -115,9 +143,15 @@ mod tests {
             let seat = g.awaiting()[0];
             let v = g.view(seat);
             let a = if v.is_my_turn() {
-                Action::Play { seat, card: bot.choose_play(&v) }
+                Action::Play {
+                    seat,
+                    card: bot.choose_play(&v),
+                }
             } else {
-                Action::Pass { seat, cards: bot.choose_pass(&v) }
+                Action::Pass {
+                    seat,
+                    cards: bot.choose_pass(&v),
+                }
             };
             g.apply(a).unwrap();
         }

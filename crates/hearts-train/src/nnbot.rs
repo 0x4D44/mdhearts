@@ -28,7 +28,11 @@ pub struct NnBot {
 
 impl NnBot {
     pub fn new(model: Arc<Model>, mode: Mode, seed: u64) -> NnBot {
-        NnBot { model, mode, rng: Rng64::new(seed) }
+        NnBot {
+            model,
+            mode,
+            rng: Rng64::new(seed),
+        }
     }
 }
 
@@ -65,9 +69,17 @@ impl Bot for NnBot {
             Mode::Greedy => argmax_card(&p, mask).expect("legal plays"),
             Mode::Sample(t) => sample_card(&p, mask, t, &mut self.rng),
         };
-        let mut ranked: Vec<(Card, f32)> = view.legal_plays().iter().map(|c| (c, p[c.index() as usize])).collect();
+        let mut ranked: Vec<(Card, f32)> = view
+            .legal_plays()
+            .iter()
+            .map(|c| (c, p[c.index() as usize]))
+            .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        Decision { card, ranked, reason: None }
+        Decision {
+            card,
+            ranked,
+            reason: None,
+        }
     }
 }
 
@@ -91,24 +103,47 @@ pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
         "first" => Ok(Box::new(|_| Box::new(FirstLegalBot) as Box<dyn Bot>)),
         "heuristic" => Ok(Box::new(|_| Box::new(HeuristicBot) as Box<dyn Bot>)),
         "pimc" => {
-            let w: usize = parts.get(1).map_or(Ok(20), |x| x.parse()).map_err(|e| format!("{spec}: {e}"))?;
-            Ok(Box::new(move |s| Box::new(PimcBot::new(s, w)) as Box<dyn Bot>))
+            let w: usize = parts
+                .get(1)
+                .map_or(Ok(20), |x| x.parse())
+                .map_err(|e| format!("{spec}: {e}"))?;
+            Ok(Box::new(move |s| {
+                Box::new(PimcBot::new(s, w)) as Box<dyn Bot>
+            }))
         }
         "nn" => {
             let path = parts.get(1).ok_or("nn:PATH expected")?;
-            let model = Arc::new(if *path == "shipped" { Model::shipped().clone() } else { load_model(path)? });
+            let model = Arc::new(if *path == "shipped" {
+                Model::shipped().clone()
+            } else {
+                load_model(path)?
+            });
             let mode = match parts.get(2) {
                 Some(t) => Mode::Sample(t.parse().map_err(|e| format!("{spec}: {e}"))?),
                 None => Mode::Greedy,
             };
-            Ok(Box::new(move |s| Box::new(NnBot::new(model.clone(), mode, s)) as Box<dyn Bot>))
+            Ok(Box::new(move |s| {
+                Box::new(NnBot::new(model.clone(), mode, s)) as Box<dyn Bot>
+            }))
         }
         "value" => {
             let path = parts.get(1).ok_or("value:PATH expected")?;
-            let model = Arc::new(if *path == "shipped" { Model::shipped().clone() } else { load_model(path)? });
-            let worlds: usize = parts.get(2).map_or(Ok(20), |x| x.parse()).map_err(|e| format!("{spec}: {e}"))?;
-            let depth: usize = parts.get(3).map_or(Ok(0), |x| x.parse()).map_err(|e| format!("{spec}: {e}"))?;
-            Ok(Box::new(move |s| Box::new(ValueBot::new(model.clone(), s, worlds, depth)) as Box<dyn Bot>))
+            let model = Arc::new(if *path == "shipped" {
+                Model::shipped().clone()
+            } else {
+                load_model(path)?
+            });
+            let worlds: usize = parts
+                .get(2)
+                .map_or(Ok(20), |x| x.parse())
+                .map_err(|e| format!("{spec}: {e}"))?;
+            let depth: usize = parts
+                .get(3)
+                .map_or(Ok(0), |x| x.parse())
+                .map_err(|e| format!("{spec}: {e}"))?;
+            Ok(Box::new(move |s| {
+                Box::new(ValueBot::new(model.clone(), s, worlds, depth)) as Box<dyn Bot>
+            }))
         }
         "ai" => {
             let d = match parts.get(1).copied().unwrap_or("normal") {

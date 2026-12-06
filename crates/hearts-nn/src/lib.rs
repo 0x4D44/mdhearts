@@ -42,7 +42,11 @@ pub struct Evaluation {
 
 impl Model {
     pub fn new(net: Network) -> Model {
-        assert_eq!(net.inputs(), NUM_FEATURES, "network input width must match the feature encoding");
+        assert_eq!(
+            net.inputs(),
+            NUM_FEATURES,
+            "network input width must match the feature encoding"
+        );
         Model { net }
     }
 
@@ -50,7 +54,9 @@ impl Model {
     pub fn from_bytes(bytes: &[u8]) -> Result<Model, LoadError> {
         let net = format::from_bytes(bytes)?;
         if net.inputs() != NUM_FEATURES {
-            return Err(LoadError::Malformed("input width does not match the feature encoding"));
+            return Err(LoadError::Malformed(
+                "input width does not match the feature encoding",
+            ));
         }
         Ok(Model { net })
     }
@@ -192,7 +198,13 @@ mod tests {
     #[test]
     fn evaluate_matches_separate_calls() {
         let m = Model::new(Network::random(NUM_FEATURES, &[32], 5));
-        let g = Game::new(Rules { passing: false, ..Rules::default() }, 4);
+        let g = Game::new(
+            Rules {
+                passing: false,
+                ..Rules::default()
+            },
+            4,
+        );
         let seat = g.awaiting()[0];
         let v = g.view(seat);
         let e = m.evaluate(&v);

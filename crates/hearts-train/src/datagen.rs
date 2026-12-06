@@ -9,8 +9,8 @@ use crate::arena::Factory;
 use crate::data::{Sample, Writer};
 use hearts_ai::Bot;
 use hearts_core::{Action, Event, Game, Rules, Seat, rng::mix_seed};
-use hearts_nn::features::{encode, quantize};
 use hearts_nn::NUM_FEATURES;
+use hearts_nn::features::{encode, quantize};
 
 /// Data generation settings.
 #[derive(Debug, Clone)]
@@ -46,7 +46,11 @@ fn sample_of(view: &hearts_core::PlayerView, pass: bool, label: u64, soft: [u8; 
         features: q,
         pass,
         label,
-        mask: if pass { view.hand().bits() } else { view.legal_plays().bits() },
+        mask: if pass {
+            view.hand().bits()
+        } else {
+            view.legal_plays().bits()
+        },
         values: [0; 4],
         soft,
         weight: 1.0,
@@ -54,8 +58,15 @@ fn sample_of(view: &hearts_core::PlayerView, pass: bool, label: u64, soft: [u8; 
 }
 
 /// Plays one game and returns its samples.
-pub fn generate_game(actor: &Factory, teacher: Option<&Factory>, cfg: &GenConfig, game_seed: u64) -> Vec<Sample> {
-    let mut actors: Vec<Box<dyn Bot>> = (0..4).map(|s| actor(mix_seed(game_seed, 100 + s))).collect();
+pub fn generate_game(
+    actor: &Factory,
+    teacher: Option<&Factory>,
+    cfg: &GenConfig,
+    game_seed: u64,
+) -> Vec<Sample> {
+    let mut actors: Vec<Box<dyn Bot>> = (0..4)
+        .map(|s| actor(mix_seed(game_seed, 100 + s)))
+        .collect();
     let mut teachers: Option<Vec<Box<dyn Bot>>> =
         teacher.map(|t| (0..4).map(|s| t(mix_seed(game_seed, 200 + s))).collect());
     let mut g = Game::new(cfg.rules, game_seed);
@@ -79,7 +90,10 @@ pub fn generate_game(actor: &Factory, teacher: Option<&Factory>, cfg: &GenConfig
                 }
             };
             let soft = soft_target(&label_dec.ranked, cfg.soft_temp);
-            round.push((seat, sample_of(&v, false, 1u64 << label_dec.card.index(), soft)));
+            round.push((
+                seat,
+                sample_of(&v, false, 1u64 << label_dec.card.index(), soft),
+            ));
             Action::Play { seat, card }
         } else {
             let cards = actors[i].choose_pass(&v);
@@ -107,7 +121,11 @@ pub fn generate_game(actor: &Factory, teacher: Option<&Factory>, cfg: &GenConfig
 
 /// Generates `cfg.games` games on `cfg.threads` threads. Thread `t` writes
 /// `{out}.{t}.hnd`. Returns the number of samples written.
-pub fn generate(actor: &Factory, teacher: Option<&Factory>, cfg: &GenConfig) -> Result<u64, String> {
+pub fn generate(
+    actor: &Factory,
+    teacher: Option<&Factory>,
+    cfg: &GenConfig,
+) -> Result<u64, String> {
     let threads = cfg.threads.max(1);
     let per = cfg.games.div_ceil(threads);
     let results: Vec<Result<u64, String>> = std::thread::scope(|scope| {
@@ -121,8 +139,13 @@ pub fn generate(actor: &Factory, teacher: Option<&Factory>, cfg: &GenConfig) -> 
                     for gi in lo..hi {
                         let samples = generate_game(actor, teacher, cfg, cfg.seed + gi as u64);
                         w.write(&samples).map_err(|e| e.to_string())?;
-                        if t == 0 && (gi - lo + 1) % 50 == 0 {
-                            eprintln!("  thread 0: {} / {} games, {} samples", gi - lo + 1, hi - lo, w.count);
+                        if t == 0 && (gi - lo + 1).is_multiple_of(50) {
+                            eprintln!(
+                                "  thread 0: {} / {} games, {} samples",
+                                gi - lo + 1,
+                                hi - lo,
+                                w.count
+                            );
                         }
                     }
                     let n = w.count;
@@ -131,7 +154,10 @@ pub fn generate(actor: &Factory, teacher: Option<&Factory>, cfg: &GenConfig) -> 
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker panicked"))
+            .collect()
     });
     results.into_iter().sum()
 }
@@ -144,7 +170,14 @@ mod tests {
 
     #[test]
     fn game_samples_have_consistent_labels_and_values() {
-        let cfg = GenConfig { games: 1, seed: 1, threads: 1, rules: Rules::default(), soft_temp: 1.0, out: String::new() };
+        let cfg = GenConfig {
+            games: 1,
+            seed: 1,
+            threads: 1,
+            rules: Rules::default(),
+            soft_temp: 1.0,
+            out: String::new(),
+        };
         let actor: &Factory = &|s| Box::new(RandomBot::new(s));
         let teacher: &Factory = &|_| Box::new(HeuristicBot);
         let samples = generate_game(actor, Some(teacher), &cfg, 9);
@@ -153,7 +186,10 @@ mod tests {
             assert_eq!(s.label & s.mask, s.label, "label must be within the mask");
             assert_eq!(s.label.count_ones(), if s.pass { 3 } else { 1 });
             let total: i32 = s.values.iter().map(|&v| v as i32).sum();
-            assert!(total == 26 || total == 78, "round points sum to 26 (or 78 on a moon)");
+            assert!(
+                total == 26 || total == 78,
+                "round points sum to 26 (or 78 on a moon)"
+            );
         }
     }
 

@@ -51,7 +51,10 @@ pub fn sample_world(view: &PlayerView, rng: &mut Rng64) -> [CardSet; 4] {
                 break;
             }
             // Weight by remaining capacity so the deal is close to uniform.
-            let caps: Vec<usize> = opts.iter().map(|s| sizes[s.index()] - hands[s.index()].len()).collect();
+            let caps: Vec<usize> = opts
+                .iter()
+                .map(|s| sizes[s.index()] - hands[s.index()].len())
+                .collect();
             let mut pick = rng.index(caps.iter().sum());
             let mut chosen = opts[0];
             for (s, cap) in opts.iter().zip(&caps) {
@@ -81,7 +84,11 @@ pub fn rollout(round: &mut Round) {
 /// The objective PIMC minimises for `me`: own round points minus the opponents' mean.
 pub fn relative_points(round: &Round, me: Seat) -> f32 {
     let a = round.score().awarded;
-    let others: i32 = Seat::ALL.iter().filter(|&&s| s != me).map(|s| a[s.index()]).sum();
+    let others: i32 = Seat::ALL
+        .iter()
+        .filter(|&&s| s != me)
+        .map(|s| a[s.index()])
+        .sum();
     a[me.index()] as f32 - others as f32 / 3.0
 }
 
@@ -93,7 +100,9 @@ pub fn evaluate(view: &PlayerView, worlds: usize, rng: &mut Rng64) -> Vec<(Card,
     if legal.len() > 1 {
         for _ in 0..worlds {
             let hands = sample_world(view, rng);
-            let base = view.world_with_hands(hands).expect("sampled worlds are consistent");
+            let base = view
+                .world_with_hands(hands)
+                .expect("sampled worlds are consistent");
             for (i, &c) in legal.iter().enumerate() {
                 let mut r = base.clone();
                 r.play(view.seat(), c).expect("legal");
@@ -103,7 +112,11 @@ pub fn evaluate(view: &PlayerView, worlds: usize, rng: &mut Rng64) -> Vec<(Card,
         }
     }
     let n = worlds.max(1) as f32;
-    legal.into_iter().zip(totals).map(|(c, t)| (c, t / n)).collect()
+    legal
+        .into_iter()
+        .zip(totals)
+        .map(|(c, t)| (c, t / n))
+        .collect()
 }
 
 /// The PIMC teacher as a [`Bot`]. Passing uses the rule-based pass.
@@ -115,7 +128,10 @@ pub struct PimcBot {
 
 impl PimcBot {
     pub fn new(seed: u64, worlds: usize) -> PimcBot {
-        PimcBot { rng: Rng64::new(seed), worlds }
+        PimcBot {
+            rng: Rng64::new(seed),
+            worlds,
+        }
     }
 }
 
@@ -161,7 +177,10 @@ mod tests {
                         if s != seat {
                             for (i, void) in v.known_voids(s).iter().enumerate() {
                                 if *void {
-                                    assert_eq!(h[s.index()].count_suit(hearts_core::Suit::from_index(i)), 0);
+                                    assert_eq!(
+                                        h[s.index()].count_suit(hearts_core::Suit::from_index(i)),
+                                        0
+                                    );
                                 }
                             }
                         }
@@ -171,7 +190,11 @@ mod tests {
                 let c = heuristic::choose_play(&Ctx::from_view(&v));
                 g.apply(Action::Play { seat, card: c }).unwrap();
             } else {
-                g.apply(Action::Pass { seat, cards: heuristic::choose_pass(v.hand()) }).unwrap();
+                g.apply(Action::Pass {
+                    seat,
+                    cards: heuristic::choose_pass(v.hand()),
+                })
+                .unwrap();
             }
         }
         assert!(checked > 100);
@@ -179,7 +202,13 @@ mod tests {
 
     #[test]
     fn pimc_returns_legal_ranked_cards() {
-        let mut g = Game::new(Rules { passing: false, ..Rules::default() }, 3);
+        let mut g = Game::new(
+            Rules {
+                passing: false,
+                ..Rules::default()
+            },
+            3,
+        );
         let mut bot = PimcBot::new(5, 4);
         for _ in 0..8 {
             let seat = g.awaiting()[0];

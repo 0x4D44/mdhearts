@@ -38,7 +38,10 @@ pub fn play_game(bots: &mut [Box<dyn Bot>], rules: Rules, seed: u64) -> GameResu
             res.plays[seat.index()] += 1;
             Action::Play { seat, card }
         } else {
-            Action::Pass { seat, cards: bot.choose_pass(&v) }
+            Action::Pass {
+                seat,
+                cards: bot.choose_pass(&v),
+            }
         };
         res.think_ns[seat.index()] += t.elapsed().as_nanos() as u64;
         for e in g.apply(action).expect("bots must play legally") {
@@ -86,11 +89,11 @@ pub fn duplicate_seed(test: &Factory, field: &Factory, rules: Rules, seed: u64) 
             .collect();
         let g = play_game(&mut bots, rules, seed);
         rounds += g.rounds;
-        for s in 0..4 {
+        for (s, &pts) in g.scores.iter().enumerate() {
             if s == k {
-                test_pts += g.scores[s] as i64;
+                test_pts += pts as i64;
             } else {
-                field_pts += g.scores[s] as i64;
+                field_pts += pts as i64;
             }
         }
         let me = Seat::from_index(k);
@@ -155,7 +158,14 @@ impl std::fmt::Display for Report {
 
 /// Runs a duplicate evaluation over `count` seeds starting at `start`, on `threads`
 /// threads (results are identical for any thread count).
-pub fn duplicate(test: &Factory, field: &Factory, rules: Rules, start: u64, count: usize, threads: usize) -> Report {
+pub fn duplicate(
+    test: &Factory,
+    field: &Factory,
+    rules: Rules,
+    start: u64,
+    count: usize,
+    threads: usize,
+) -> Report {
     let threads = threads.clamp(1, count.max(1));
     let mut results: Vec<SeedResult> = vec![SeedResult::default(); count];
     std::thread::scope(|scope| {
@@ -181,7 +191,8 @@ pub fn duplicate(test: &Factory, field: &Factory, rules: Rules, start: u64, coun
         win: mean_ci(&wins),
         test_ppr,
         field_ppr,
-        moons_per_100_rounds: results.iter().map(|r| r.moons as f64).sum::<f64>() * 100.0 / rounds.max(1) as f64,
+        moons_per_100_rounds: results.iter().map(|r| r.moons as f64).sum::<f64>() * 100.0
+            / rounds.max(1) as f64,
         ms_per_move: ns as f64 / 1e6 / plays.max(1) as f64,
     }
 }

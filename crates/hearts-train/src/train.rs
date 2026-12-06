@@ -61,11 +61,17 @@ impl Default for TrainConfig {
 }
 
 fn layers(net: &Network) -> Vec<&Dense> {
-    net.trunk.iter().chain([&net.policy, &net.pass, &net.value]).collect()
+    net.trunk
+        .iter()
+        .chain([&net.policy, &net.pass, &net.value])
+        .collect()
 }
 
 fn layers_mut(net: &mut Network) -> Vec<&mut Dense> {
-    net.trunk.iter_mut().chain([&mut net.policy, &mut net.pass, &mut net.value]).collect()
+    net.trunk
+        .iter_mut()
+        .chain([&mut net.policy, &mut net.pass, &mut net.value])
+        .collect()
 }
 
 fn wview(l: &Dense) -> ArrayView2<'_, f32> {
@@ -123,7 +129,12 @@ fn row_target(r: &RecordRef, soft_mix: f32) -> [f32; CARDS] {
 }
 
 /// Forward + backward over `rows`; gradients are scaled by `1 / norm`.
-fn batch_grad(net: &Network, rows: &[RecordRef], cfg: &TrainConfig, norm: f32) -> (Grads, LossSums) {
+fn batch_grad(
+    net: &Network,
+    rows: &[RecordRef],
+    cfg: &TrainConfig,
+    norm: f32,
+) -> (Grads, LossSums) {
     let n = rows.len();
     let mut x = Array2::<f32>::zeros((n, NUM_FEATURES));
     for (i, r) in rows.iter().enumerate() {
@@ -148,7 +159,10 @@ fn batch_grad(net: &Network, rows: &[RecordRef], cfg: &TrainConfig, norm: f32) -
     let mut dp = Array2::<f32>::zeros((n, CARDS));
     let mut ds = Array2::<f32>::zeros((n, CARDS));
     let mut dv = Array2::<f32>::zeros((n, VALUES));
-    let mut loss = LossSums { rows: n as f64, ..LossSums::default() };
+    let mut loss = LossSums {
+        rows: n as f64,
+        ..LossSums::default()
+    };
     for (i, r) in rows.iter().enumerate() {
         let target = row_target(r, cfg.soft_mix);
         let (logits, grad, w) = if r.is_pass() {
@@ -185,8 +199,11 @@ fn batch_grad(net: &Network, rows: &[RecordRef], cfg: &TrainConfig, norm: f32) -
         }
     }
     let mut grads: Grads = Vec::new();
-    let mut dh = dp.dot(&wview(&net.policy).t()) + ds.dot(&wview(&net.pass).t()) + dv.dot(&wview(&net.value).t());
-    let head_grads = [(&dp, &net.policy), (&ds, &net.pass), (&dv, &net.value)].map(|(d, _)| (h.t().dot(d), d.sum_axis(Axis(0))));
+    let mut dh = dp.dot(&wview(&net.policy).t())
+        + ds.dot(&wview(&net.pass).t())
+        + dv.dot(&wview(&net.value).t());
+    let head_grads = [(&dp, &net.policy), (&ds, &net.pass), (&dv, &net.value)]
+        .map(|(d, _)| (h.t().dot(d), d.sum_axis(Axis(0))));
     for (li, l) in net.trunk.iter().enumerate().rev() {
         let a = &acts[li + 1];
         ndarray::Zip::from(&mut dh).and(a).for_each(|g, &av| {
@@ -211,8 +228,13 @@ fn parallel_grad(net: &Network, rows: &[RecordRef], cfg: &TrainConfig) -> (Grads
     let parts = cfg.threads.clamp(1, rows.len().max(1));
     let chunk = rows.len().div_ceil(parts);
     let results: Vec<(Grads, LossSums)> = std::thread::scope(|scope| {
-        let hs: Vec<_> = rows.chunks(chunk).map(|c| scope.spawn(move || batch_grad(net, c, cfg, norm))).collect();
-        hs.into_iter().map(|h| h.join().expect("grad worker")).collect()
+        let hs: Vec<_> = rows
+            .chunks(chunk)
+            .map(|c| scope.spawn(move || batch_grad(net, c, cfg, norm)))
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().expect("grad worker"))
+            .collect()
     });
     let mut it = results.into_iter();
     let (mut g, mut l) = it.next().expect("at least one part");
@@ -236,8 +258,15 @@ pub struct Adam {
 
 impl Adam {
     pub fn new(net: &Network) -> Adam {
-        let z: Vec<(Vec<f32>, Vec<f32>)> = layers(net).iter().map(|l| (vec![0.0; l.weights.len()], vec![0.0; l.bias.len()])).collect();
-        Adam { m: z.clone(), v: z, t: 0 }
+        let z: Vec<(Vec<f32>, Vec<f32>)> = layers(net)
+            .iter()
+            .map(|l| (vec![0.0; l.weights.len()], vec![0.0; l.bias.len()]))
+            .collect();
+        Adam {
+            m: z.clone(),
+            v: z,
+            t: 0,
+        }
     }
 
     fn step(&mut self, net: &mut Network, grads: &Grads, lr: f32, wd: f32) {
@@ -257,7 +286,13 @@ impl Adam {
             };
             let (mw, mb) = &mut self.m[li];
             let (vw, vb) = &mut self.v[li];
-            upd(&mut l.weights, gw.as_slice().expect("contiguous"), mw, vw, wd);
+            upd(
+                &mut l.weights,
+                gw.as_slice().expect("contiguous"),
+                mw,
+                vw,
+                wd,
+            );
             upd(&mut l.bias, gb.as_slice().expect("contiguous"), mb, vb, 0.0);
         }
     }
@@ -338,7 +373,15 @@ pub fn split(buf: &[u8], val_frac: f32) -> (&[u8], &[u8]) {
 }
 
 /// Runs `steps` optimiser steps of size `cfg.batch` over shuffled training records.
-pub fn fit(net: &mut Network, adam: &mut Adam, train: &[u8], cfg: &TrainConfig, epochs: usize, rng: &mut Rng64, mut on_epoch: impl FnMut(usize, &Network, LossSums)) {
+pub fn fit(
+    net: &mut Network,
+    adam: &mut Adam,
+    train: &[u8],
+    cfg: &TrainConfig,
+    epochs: usize,
+    rng: &mut Rng64,
+    mut on_epoch: impl FnMut(usize, &Network, LossSums),
+) {
     let recs: Vec<RecordRef> = records(train).collect();
     if recs.is_empty() {
         return;
@@ -386,20 +429,28 @@ pub fn train(buf: &[u8], cfg: &TrainConfig, init: Option<Network>) -> (Network, 
         );
     }
     let start = std::time::Instant::now();
-    fit(&mut net, &mut adam, tr, cfg, cfg.epochs, &mut rng, |e, net, s| {
-        if cfg.verbose {
-            let m = evaluate(net, va);
-            eprintln!(
-                "epoch {:>3} {:>7.1}s | train ce {:.3} pass {:.3} value mse {:.1} | val {}",
-                e + 1,
-                start.elapsed().as_secs_f32(),
-                s.policy / s.plays.max(1.0),
-                s.pass / s.passes.max(1.0),
-                s.value / s.rows.max(1.0),
-                m
-            );
-        }
-    });
+    fit(
+        &mut net,
+        &mut adam,
+        tr,
+        cfg,
+        cfg.epochs,
+        &mut rng,
+        |e, net, s| {
+            if cfg.verbose {
+                let m = evaluate(net, va);
+                eprintln!(
+                    "epoch {:>3} {:>7.1}s | train ce {:.3} pass {:.3} value mse {:.1} | val {}",
+                    e + 1,
+                    start.elapsed().as_secs_f32(),
+                    s.policy / s.plays.max(1.0),
+                    s.pass / s.passes.max(1.0),
+                    s.value / s.rows.max(1.0),
+                    m
+                );
+            }
+        },
+    );
     let m = evaluate(&net, va);
     (net, m)
 }
@@ -426,7 +477,16 @@ mod tests {
             }
             let label = 1u64 << mask.trailing_zeros();
             let k = mask.count_ones() as i8;
-            Sample { features, pass: false, label, mask, values: [k, 0, 0, 0], soft: [0; 52], weight: 1.0 }.write_to(&mut buf);
+            Sample {
+                features,
+                pass: false,
+                label,
+                mask,
+                values: [k, 0, 0, 0],
+                soft: [0; 52],
+                weight: 1.0,
+            }
+            .write_to(&mut buf);
         }
         buf
     }
@@ -436,7 +496,11 @@ mod tests {
     fn gradients_match_finite_differences() {
         let buf = toy_buffer(6, 1);
         let rows: Vec<RecordRef> = records(&buf).collect();
-        let cfg = TrainConfig { threads: 1, soft_mix: 0.0, ..TrainConfig::default() };
+        let cfg = TrainConfig {
+            threads: 1,
+            soft_mix: 0.0,
+            ..TrainConfig::default()
+        };
         let mut net = Network::random(NUM_FEATURES, &[5, 4], 3);
         let (g, _) = batch_grad(&net, &rows, &cfg, rows.len() as f32);
         let loss = |net: &Network| -> f64 {
@@ -447,8 +511,8 @@ mod tests {
             for r in &rows {
                 hearts_nn::features::dequantize(r.features(), &mut x);
                 let o = net.forward(&x);
-                for j in 0..VALUES {
-                    vsq += 0.5 * (o.values[j] as f64 - r.values()[j] as f64 / 26.0).powi(2);
+                for (v, y) in o.values.iter().zip(r.values()) {
+                    vsq += 0.5 * (*v as f64 - y as f64 / 26.0).powi(2);
                 }
             }
             (l.policy + vsq) / rows.len() as f64
@@ -464,22 +528,49 @@ mod tests {
             layers_mut(&mut net)[li].weights[idx] = orig;
             let numeric = (lp - lm) / (2.0 * eps as f64);
             let analytic = g[li].0.as_slice().unwrap()[idx] as f64;
-            assert!((numeric - analytic).abs() < 2e-3 + 0.05 * analytic.abs(), "layer {li} idx {idx}: numeric {numeric} analytic {analytic}");
+            assert!(
+                (numeric - analytic).abs() < 2e-3 + 0.05 * analytic.abs(),
+                "layer {li} idx {idx}: numeric {numeric} analytic {analytic}"
+            );
         }
     }
 
     #[test]
     fn learns_a_toy_rule_and_threads_agree() {
         let buf = toy_buffer(3000, 2);
-        let cfg = TrainConfig { hidden: vec![32], epochs: 15, batch: 64, lr: 3e-3, val_frac: 0.2, verbose: false, ..TrainConfig::default() };
+        let cfg = TrainConfig {
+            hidden: vec![32],
+            epochs: 15,
+            batch: 64,
+            lr: 3e-3,
+            val_frac: 0.2,
+            verbose: false,
+            ..TrainConfig::default()
+        };
         let (net, m) = train(&buf, &cfg, None);
         assert!(m.top1 > 0.9, "top1 {}", m.top1);
-        let one = TrainConfig { threads: 1, epochs: 1, ..cfg.clone() };
-        let two = TrainConfig { threads: 2, epochs: 1, ..cfg };
+        let one = TrainConfig {
+            threads: 1,
+            epochs: 1,
+            ..cfg.clone()
+        };
+        let two = TrainConfig {
+            threads: 2,
+            epochs: 1,
+            ..cfg
+        };
         let (a, _) = train(&buf, &one, None);
         let (b, _) = train(&buf, &two, None);
-        let diff: f32 = a.trunk[0].weights.iter().zip(&b.trunk[0].weights).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
-        assert!(diff < 1e-4, "thread count should not change results materially ({diff})");
+        let diff: f32 = a.trunk[0]
+            .weights
+            .iter()
+            .zip(&b.trunk[0].weights)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            diff < 1e-4,
+            "thread count should not change results materially ({diff})"
+        );
         let _ = net;
     }
 }

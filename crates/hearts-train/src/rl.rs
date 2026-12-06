@@ -11,7 +11,7 @@
 
 use crate::arena::{self, Factory};
 use crate::data::{self, RECORD, Sample};
-use crate::nnbot::{NnBot, Mode, parse_spec, sample_card};
+use crate::nnbot::{Mode, NnBot, parse_spec, sample_card};
 use crate::train::{Adam, TrainConfig, fit};
 use hearts_ai::Bot;
 use hearts_core::{Action, Event, Game, Rng64, Rules, Seat, rng::mix_seed};
@@ -75,7 +75,13 @@ fn rel_cost(values: &[f32; 4]) -> f32 {
 }
 
 /// Plays one game; returns the learner's samples with `weight` = raw advantage.
-fn rl_game(learner: &Model, league: &[Box<Factory>], learner_seats: [bool; 4], picks: [usize; 4], seed: u64) -> Vec<Sample> {
+fn rl_game(
+    learner: &Model,
+    league: &[Box<Factory>],
+    learner_seats: [bool; 4],
+    picks: [usize; 4],
+    seed: u64,
+) -> Vec<Sample> {
     let mut rng = Rng64::new(mix_seed(seed, 7));
     let mut opp: Vec<Option<Box<dyn Bot>>> = (0..4)
         .map(|s| (!learner_seats[s]).then(|| league[picks[s]](mix_seed(seed, 300 + s as u64))))
@@ -90,9 +96,15 @@ fn rl_game(learner: &Model, league: &[Box<Factory>], learner_seats: [bool; 4], p
         let action = match opp[seat.index()].as_mut() {
             Some(bot) => {
                 if v.is_my_turn() {
-                    Action::Play { seat, card: bot.choose_play(&v) }
+                    Action::Play {
+                        seat,
+                        card: bot.choose_play(&v),
+                    }
                 } else {
-                    Action::Pass { seat, cards: bot.choose_pass(&v) }
+                    Action::Pass {
+                        seat,
+                        cards: bot.choose_pass(&v),
+                    }
                 }
             }
             None => {
@@ -105,13 +117,28 @@ fn rl_game(learner: &Model, league: &[Box<Factory>], learner_seats: [bool; 4], p
                     if mask.count_ones() > 1 {
                         let mut q = vec![0u8; NUM_FEATURES];
                         quantize(&f, &mut q);
-                        let sample = Sample { features: q, pass: false, label: 1 << card.index(), mask, values: [0; 4], soft: [0; 52], weight: 0.0 };
-                        pending.push(Pending { seat, sample, predicted: rel_cost(&o.values) });
+                        let sample = Sample {
+                            features: q,
+                            pass: false,
+                            label: 1 << card.index(),
+                            mask,
+                            values: [0; 4],
+                            soft: [0; 52],
+                            weight: 0.0,
+                        };
+                        pending.push(Pending {
+                            seat,
+                            sample,
+                            predicted: rel_cost(&o.values),
+                        });
                     }
                     Action::Play { seat, card }
                 } else {
                     let pm = v.hand().bits();
-                    Action::Pass { seat, cards: top3(&masked_softmax(&o.pass_logits, pm), pm) }
+                    Action::Pass {
+                        seat,
+                        cards: top3(&masked_softmax(&o.pass_logits, pm), pm),
+                    }
                 }
             }
         };
@@ -136,10 +163,20 @@ fn rl_game(learner: &Model, league: &[Box<Factory>], learner_seats: [bool; 4], p
 pub fn run(args: &RlArgs) {
     let init = crate::nnbot::load_model(&args.init).unwrap_or_else(|e| panic!("{e}"));
     let mut net: Network = init.network().clone();
-    let mut league: Vec<Box<Factory>> = args.league.iter().map(|s| parse_spec(s).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let mut league: Vec<Box<Factory>> = args
+        .league
+        .iter()
+        .map(|s| parse_spec(s).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
     let init_arc = Arc::new(init.clone());
-    league.push(Box::new(move |s| Box::new(NnBot::new(init_arc.clone(), Mode::Greedy, s)) as Box<dyn Bot>));
-    let sup = if args.sup_data.is_empty() { Vec::new() } else { data::load(&args.sup_data).unwrap_or_else(|e| panic!("{e}")) };
+    league.push(Box::new(move |s| {
+        Box::new(NnBot::new(init_arc.clone(), Mode::Greedy, s)) as Box<dyn Bot>
+    }));
+    let sup = if args.sup_data.is_empty() {
+        Vec::new()
+    } else {
+        data::load(&args.sup_data).unwrap_or_else(|e| panic!("{e}"))
+    };
     let sup_n = sup.len() / RECORD;
     let field = parse_spec(&args.eval_field).unwrap_or_else(|e| panic!("{e}"));
     let cfg = TrainConfig {
@@ -172,7 +209,11 @@ pub fn run(args: &RlArgs) {
                         }
                     }
                 }
-                (ls, picks, mix_seed(args.seed, (it * args.games + gi) as u64 + 1))
+                (
+                    ls,
+                    picks,
+                    mix_seed(args.seed, (it * args.games + gi) as u64 + 1),
+                )
             })
             .collect();
         let threads = args.threads.max(1);
@@ -182,15 +223,27 @@ pub fn run(args: &RlArgs) {
                 .chunks(chunk)
                 .map(|ps| {
                     let (learner, league) = (&learner, &league);
-                    scope.spawn(move || ps.iter().flat_map(|&(ls, pk, sd)| rl_game(learner, league, ls, pk, sd)).collect::<Vec<_>>())
+                    scope.spawn(move || {
+                        ps.iter()
+                            .flat_map(|&(ls, pk, sd)| rl_game(learner, league, ls, pk, sd))
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .collect();
-            hs.into_iter().map(|h| h.join().expect("rl worker")).collect()
+            hs.into_iter()
+                .map(|h| h.join().expect("rl worker"))
+                .collect()
         });
         let mut samples: Vec<Sample> = parts.into_iter().flatten().collect();
         let n = samples.len();
         let mean_adv = samples.iter().map(|s| s.weight as f64).sum::<f64>() / n as f64;
-        let std = (samples.iter().map(|s| (s.weight as f64).powi(2)).sum::<f64>() / n as f64).sqrt().max(1e-6);
+        let std = (samples
+            .iter()
+            .map(|s| (s.weight as f64).powi(2))
+            .sum::<f64>()
+            / n as f64)
+            .sqrt()
+            .max(1e-6);
         let mut buf = Vec::with_capacity((n as f32 * (1.0 + args.sup_ratio)) as usize * RECORD);
         for s in &mut samples {
             s.weight = (s.weight as f64 / std) as f32;
@@ -213,16 +266,33 @@ pub fn run(args: &RlArgs) {
         );
         if (it + 1) % args.snapshot_every == 0 {
             let snap = Arc::new(Model::new(net.clone()));
-            league.push(Box::new(move |s| Box::new(NnBot::new(snap.clone(), Mode::Greedy, s)) as Box<dyn Bot>));
+            league.push(Box::new(move |s| {
+                Box::new(NnBot::new(snap.clone(), Mode::Greedy, s)) as Box<dyn Bot>
+            }));
         }
         if (it + 1) % args.eval_every == 0 || it + 1 == args.iters {
             let m = Arc::new(Model::new(net.clone()));
-            let test: Box<Factory> = Box::new(move |s| Box::new(NnBot::new(m.clone(), Mode::Greedy, s)) as Box<dyn Bot>);
-            let r = arena::duplicate(test.as_ref(), field.as_ref(), Rules::default(), 2_000_000, args.eval_seeds, args.threads);
+            let test: Box<Factory> =
+                Box::new(move |s| Box::new(NnBot::new(m.clone(), Mode::Greedy, s)) as Box<dyn Bot>);
+            let r = arena::duplicate(
+                test.as_ref(),
+                field.as_ref(),
+                Rules::default(),
+                2_000_000,
+                args.eval_seeds,
+                args.threads,
+            );
             eprintln!("  eval vs 3x {}: {r}", args.eval_field);
             let path = format!("{}.it{}.hnn", args.out, it + 1);
-            net.description = format!("RL from {} after {} iters x {} games, lr {}", args.init, it + 1, args.games, args.lr);
-            std::fs::write(&path, hearts_nn::format::to_bytes(&net, DType::F32)).expect("write snapshot");
+            net.description = format!(
+                "RL from {} after {} iters x {} games, lr {}",
+                args.init,
+                it + 1,
+                args.games,
+                args.lr
+            );
+            std::fs::write(&path, hearts_nn::format::to_bytes(&net, DType::F32))
+                .expect("write snapshot");
         }
     }
     std::fs::write(&args.out, hearts_nn::format::to_bytes(&net, DType::F32)).expect("write model");

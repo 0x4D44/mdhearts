@@ -128,7 +128,11 @@ impl Network {
 
     /// Runs the trunk and returns the last hidden activation.
     pub fn trunk_forward(&self, features: &[f32]) -> Vec<f32> {
-        assert_eq!(features.len(), self.inputs(), "feature vector has the wrong length");
+        assert_eq!(
+            features.len(),
+            self.inputs(),
+            "feature vector has the wrong length"
+        );
         let mut x = features.to_vec();
         for layer in &self.trunk {
             let mut y = vec![0.0; layer.outputs];
@@ -226,6 +230,9 @@ mod tests {
         assert_eq!(n.hidden(), vec![8, 6]);
         let out = n.forward(&[1.0; 10]);
         assert!(out.values.iter().all(|v| v.is_finite()));
-        assert_eq!(n.num_params(), 10 * 8 + 8 + 8 * 6 + 6 + 2 * (6 * 52 + 52) + 6 * 4 + 4);
+        assert_eq!(
+            n.num_params(),
+            10 * 8 + 8 + 8 * 6 + 6 + 2 * (6 * 52 + 52) + 6 * 4 + 4
+        );
     }
 }

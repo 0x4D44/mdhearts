@@ -51,7 +51,10 @@ impl fmt::Display for LoadError {
             LoadError::BadMagic => write!(f, "not a hearts-nn weight file"),
             LoadError::UnsupportedFormat(v) => write!(f, "unsupported weight format {v}"),
             LoadError::FeatureVersion { file, expected } => {
-                write!(f, "weights use feature version {file}, this build encodes version {expected}")
+                write!(
+                    f,
+                    "weights use feature version {file}, this build encodes version {expected}"
+                )
             }
             LoadError::Truncated => write!(f, "weight file is truncated"),
             LoadError::BadChecksum => write!(f, "weight file checksum mismatch"),
@@ -133,11 +136,11 @@ pub fn to_bytes(net: &Network, dtype: DType) -> Vec<u8> {
     out.extend_from_slice(&(net.description.len() as u32).to_le_bytes());
     out.extend_from_slice(net.description.as_bytes());
     out.extend_from_slice(&((net.trunk.len() + 3) as u32).to_le_bytes());
-    let layers = net
-        .trunk
-        .iter()
-        .map(|l| (0u8, l))
-        .chain([(1u8, &net.policy), (2, &net.pass), (3, &net.value)]);
+    let layers = net.trunk.iter().map(|l| (0u8, l)).chain([
+        (1u8, &net.policy),
+        (2, &net.pass),
+        (3, &net.value),
+    ]);
     for (role, l) in layers {
         out.push(role);
         out.push(match dtype {
@@ -182,13 +185,17 @@ impl Reader<'_> {
         match dtype {
             0 => Ok(self
                 .take(n.checked_mul(4).ok_or(LoadError::Truncated)?)?
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect()),
             1 => Ok(self
                 .take(n.checked_mul(2).ok_or(LoadError::Truncated)?)?
-                .chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
                 .collect()),
             _ => Err(LoadError::Malformed("unknown dtype")),
         }
@@ -204,7 +211,10 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Network, LoadError> {
         return Err(LoadError::Truncated);
     }
     let (body, sum) = bytes.split_at(bytes.len() - 4);
-    let mut r = Reader { bytes: body, pos: 4 };
+    let mut r = Reader {
+        bytes: body,
+        pos: 4,
+    };
     let format = r.u32()?;
     if format != FORMAT {
         return Err(LoadError::UnsupportedFormat(format));
@@ -214,10 +224,14 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Network, LoadError> {
     }
     let fv = r.u32()?;
     if fv != FEATURE_VERSION {
-        return Err(LoadError::FeatureVersion { file: fv, expected: FEATURE_VERSION });
+        return Err(LoadError::FeatureVersion {
+            file: fv,
+            expected: FEATURE_VERSION,
+        });
     }
     let dlen = r.u32()? as usize;
-    let description = String::from_utf8(r.take(dlen)?.to_vec()).map_err(|_| LoadError::Malformed("description is not UTF-8"))?;
+    let description = String::from_utf8(r.take(dlen)?.to_vec())
+        .map_err(|_| LoadError::Malformed("description is not UTF-8"))?;
     let n = r.u32()? as usize;
     if !(3..=64).contains(&n) {
         return Err(LoadError::Malformed("bad layer count"));
@@ -235,7 +249,12 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Network, LoadError> {
         }
         let weights = r.values(inputs * outputs, dtype)?;
         let bias = r.values(outputs, dtype)?;
-        let layer = Dense { inputs, outputs, weights, bias };
+        let layer = Dense {
+            inputs,
+            outputs,
+            weights,
+            bias,
+        };
         match role {
             0 if heads.is_empty() => trunk.push(layer),
             r @ 1..=3 if heads.len() + 1 == r as usize => heads.push(layer),
@@ -245,9 +264,15 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Network, LoadError> {
     if r.pos != body.len() {
         return Err(LoadError::Malformed("trailing bytes"));
     }
-    let value = heads.pop().ok_or(LoadError::Malformed("missing value head"))?;
-    let pass = heads.pop().ok_or(LoadError::Malformed("missing pass head"))?;
-    let policy = heads.pop().ok_or(LoadError::Malformed("missing policy head"))?;
+    let value = heads
+        .pop()
+        .ok_or(LoadError::Malformed("missing value head"))?;
+    let pass = heads
+        .pop()
+        .ok_or(LoadError::Malformed("missing pass head"))?;
+    let policy = heads
+        .pop()
+        .ok_or(LoadError::Malformed("missing policy head"))?;
     let width = trunk.last().map_or(policy.inputs, |l| l.outputs);
     for w in trunk.windows(2) {
         if w[0].outputs != w[1].inputs {
@@ -260,7 +285,13 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Network, LoadError> {
     if policy.outputs != CARDS || pass.outputs != CARDS || value.outputs != VALUES {
         return Err(LoadError::Malformed("head output width mismatch"));
     }
-    Ok(Network { trunk, policy, pass, value, description })
+    Ok(Network {
+        trunk,
+        policy,
+        pass,
+        value,
+        description,
+    })
 }
 
 #[cfg(test)]
@@ -269,7 +300,9 @@ mod tests {
 
     #[test]
     fn f16_round_trip() {
-        for &x in &[0.0f32, -0.0, 1.0, -1.5, 0.333_333, 65504.0, 1e-5, -3e-7, 1e9] {
+        for &x in &[
+            0.0f32, -0.0, 1.0, -1.5, 0.333_333, 65504.0, 1e-5, -3e-7, 1e9,
+        ] {
             let y = f16_to_f32(f32_to_f16(x));
             if x.abs() > 65504.0 {
                 assert!(y.is_infinite());
@@ -300,7 +333,10 @@ mod tests {
             assert!((a - b).abs() < 1e-3);
         }
         assert_eq!(from_bytes(b"nope"), Err(LoadError::BadMagic));
-        assert_eq!(from_bytes(&bytes[..bytes.len() - 9]), Err(LoadError::BadChecksum));
+        assert_eq!(
+            from_bytes(&bytes[..bytes.len() - 9]),
+            Err(LoadError::BadChecksum)
+        );
         let mut bad = bytes.clone();
         bad[40] ^= 1;
         assert_eq!(from_bytes(&bad), Err(LoadError::BadChecksum));
@@ -308,6 +344,9 @@ mod tests {
         wrong_version[8] = 99;
         let s = fnv1a(&wrong_version);
         wrong_version.extend_from_slice(&s.to_le_bytes());
-        assert!(matches!(from_bytes(&wrong_version), Err(LoadError::FeatureVersion { file: 99, .. })));
+        assert!(matches!(
+            from_bytes(&wrong_version),
+            Err(LoadError::FeatureVersion { file: 99, .. })
+        ));
     }
 }

@@ -148,7 +148,7 @@ fn follow(ctx: &Ctx, suit: Suit, queen_out: bool) -> Card {
         return non_queen.last().or(legal.last()).expect("legal");
     }
     let left_to_play = 3 - ctx.trick.len();
-    let plentiful = ctx.unseen.count_suit(suit) >= 2 * left_to_play + 1;
+    let plentiful = ctx.unseen.count_suit(suit) > 2 * left_to_play;
     let spade_danger = suit == Suit::Spades && queen_out;
     if suit != Suit::Hearts && points == 0 && plentiful && !spade_danger {
         non_queen.last().or(legal.last()).expect("legal")
@@ -219,7 +219,9 @@ mod tests {
     use super::*;
 
     fn cs(s: &str) -> CardSet {
-        s.split_whitespace().map(|c| c.parse::<Card>().unwrap()).collect()
+        s.split_whitespace()
+            .map(|c| c.parse::<Card>().unwrap())
+            .collect()
     }
 
     #[test]
@@ -234,12 +236,21 @@ mod tests {
     fn dumps_queen_when_void() {
         // North holds every club; East holds the queen and twelve diamonds.
         let north = CardSet::suit(Suit::Clubs);
-        let east = CardSet::suit(Suit::Diamonds) - cs("AD") | CardSet::single(Card::QUEEN_OF_SPADES);
+        let east =
+            (CardSet::suit(Suit::Diamonds) - cs("AD")) | CardSet::single(Card::QUEEN_OF_SPADES);
         let mut rest = (CardSet::FULL - north) - east;
         let south: CardSet = rest.iter().take(13).collect();
         rest = rest - south;
-        let rules = hearts_core::Rules { passing: false, ..Default::default() };
-        let mut r = Round::from_hands(rules, hearts_core::PassDirection::Hold, [north, east, south, rest]).unwrap();
+        let rules = hearts_core::Rules {
+            passing: false,
+            ..Default::default()
+        };
+        let mut r = Round::from_hands(
+            rules,
+            hearts_core::PassDirection::Hold,
+            [north, east, south, rest],
+        )
+        .unwrap();
         for _ in 0..5 {
             let seat = r.to_play().unwrap();
             if seat == Seat::East && !r.is_first_trick() {
@@ -249,13 +260,19 @@ mod tests {
             r.play(seat, c).unwrap();
         }
         assert_eq!(r.to_play(), Some(Seat::East));
-        assert_eq!(choose_play(&Ctx::from_round(&r, Seat::East)), Card::QUEEN_OF_SPADES);
+        assert_eq!(
+            choose_play(&Ctx::from_round(&r, Seat::East)),
+            Card::QUEEN_OF_SPADES
+        );
     }
 
     #[test]
     fn ducks_under_the_winner() {
         let mut r = Round::from_hands(
-            hearts_core::Rules { passing: false, ..Default::default() },
+            hearts_core::Rules {
+                passing: false,
+                ..Default::default()
+            },
             hearts_core::PassDirection::Hold,
             [
                 cs("2C 3C 4C 5C 6C 7C 8C 9C TC JC QC KC AC"),
@@ -265,7 +282,10 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(choose_play(&Ctx::from_round(&r, Seat::North)), Card::TWO_OF_CLUBS);
+        assert_eq!(
+            choose_play(&Ctx::from_round(&r, Seat::North)),
+            Card::TWO_OF_CLUBS
+        );
         r.play(Seat::North, Card::TWO_OF_CLUBS).unwrap();
         // East is void in clubs on the first trick: no points allowed, sheds a high diamond.
         let c = choose_play(&Ctx::from_round(&r, Seat::East));

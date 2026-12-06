@@ -8,7 +8,7 @@
 //! The layout is versioned by [`FEATURE_VERSION`]; weight files record the version they
 //! were trained with and the loader rejects mismatches.
 
-use hearts_core::{Card, CardSet, MoonScoring, Phase, PassDirection, PlayerView, Seat, Suit};
+use hearts_core::{Card, CardSet, MoonScoring, PassDirection, Phase, PlayerView, Seat, Suit};
 
 /// Bump whenever the layout or meaning of any feature changes.
 pub const FEATURE_VERSION: u32 = 1;
@@ -56,7 +56,11 @@ fn set_cards(out: &mut [f32], base: usize, cards: CardSet) {
 /// Encodes `view` into `out` (which must have length [`NUM_FEATURES`]).
 pub fn encode_into(view: &PlayerView, out: &mut [f32]) {
     use layout::*;
-    assert_eq!(out.len(), NUM_FEATURES, "feature buffer has the wrong length");
+    assert_eq!(
+        out.len(),
+        NUM_FEATURES,
+        "feature buffer has the wrong length"
+    );
     out.fill(0.0);
     let me = view.seat();
     let hand = view.hand();
@@ -96,13 +100,25 @@ pub fn encode_into(view: &PlayerView, out: &mut [f32]) {
         let s = me.offset(r);
         let p = pts[s.index()];
         out[TAKEN + r * 3] = (p.max(0) as f32 / 26.0).min(1.0);
-        out[TAKEN + r * 3 + 1] = if view.taken(s).penalty() > 0 { 1.0 } else { 0.0 };
-        out[TAKEN + r * 3 + 2] = if view.taken(s).contains(Card::QUEEN_OF_SPADES) { 1.0 } else { 0.0 };
+        out[TAKEN + r * 3 + 1] = if view.taken(s).penalty() > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        out[TAKEN + r * 3 + 2] = if view.taken(s).contains(Card::QUEEN_OF_SPADES) {
+            1.0
+        } else {
+            0.0
+        };
     }
 
     // STATE: [passing, dir L/R/A/H (4), my position in trick (4), lead suit (4),
     //         hearts broken, first trick, tricks done / 13]
-    out[STATE] = if view.phase() == Phase::Passing { 1.0 } else { 0.0 };
+    out[STATE] = if view.phase() == Phase::Passing {
+        1.0
+    } else {
+        0.0
+    };
     let d = match view.direction() {
         PassDirection::Left => 0,
         PassDirection::Right => 1,
@@ -138,9 +154,17 @@ pub fn encode_into(view: &PlayerView, out: &mut [f32]) {
 
     let rules = view.rules();
     out[RULES] = if rules.jack_of_diamonds { 1.0 } else { 0.0 };
-    out[RULES + 1] = if rules.moon == MoonScoring::SubtractFromShooter { 1.0 } else { 0.0 };
+    out[RULES + 1] = if rules.moon == MoonScoring::SubtractFromShooter {
+        1.0
+    } else {
+        0.0
+    };
     out[RULES + 2] = if rules.queen_breaks_hearts { 1.0 } else { 0.0 };
-    out[RULES + 3] = if rules.points_on_first_trick { 1.0 } else { 0.0 };
+    out[RULES + 3] = if rules.points_on_first_trick {
+        1.0
+    } else {
+        0.0
+    };
 }
 
 /// Encodes `view` into a new vector.
@@ -196,11 +220,18 @@ mod tests {
         // Pass three highest everywhere, then play until it is South's turn mid-trick.
         for s in Seat::ALL {
             let h = g.round().hand(s).to_vec();
-            g.apply(Action::Pass { seat: s, cards: [h[10], h[11], h[12]] }).unwrap();
+            g.apply(Action::Pass {
+                seat: s,
+                cards: [h[10], h[11], h[12]],
+            })
+            .unwrap();
         }
         let v = g.view(Seat::South);
         let f = encode(&v);
-        assert_eq!(f[layout::KNOWN..layout::KNOWN_SEAT].iter().sum::<f32>(), 3.0);
+        assert_eq!(
+            f[layout::KNOWN..layout::KNOWN_SEAT].iter().sum::<f32>(),
+            3.0
+        );
         assert_eq!(f[layout::KNOWN_SEAT], 1.0, "passing left = relative seat 1");
         while g.round().to_play() != Some(Seat::South) || g.round().current_trick().is_empty() {
             let seat = g.round().to_play().unwrap();

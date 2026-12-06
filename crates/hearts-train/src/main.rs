@@ -17,7 +17,10 @@ use hearts_core::Rules;
 use hearts_nn::{DType, Model, Network};
 
 #[derive(Parser, Debug)]
-#[command(name = "hearts-train", about = "Train and evaluate Hearts neural networks")]
+#[command(
+    name = "hearts-train",
+    about = "Train and evaluate Hearts neural networks"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -36,7 +39,7 @@ enum Cmd {
     },
     /// Generate self-play training data.
     Gen {
-        /// Bot that plays (see `eval --help` for specs).
+        /// Bot that plays (see `bench --help` for specs).
         #[arg(long, default_value = "pimc:20")]
         actor: String,
         /// Bot that labels each decision (default: the actor itself).
@@ -91,7 +94,7 @@ enum Cmd {
     ///
     /// Bot specs: random, first, heuristic, pimc[:WORLDS], nn:PATH[:TEMP], nn:shipped,
     /// value:PATH[:WORLDS[:DEPTH]], ai:easy|normal|hard|expert.
-    Eval {
+    Bench {
         #[arg(long)]
         test: String,
         #[arg(long, default_value = "heuristic")]
@@ -131,7 +134,11 @@ fn dtype(s: &str) -> DType {
 fn save(net: &Network, path: &str, dt: DType) {
     let bytes = hearts_nn::format::to_bytes(net, dt);
     std::fs::write(path, &bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
-    eprintln!("wrote {path} ({} bytes, {} params)", bytes.len(), net.num_params());
+    eprintln!(
+        "wrote {path} ({} bytes, {} params)",
+        bytes.len(),
+        net.num_params()
+    );
 }
 
 fn main() {
@@ -142,15 +149,51 @@ fn main() {
             net.description = format!("random init hidden={hidden:?} seed={seed}");
             save(&net, &out, DType::F32);
         }
-        Cmd::Gen { actor, teacher, games, seed, threads, soft_temp, out } => {
+        Cmd::Gen {
+            actor,
+            teacher,
+            games,
+            seed,
+            threads,
+            soft_temp,
+            out,
+        } => {
             let a = nnbot::parse_spec(&actor).unwrap_or_else(|e| panic!("{e}"));
-            let t = teacher.as_ref().map(|s| nnbot::parse_spec(s).unwrap_or_else(|e| panic!("{e}")));
-            let cfg = datagen::GenConfig { games, seed, threads, rules: Rules::default(), soft_temp, out };
+            let t = teacher
+                .as_ref()
+                .map(|s| nnbot::parse_spec(s).unwrap_or_else(|e| panic!("{e}")));
+            let cfg = datagen::GenConfig {
+                games,
+                seed,
+                threads,
+                rules: Rules::default(),
+                soft_temp,
+                out,
+            };
             let start = std::time::Instant::now();
-            let n = datagen::generate(a.as_ref(), t.as_deref(), &cfg).unwrap_or_else(|e| panic!("{e}"));
-            eprintln!("wrote {n} samples from {games} games in {:.1}s", start.elapsed().as_secs_f32());
+            let n =
+                datagen::generate(a.as_ref(), t.as_deref(), &cfg).unwrap_or_else(|e| panic!("{e}"));
+            eprintln!(
+                "wrote {n} samples from {games} games in {:.1}s",
+                start.elapsed().as_secs_f32()
+            );
         }
-        Cmd::Train { data, hidden, epochs, batch, lr, wd, seed, val_frac, soft_mix, value_weight, threads, init, dtype: dt, out } => {
+        Cmd::Train {
+            data,
+            hidden,
+            epochs,
+            batch,
+            lr,
+            wd,
+            seed,
+            val_frac,
+            soft_mix,
+            value_weight,
+            threads,
+            init,
+            dtype: dt,
+            out,
+        } => {
             let buf = data::load(&data).unwrap_or_else(|e| panic!("{e}"));
             let cfg = train::TrainConfig {
                 hidden: hidden.clone(),
@@ -165,7 +208,12 @@ fn main() {
                 threads,
                 ..train::TrainConfig::default()
             };
-            let init_net = init.map(|p| nnbot::load_model(&p).unwrap_or_else(|e| panic!("{e}")).network().clone());
+            let init_net = init.map(|p| {
+                nnbot::load_model(&p)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .network()
+                    .clone()
+            });
             let start = std::time::Instant::now();
             let (mut net, m) = train::train(&buf, &cfg, init_net);
             net.description = format!(
@@ -175,15 +223,34 @@ fn main() {
                 buf.len() / data::RECORD,
                 data
             );
-            eprintln!("trained in {:.1}s | final val {m}", start.elapsed().as_secs_f32());
+            eprintln!(
+                "trained in {:.1}s | final val {m}",
+                start.elapsed().as_secs_f32()
+            );
             save(&net, &out, dtype(&dt));
         }
-        Cmd::Eval { test, field, seeds, seed_start, threads } => {
+        Cmd::Bench {
+            test,
+            field,
+            seeds,
+            seed_start,
+            threads,
+        } => {
             let t = nnbot::parse_spec(&test).unwrap_or_else(|e| panic!("{e}"));
             let f = nnbot::parse_spec(&field).unwrap_or_else(|e| panic!("{e}"));
             let start = std::time::Instant::now();
-            let r = arena::duplicate(t.as_ref(), f.as_ref(), Rules::default(), seed_start, seeds, threads);
-            println!("{test} vs 3x {field}: {r} | {:.0}s", start.elapsed().as_secs_f32());
+            let r = arena::duplicate(
+                t.as_ref(),
+                f.as_ref(),
+                Rules::default(),
+                seed_start,
+                seeds,
+                threads,
+            );
+            println!(
+                "{test} vs 3x {field}: {r} | {:.0}s",
+                start.elapsed().as_secs_f32()
+            );
         }
         Cmd::Metrics { model, data } => {
             let m = nnbot::load_model(&model).unwrap_or_else(|e| panic!("{e}"));
@@ -212,7 +279,10 @@ fn speed(path: &str, positions: usize) {
                 views.push(v);
                 hearts_core::Action::Play { seat: s, card: c }
             } else {
-                hearts_core::Action::Pass { seat: s, cards: heuristic::choose_pass(v.hand()) }
+                hearts_core::Action::Pass {
+                    seat: s,
+                    cards: heuristic::choose_pass(v.hand()),
+                }
             };
             g.apply(a).expect("legal");
         }

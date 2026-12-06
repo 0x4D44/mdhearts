@@ -140,7 +140,7 @@ pub fn load(paths: &[String]) -> Result<Vec<u8>, String> {
 
 /// Iterates over the records in a loaded buffer.
 pub fn records(buf: &[u8]) -> impl Iterator<Item = RecordRef<'_>> {
-    buf.chunks_exact(RECORD).map(RecordRef)
+    buf.as_chunks::<RECORD>().0.iter().map(|c| RecordRef(c))
 }
 
 #[cfg(test)]
