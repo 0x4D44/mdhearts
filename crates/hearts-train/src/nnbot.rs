@@ -4,7 +4,7 @@ use crate::arena::Factory;
 use crate::heuristic::{FirstLegalBot, HeuristicBot};
 use crate::pimc::PimcBot;
 use crate::valuebot::ValueBot;
-use hearts_ai::{Bot, Decision, Difficulty, RandomBot};
+use hearts_ai::{Bot, Decision, Difficulty, Evaluator, RandomBot, SearchBot, SearchConfig};
 use hearts_core::{Card, PlayerView, Rng64};
 use hearts_nn::{Model, argmax_card, top3};
 use std::sync::Arc;
@@ -83,6 +83,26 @@ impl Bot for NnBot {
     }
 }
 
+/// Adapts a model to the `hearts-ai` [`Evaluator`] plug-in (policy prior and values).
+#[derive(Debug, Clone)]
+pub struct NnEvaluator(pub Arc<Model>);
+
+impl Evaluator for NnEvaluator {
+    fn policy(&self, view: &PlayerView) -> Option<Vec<(Card, f32)>> {
+        let p = self.0.policy(view);
+        Some(
+            view.legal_plays()
+                .iter()
+                .map(|c| (c, p[c.index() as usize]))
+                .collect(),
+        )
+    }
+
+    fn value(&self, view: &PlayerView) -> Option<[f32; 4]> {
+        Some(self.0.values(view))
+    }
+}
+
 /// Loads a model file.
 pub fn load_model(path: &str) -> Result<Model, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -95,6 +115,8 @@ pub fn load_model(path: &str) -> Result<Model, String> {
 /// * `pimc[:WORLDS]` (default 20)
 /// * `nn:PATH` (greedy), `nn:PATH:TEMP` (sampling), `nn:shipped`
 /// * `value:PATH[:WORLDS[:DEPTH]]` (PIMC with value-net leaves, see [`ValueBot`])
+/// * `search[:WORLDS]` (the `hearts-ai` search bot, Hard settings, custom world budget)
+/// * `prior:PATH:WEIGHT[:WORLDS]` (that search bot with this network as a policy prior)
 /// * `ai:easy|normal|hard|expert` (bots from `hearts-ai`)
 pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
     let parts: Vec<&str> = spec.split(':').collect();
@@ -155,6 +177,46 @@ pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
             };
             Ok(Box::new(move |s| hearts_ai::make_bot(d, s)))
         }
+        "search" => {
+            let worlds: u32 = parts
+                .get(1)
+                .map_or(Ok(60), |x| x.parse())
+                .map_err(|e| format!("{spec}: {e}"))?;
+            let cfg = SearchConfig {
+                worlds,
+                ..SearchConfig::hard()
+            };
+            Ok(Box::new(move |s| {
+                Box::new(SearchBot::new(cfg.clone(), s, "Search")) as Box<dyn Bot>
+            }))
+        }
+        "prior" => {
+            let path = parts.get(1).ok_or("prior:PATH:WEIGHT[:WORLDS] expected")?;
+            let model = Arc::new(if *path == "shipped" {
+                Model::shipped().clone()
+            } else {
+                load_model(path)?
+            });
+            let prior_weight: f32 = parts
+                .get(2)
+                .map_or(Ok(2.0), |x| x.parse())
+                .map_err(|e| format!("{spec}: {e}"))?;
+            let worlds: u32 = parts
+                .get(3)
+                .map_or(Ok(60), |x| x.parse())
+                .map_err(|e| format!("{spec}: {e}"))?;
+            let cfg = SearchConfig {
+                worlds,
+                prior_weight,
+                ..SearchConfig::hard()
+            };
+            Ok(Box::new(move |s| {
+                Box::new(
+                    SearchBot::new(cfg.clone(), s, "Search+NN")
+                        .with_evaluator(Box::new(NnEvaluator(model.clone()))),
+                ) as Box<dyn Bot>
+            }))
+        }
         _ => Err(format!("unknown bot spec {spec}")),
     }
 }
@@ -181,7 +243,15 @@ mod tests {
 
     #[test]
     fn specs_parse() {
-        for s in ["random", "first", "heuristic", "pimc:3", "ai:normal"] {
+        for s in [
+            "random",
+            "first",
+            "heuristic",
+            "pimc:3",
+            "ai:normal",
+            "search:5",
+            "prior:shipped:1:5",
+        ] {
             assert!(parse_spec(s).is_ok(), "{s}");
         }
         assert!(parse_spec("bogus").is_err());
