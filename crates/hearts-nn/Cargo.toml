@@ -1,0 +1,13 @@
+[package]
+name = "hearts-nn"
+description = "Neural-network feature encoding and pure-Rust MLP inference for Hearts (wasm-safe, no BLAS)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hearts-core.workspace = true
+
+[lints]
+workspace = true
