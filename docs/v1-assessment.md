@@ -54,21 +54,21 @@ never ran clippy on the Windows-only code.
 
 | v1 bug | Severity | v2 resolution |
 |---|---|---|
-| Bots read opponents' hidden hands | Critical | Bots receive only `PlayerView`, which has no accessor for other hands. Search builds sampled worlds via `world_with_hands`, which validates them against public information. |
+| Bots read opponents' hidden hands | Critical | Bots receive only `PlayerView`, which has no accessor for other hands. Search builds sampled worlds via `world_with_hands`, which validates them against public information (tests: `view_hides_other_hands_and_tracks_passes`, `samples_are_consistent`). |
 | Endgame solver merged real and sampled hands, so it never returned a move | Critical | Deleted. v2 search runs on consistent determinized worlds. |
 | Deep search: invalid 4-player alpha-beta, wrong penalty attribution, collisions in the position hash | Critical | Deleted. Replaced by determinized Monte Carlo search, benchmarked. |
-| UI difficulty mapping ran Normal for Easy and Hard | High | One `make_bot(Difficulty)` used by the session layer; the UI has no planner code. |
+| UI difficulty mapping ran Normal for Easy and Hard | High | One `make_bot(Difficulty)` used by the session layer; the UI has no planner code (tests: `each_difficulty_builds_its_own_bot`, `bot_jobs_use_the_selected_difficulty`). |
 | A rejected pass removed cards from the hand | High | `Round::submit_pass` validates everything before mutating (test: `rejected_pass_changes_nothing`). |
 | `play_card` mutated state before its final check | High | `Round::play` validates fully first (test: `must_follow_suit_and_rejected_play_is_atomic`). |
 | Snapshot restore panicked on bad JSON or silently emptied hands | High | Saves are `GameRecord`s replayed through validated `apply`; errors are returned (test: `invalid_record_is_rejected_not_panicking`). |
-| Restart Round wiped the match scores | High | The session layer has no score-wiping restart; undo replays a prefix. |
+| Restart Round wiped the match scores | High | Restart replays the round's prefix and keeps earlier scores (tests: `restart_round_keeps_earlier_scores_and_replays_the_same_deal`, `undo_returns_to_the_humans_previous_decision`). |
 | Ties at game end went to the first seat in order | High | `GameOutcome.winners` lists every tied player (test: `ties_share_the_win`). |
-| UI froze on bot timeout (fallback search ran on the UI thread) | High | Budget-based bots with no wall-clock fallback; bots run off the UI thread on native and in small budgets on web. |
-| New Game reset the difficulty to an environment default | High | Settings are typed and persisted by the session layer; no environment variables. |
+| UI froze on bot timeout (fallback search ran on the UI thread) | High | Budget-based bots with no wall-clock fallback; bots run off the UI thread on native and in a web worker in the browser (tests: `every_level_is_deterministic_and_legal`, `fallback_reply_is_a_legal_move`; checked by playing the web build in headless Chromium). |
+| New Game reset the difficulty to an environment default | High | Settings are typed and persisted by the session layer; no environment variables (tests: `new_game_takes_difficulty_and_rules_from_settings`, `round_trips_through_json`). |
 | Direct2D device-loss handling incomplete; `?` skipped `EndDraw` | High | Win32 renderer removed; eframe manages the graphics context. |
 | `SkipAndLog` timeout fallback looped forever | High | No timeout fallbacks exist in v2. |
 | Double free and false `'static` lifetime in window state | High | No `unsafe` code (workspace lint `unsafe_code = "forbid"`). |
-| Tracker never removed the bot's own cards from "unseen" and split unseen cards evenly, ignoring hand sizes | High | `PlayerView::unseen()` and `hand_sizes()` come from the engine; the samplers respect sizes, voids and passed cards. |
+| Tracker never removed the bot's own cards from "unseen" and split unseen cards evenly, ignoring hand sizes | High | `PlayerView::unseen()` and `hand_sizes()` come from the engine; the samplers respect sizes, voids and passed cards (tests: `samples_are_consistent`, `sampling_is_uniform_on_a_small_case`). |
 | Moon-likelihood logic inverted | Medium | Removed. Moon decisions are made inside search. |
 | Queen of spades broke hearts (differs from Windows Hearts) | Medium | Now a rule option, `Rules::queen_breaks_hearts`, off by default. |
-| About 134 `MDH_*` environment variables | High (maintainability) | None. Typed config structs with serde defaults. |
+| About 134 `MDH_*` environment variables | High (maintainability) | None: no crate reads an environment variable. Typed config structs with serde defaults (test: `configs_round_trip_and_default_missing_fields`). |

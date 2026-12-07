@@ -169,7 +169,7 @@ impl Bot for RandomBot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hearts_core::{Action, Game, Rules};
+    use hearts_core::{Action, Game, Rules, Seat};
 
     #[test]
     fn random_bots_finish_a_game() {
@@ -191,6 +191,32 @@ mod tests {
                 }
             };
             g.apply(a).unwrap();
+        }
+    }
+
+    /// v1 bug: the UI ran Normal for Easy and Hard. Every level must build its own bot.
+    #[test]
+    fn each_difficulty_builds_its_own_bot() {
+        for d in Difficulty::ALL {
+            assert_eq!(make_bot(d, 1).name(), d.name());
+        }
+    }
+
+    /// Bots are deterministic given their seed and only ever choose legal cards.
+    #[test]
+    fn every_level_is_deterministic_and_legal() {
+        let mut g = Game::new(Rules::default(), 5);
+        for s in Seat::ALL {
+            let cards = make_bot(Difficulty::Normal, 0).choose_pass(&g.view(s));
+            g.apply(Action::Pass { seat: s, cards }).unwrap();
+        }
+        let seat = g.awaiting()[0];
+        let v = g.view(seat);
+        for d in Difficulty::ALL {
+            let a = make_bot(d, 9).decide_play(&v).card;
+            let b = make_bot(d, 9).decide_play(&v).card;
+            assert_eq!(a, b, "{}", d.name());
+            assert!(v.legal_plays().contains(a), "{}", d.name());
         }
     }
 }

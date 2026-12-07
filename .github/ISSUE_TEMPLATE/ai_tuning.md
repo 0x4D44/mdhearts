@@ -1,31 +1,30 @@
 ---
 name: AI Tuning Proposal
-about: Propose a change to AI weights/heuristics/search and how to validate it
+about: Propose a change to AI weights, heuristics or search and how to validate it
 title: "AI Tuning: <short description>"
 labels: enhancement, ai
 assignees: ''
 ---
 
 ## Summary
-Describe the proposed change ( Normal / Hard ) and the intent (e.g., better leader feed, safer endgame, moon alignment ).
+Which level changes (Easy / Normal / Hard / Expert) and what the change is meant to improve.
 
-## Evidence / Repro
-- Deterministic commands/files (paste commands and link artifacts):
-  - `tools/run_eval.(ps1|sh)` summary: 
-  - Compare CSVs: 
-  - Match CSVs: 
-  - Verbose explains (`--hard-verbose` with `MDH_DEBUG_LOGS=1`): 
+## Evidence
+Paste the `mdhearts-cli bench` results (duplicate format, same `--seed` and `--deals` for
+before and after). Config overrides can be given inline, for example
+`--test "hard,worlds=300,policy.overtake=0.5"`.
 
-## Impact
-- Expected effect on disagreements (counts, examples):
-- Expected effect on match averages (per seat):
-- Performance considerations (avg/p95 µs):
+- Before (current preset vs baseline):
+- After (proposed config vs baseline):
+- Head-to-head (proposed vs current):
+- Time per move (ms):
+
+Example decisions, if useful: `mdhearts-cli explain --bot hard --seed <n> --after <k>`.
 
 ## Tests
-- New/updated goldens (constructed preferred):
-- Determinism (env cleanup, step caps):
+- Unit tests added or updated:
+- Determinism: same seed gives the same decisions.
 
 ## Rollout
-- Start as env-only (do not change defaults) and re-evaluate.
-- Promote defaults only if goldens stable and match summaries improve.
-
+Change the preset in `crates/hearts-ai/src/config.rs` only if the benchmark improves
+outside the confidence interval, and update the table in `docs/ai.md`.

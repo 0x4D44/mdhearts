@@ -60,8 +60,9 @@ hearts-cli ──► hearts-game, hearts-ai, hearts-nn, hearts-core
 * `Difficulty::{Easy, Normal, Hard, Expert}` and `make_bot(difficulty, seed)`.
 * Typed `AiConfig` (serde, defaults) replaces every `MDH_*` variable.
 * Easy: simple sensible rules. Normal: feature heuristic. Hard: determinized Monte Carlo
-  search (PIMC/ISMCTS) using belief sampling consistent with voids and passes. Expert:
-  search guided by a neural policy/value from `hearts-nn` if it beats Hard in benchmarks.
+  search (PIMC) using belief sampling consistent with voids and passes. Expert:
+  the same search with a larger budget. A neural policy prior from `hearts-nn` is
+  available but off, because it did not beat Hard in benchmarks (see `docs/nn.md`).
 
 ### hearts-nn
 * Fixed feature encoding of a `PlayerView`.
@@ -80,7 +81,8 @@ hearts-cli ──► hearts-game, hearts-ai, hearts-nn, hearts-core
 * eframe app with custom-painted table, card sprites from `assets/cards.png`, tweened
   animations (deal, play, trick collection), synthesized sound effects, and panels for
   history, score sheet, stats and settings.
-* Bots think on a background thread on native and in small slices per frame on web.
+* Bots think on a background thread on native and in a Web Worker running the same wasm
+  binary on web (inline, one job per frame, if the worker cannot start).
 
 ### hearts-cli
 * `bench`: duplicate-format strength evaluation with confidence intervals.
