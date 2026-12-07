@@ -76,7 +76,9 @@ hand passes its weakest side cards instead.
 With `pass_worlds > 0` the search bots re-score the heuristic's top `pass_candidates`
 triples by simulation: deal the 39 unseen cards at random, let the other seats pass with
 the heuristic, and play each candidate to the end with the rollout policy (same worlds
-for all candidates).
+for all candidates). When the hand is moon-strong (`moon_consider_strength`), moon passes
+(keep hearts and control, pass low side cards) are added to the candidates and each
+candidate is also played out with a moon plan; a candidate scores its better plan.
 
 ### Search (`search.rs`, `endgame.rs`, `inference.rs`)
 Perfect-information Monte Carlo:

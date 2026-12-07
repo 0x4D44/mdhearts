@@ -262,6 +262,13 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
 
     // Long-term value of getting rid of this card.
     score += shed_value(ctx, cfg, c);
+    // Against a moon threat, keep the highest heart: it can win a heart trick later.
+    if bit & HEARTS != 0
+        && c == crate::sim::high(ctx.hand & HEARTS)
+        && ctx.moon_threat(cfg.moon_alarm_points).is_some()
+    {
+        score -= cfg.moon_keep_heart;
+    }
 
     if leading {
         score -= cfg.lead_rank_cost * (c % 13) as f32;
