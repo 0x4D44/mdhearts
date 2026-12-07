@@ -241,19 +241,22 @@ impl Default for SearchConfig {
 }
 
 impl SearchConfig {
+    /// The Hard preset (about 10 ms per decision natively; see `docs/ai.md`).
     pub fn hard() -> SearchConfig {
         SearchConfig {
-            worlds: 60,
+            worlds: 150,
             rollouts_per_world: 1,
-            endgame_cards: 3,
+            // The exact solver measured worse than policy rollouts against this field
+            // (it assumes perfect opponents), so it is off by default.
+            endgame_cards: 0,
             endgame_node_limit: 20_000,
             consider_moon: true,
-            moon_consider_strength: 8.0,
+            moon_consider_strength: 3.0,
             rollout_noise: 0.0,
-            inference_temperature: 0.0,
+            inference_temperature: 1.0,
             inference_floor: 0.1,
-            pass_worlds: 0,
-            pass_candidates: 10,
+            pass_worlds: 100,
+            pass_candidates: 20,
             prior_weight: 0.0,
             policy: PolicyConfig::default(),
             pass: PassConfig::default(),
@@ -261,11 +264,12 @@ impl SearchConfig {
         }
     }
 
+    /// The Expert preset: a larger budget than Hard.
     pub fn expert() -> SearchConfig {
         SearchConfig {
-            worlds: 240,
-            endgame_cards: 4,
-            endgame_node_limit: 60_000,
+            worlds: 400,
+            pass_worlds: 300,
+            pass_candidates: 24,
             ..SearchConfig::hard()
         }
     }

@@ -3,7 +3,13 @@
 Question from the project owner: should we train our own neural network, small or large, to
 play Hearts? This document reports what we built and measured.
 
-**Short answer:** RESULTS_SUMMARY
+**Short answer:** yes to a *small* network and no to a large one. A 204k-parameter MLP
+trained by imitating a search bot plays far better than our hand-written Normal bot
+(−1.65 points per round against it). That is about 83% of its teacher's advantage at
+roughly 85× the speed (0.015 ms per move), from an 815 KB file that runs anywhere,
+including the browser. It does not beat Hard search, and using it inside search (as a
+value function or a policy prior) did not help in our tests. Today the network is a fast,
+strong player and a cheap teacher. Search stays the top level.
 
 ## 1. What was built
 
@@ -50,4 +56,104 @@ Relative seats: 0 = me, 1 = left (plays after me), 2 = across, 3 = right.
 Datasets store the features quantised to bytes (`x * 255`). The binary features survive
 this exactly.
 
-RESULTS_BODY
+## 3. Results
+
+Every number below comes from a duplicate-format benchmark: each deal is played as four
+full games to 100 points, with the test bot rotated through every seat, against three
+copies of the field bot. "Δ pts/round" is the test bot's points per round minus the
+field's (negative is better), with a 95% confidence interval over deals. Raw output is in
+`training/results/`.
+
+### Baselines (field: 3× `hearts-ai` Normal, 400 deals = 1,600 games)
+
+| Test bot | Δ pts/round | Win % | ms/move |
+|---|---|---|---|
+| Random legal card | +11.33 ± 0.22 | 0.5 | 0 |
+| First legal card | +8.22 ± 0.20 | 1.2 | 0 |
+| `hearts-train` rule-based teacher | +0.24 ± 0.12 | 22.7 | 0 |
+| PIMC, 100 worlds (the imitation teacher) | −1.98 ± 0.12 | 47.7 | 1.27 |
+| `hearts-ai` Hard (pre-tuning preset) | −2.36 ± 0.13 | 54.8 | 1.28 |
+| `hearts-ai` Expert (pre-tuning preset) | −2.52 ± 0.13 | 54.9 | 9.12 |
+
+### (a) Imitation: policy distillation from search
+
+The 100-world PIMC teacher played 4,000 self-play games (2.35M decisions, 28 min on 2
+cores). The network trained on teacher-labelled moves, mixing hard and soft targets, for
+12 epochs (10 min on 2 cores).
+
+| Model | Params | Size | Agrees with teacher | Pass overlap | Δ pts/round vs Normal | Win % | ms/move |
+|---|---|---|---|---|---|---|---|
+| 256×256 MLP (**now `shipped.hnn`**) | 203,628 | 815 KB | 79.7% top-1 | 99.4% | **−1.65 ± 0.12** | 43.4 | **0.015** |
+| (same model vs the rule-based field) | | | | | −2.20 ± 0.12 | 49.3 | 0.016 |
+
+The network keeps 83% of its teacher's edge over Normal (−1.65 vs −1.98) while being
+about 85× faster. A second run imitating the stronger `hearts-ai` Hard bot reached 74.8%
+top-1 agreement after 10 epochs (`training/results/train_hard_256x256_partial.txt`), but
+the session ended before it finished and was benchmarked. It is the obvious next step.
+
+### (b) Value head as a leaf evaluator
+
+PIMC with 20 worlds whose rollouts stop after *d* tricks and are scored by the value head
+(R² 0.45 on held-out positions), against plain 20-world PIMC with full rollouts (field:
+3× Normal, 100 deals).
+
+| Leaf evaluation | Δ pts/round | Win % | ms/move |
+|---|---|---|---|
+| Value head at the root (d = 0) | +1.38 ± 0.36 | 18.1 | 0.62 |
+| Value head after 2 tricks | −0.38 ± 0.28 | 29.8 | 0.60 |
+| Full policy rollouts (no network) | **−1.88 ± 0.31** | 45.0 | 0.32 |
+
+Rollouts win clearly. Round points are dominated by a few late, high-variance events
+(who eats the queen; moon shots), which a 7-point-RMSE value estimate blurs. Rollouts in a
+sampled world resolve them exactly, and they are also cheaper here.
+
+### (c) Policy prior inside search
+
+`hearts-ai` Hard (pre-tuning preset) with the shipped network blended into its root
+scores (`prior_weight = 2.0`) against the same bot without it (field: 3× Normal, 100
+deals): −2.23 ± 0.32 vs −2.27 ± 0.29. **No measurable gain.** With dozens of sampled
+worlds per move, the search already finds what the prior suggests.
+
+### (d) Reinforcement learning
+
+`hearts-train rl` (REINFORCE with a value baseline against a league) is implemented and
+tested but was **not run** to convergence in this round, so we have no result to report.
+
+## 4. Recommendation
+
+1. **Small network: yes, as a fast player and a distillation target.** At 0.015 ms per
+   move, 815 KB, plain Rust and wasm-safe, it is a strong opponent that costs nothing to
+   run. Candidate uses are a "Normal+" level, instant hints, and a rollout policy to make
+   search cheaper on slow devices. Next, distill from the current Hard/Expert search
+   (which is much stronger than the PIMC-100 teacher), add DAgger rounds, and only then try
+   RL fine-tuning.
+2. **Larger network: not yet.** A 2-layer 256-wide MLP already matches 80% of the
+   teacher's moves. The remaining gap is the teacher's search, which a bigger imitation net
+   cannot exceed. More capacity only pays off with a stronger teacher or self-play RL,
+   and the 4-core CPU training budget here makes that a separate project.
+3. **LLMs: no.** Hearts has a tiny, fully specified action space, needs strict legality,
+   hidden-information reasoning and sub-millisecond decisions on a phone or browser, and
+   has an exact simulator for generating unlimited labelled data. A general language
+   model would be orders of magnitude slower and larger, and weaker than a 200k-parameter
+   specialist trained on this simulator.
+4. **Shipping:** keep search as Hard and Expert. Nets as a search prior or value function
+   showed no gain at these budgets. The shipped network is wired into `hearts-ai` through
+   `Evaluator`/`NnEvaluator` (enabled by `SearchConfig::prior_weight > 0`) and is ready
+   for the experiments above.
+
+## 5. Related work
+
+* **Perfect-information Monte Carlo (PIMC)**, which samples hidden hands and searches each
+  world, was popularised by Ginsberg's bridge program GIB (2001). Long et al. (2010)
+  analyse why it works well despite its known flaws (strategy fusion, non-locality).
+* **Information-set MCTS** (Cowling, Powley and Whitehouse, 2012) searches information
+  sets directly instead of independent worlds.
+* **Policy distillation** (Rusu et al., 2016) trains a small network to imitate a stronger
+  policy, which is what section 3(a) does with a search teacher.
+* **Learning for Hearts specifically:** Sturtevant and White (2006) learned Hearts
+  evaluation features with reinforcement learning.
+
+## 6. Reproducing
+
+`bash training/pipeline.sh` runs the full pipeline (data generation, training,
+evaluation) on at most 2 cores. `hearts-train <command> --help` documents each step.
