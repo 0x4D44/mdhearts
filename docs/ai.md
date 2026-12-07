@@ -20,7 +20,42 @@ let bot = hearts_ai::make_bot_with(&AiConfig::for_difficulty(Difficulty::Expert)
 | Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC, 150 worlds) with policy rollouts, opponent-model inference and simulation-scored passing |
 | Expert | `SearchBot`    | Hard with a larger budget (400 worlds; 300-world pass search over 24 candidates) |
 
-RESULTS_PLACEHOLDER
+## Measured strength
+
+Duplicate format (`mdhearts-cli bench`): each deal is played as four full games to 100,
+with the test bot rotated through every seat, against three copies of the baseline.
+"Δ pts/round" is the test bot's points per round minus the field's (negative is better),
+with a 95% confidence interval over deals. Win rate parity is 25%. Times are per decision,
+native release build, one core.
+
+| Test bot | Baseline (×3) | Deals | Δ pts/round | Win % | Moons /100 rounds | ms/move |
+|---|---|---|---|---|---|---|
+| Random | Normal | 200 | +11.32 ± 0.30 | 0.6 ± 0.5 | 3.4 | 0.000 |
+| Easy | Normal | 200 | +3.29 ± 0.20 | 5.7 ± 1.5 | 0.7 | 0.000 |
+| Normal | Easy | 200 | −3.47 ± 0.15 | 69.1 ± 3.1 | 1.1 | 0.001 |
+| Hard (previous preset) | Normal | 100 | −2.27 ± 0.29 | 52.5 ± 4.6 | 6.3 | 0.9 |
+| **Hard** | Normal | 100 | **−8.21 ± 0.47** | **91.4 ± 2.6** | 27.5 | 6.3 |
+| **Hard** | Hard (previous preset) | 100 | −0.18 ± 0.46 | **35.6 ± 4.4** | 11.4 | 5.8 |
+| Expert | Hard | 100 | −0.15 ± 0.41 | 28.4 ± 4.5 | 5.7 | 16.8 |
+| NN policy (`hearts-nn` shipped) | Normal | 400 | −1.65 ± 0.12 | 43.4 ± 2.1 | 1.5 | 0.015 |
+
+Reading the table:
+
+* **Each level beats the one below.** Easy loses heavily to Normal, and Hard dominates
+  Normal, largely by shooting the moon against it (27.5% of rounds). Normal's moon
+  blocking is its main weakness.
+* **Against a stronger field the moon-heavy Hard is a variance strategy.** Its points per
+  round are level with the previous Hard preset, but it wins clearly more games (35.6%),
+  and winning games is what matters.
+* **Expert is not yet measurably stronger than Hard** (−0.15 ± 0.41, win 28.4 ± 4.5) at 3×
+  the time per move. More worlds alone does not help; see the next steps below.
+* **For reference, the v1 bots (which could see hidden hands)** scored +0.76 (Hard) and
+  +1.47 (Easy) against v1 Normal. v2 Random loses by +11.3 against v2 Normal, versus +6.3
+  against v1 Normal, so the fair v2 Normal is itself much stronger than v1's.
+
+Next steps for Expert: ISMCTS or multiple rollouts per world, improving Normal's moon
+blocking (which also strengthens rollouts), and distilling Hard into the network for
+cheap rollouts (see `docs/nn.md`).
 
 ## Building blocks
 
