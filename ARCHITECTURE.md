@@ -57,12 +57,13 @@ hearts-cli ──► hearts-game, hearts-ai, hearts-nn, hearts-core
 
 ### hearts-ai
 * `trait Bot { name, choose_pass(&PlayerView), decide_play(&PlayerView) -> Decision }`.
-* `Difficulty::{Easy, Normal, Hard, Expert}` and `make_bot(difficulty, seed)`.
+* `Difficulty::{Easy, Medium, Hard}` and `make_bot(difficulty, seed)`.
 * Typed `AiConfig` (serde, defaults) replaces every `MDH_*` variable.
-* Easy: simple sensible rules. Normal: feature heuristic. Hard: determinized Monte Carlo
-  search (PIMC) using belief sampling consistent with voids and passes. Expert:
-  the same search with a larger budget. A neural policy prior from `hearts-nn` is
-  available but off, because it did not beat Hard in benchmarks (see `docs/nn.md`).
+* Easy: simple sensible rules. Medium: the `hearts-nn` network's move, no search. Hard:
+  determinized Monte Carlo search (PIMC) using belief sampling consistent with voids and
+  passes, with the card-counting heuristic as its rollout policy (that heuristic is
+  also kept as the "Normal" benchmark bot). Using the network inside search, as a prior,
+  is available but off, because it did not beat Hard in benchmarks (see `docs/nn.md`).
 
 ### hearts-nn
 * Fixed feature encoding of a `PlayerView`.

@@ -145,8 +145,8 @@ but not head to head, so they partly specialize to Normal. Logs are in
 1. **Small network: yes, as a fast player and a distillation target.** At 0.010 ms per
    move, 815 KB, plain Rust and wasm-safe, it is a strong opponent that costs nothing to
    run, and distillation from Hard plus RL fine-tuning made it stronger than a 100-world
-   search. Candidate uses are a "Normal+" level, instant hints, and a rollout policy to
-   strengthen search (the limit identified for Expert in `docs/ai.md`). Next: distill the
+   search. It is now the **Medium** level. Other candidate uses are instant hints and
+   a rollout policy to strengthen search (the limit identified for Expert in `docs/ai.md`). Next: distill the
    current Hard preset (whose moon play the network has not seen), add DAgger rounds, and
    run longer RL against a wider league.
 2. **Larger network: not yet.** Imitation is capped by the teacher, so extra capacity only

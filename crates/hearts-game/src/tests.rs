@@ -174,8 +174,8 @@ fn bot_jobs_use_the_selected_difficulty() {
         assert_eq!(s.bot_job().unwrap().difficulty, d);
     }
     let mut s = session(1);
-    s.set_difficulty(Difficulty::Expert);
-    assert_eq!(s.bot_job().unwrap().difficulty, Difficulty::Expert);
+    s.set_difficulty(Difficulty::Hard);
+    assert_eq!(s.bot_job().unwrap().difficulty, Difficulty::Hard);
 }
 
 /// v1 bug: New Game reset the difficulty to a default.

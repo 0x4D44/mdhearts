@@ -8,7 +8,7 @@ time, and compile for `wasm32-unknown-unknown`.
 
 ```rust
 let bot = hearts_ai::make_bot(Difficulty::Hard, seed);            // default config
-let bot = hearts_ai::make_bot_with(&AiConfig::for_difficulty(Difficulty::Expert), seed);
+let bot = hearts_ai::make_bot_with(&AiConfig::Search(SearchConfig::expert()), seed);
 ```
 
 ## Levels
@@ -16,9 +16,31 @@ let bot = hearts_ai::make_bot_with(&AiConfig::for_difficulty(Difficulty::Expert)
 | Level  | Bot            | Algorithm                                                        |
 |--------|----------------|------------------------------------------------------------------|
 | Easy   | `EasyBot`      | A few fixed rules, no card counting, 10% random cards            |
-| Normal | `HeuristicBot` | Card-scoring policy with card counting, void inference, moon attempts and blocking; heuristic passing |
+| Medium | `NetworkBot`   | The shipped `hearts-nn` network's best move, no search (distilled from Hard, then RL fine-tuned; see `docs/nn.md`) |
 | Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC, 150 worlds) with policy rollouts, opponent-model inference and simulation-scored passing |
-| Expert | `SearchBot`    | Hard with a larger budget (400 worlds; 300-world pass search over 24 candidates) |
+
+Two more bots are kept for benchmarks and as building blocks, but are not offered as
+levels: **Normal** (`HeuristicBot`: card-scoring policy with card counting, void
+inference, moon attempts and blocking; it is the rollout policy inside search) and
+**Expert** (`SearchConfig::expert()`: Hard with 400 worlds, which measured no stronger
+than Hard). Saved games and settings that name them load as Medium and Hard.
+
+### The three levels against each other
+
+`hearts-train bench`, same format as below (deals = seeds):
+
+| Test bot | Field (×3) | Deals | Δ pts/round | Win % |
+|---|---|---|---|---|
+| Medium | Easy | 1000 | −4.01 ± 0.06 | 73.7 ± 1.4 |
+| Easy | Medium | 1000 | +4.29 ± 0.11 | 4.0 ± 0.6 |
+| Hard | Medium | 200 | −0.34 ± 0.38 | **39.4 ± 3.3** |
+| Medium | Hard | 200 | −0.81 ± 0.22 | 23.6 ± 2.8 |
+
+Easy to Medium is a large step. Hard wins clearly more games than Medium, but not by
+scoring fewer points: it shoots the moon in 14% of rounds, which makes points a noisy
+measure (when Hard shoots, every other player, including the other Hards, takes 26). The
+win rate is the measure that matters, and by it Hard is ahead but by much less than its
+margin over Normal suggests. Improving Hard is the main open AI task.
 
 ## Measured strength
 

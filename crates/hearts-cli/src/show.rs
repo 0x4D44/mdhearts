@@ -66,7 +66,7 @@ pub fn explain(args: &ExplainArgs) -> Result<(), String> {
         }
         None => {
             let mut g = Game::new(Rules::default(), args.seed);
-            let normal = AiConfig::for_difficulty(hearts_ai::Difficulty::Normal);
+            let normal = AiConfig::Heuristic(hearts_ai::HeuristicConfig::default());
             let mut bots: Vec<Box<dyn Bot>> = (0..4)
                 .map(|s| make_bot_with(&normal, bot_seed(args.seed, s)))
                 .collect();

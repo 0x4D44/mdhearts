@@ -134,7 +134,24 @@ impl LifetimeStats {
     }
 
     pub fn from_json(s: &str) -> Option<LifetimeStats> {
-        serde_json::from_str(s).ok()
+        let mut stats: LifetimeStats = serde_json::from_str(s).ok()?;
+        stats.merge_old_level_names();
+        Some(stats)
+    }
+
+    /// Folds the four-level names used before 2.0 ships into the three levels:
+    /// Normal games count as Medium and Expert games as Hard.
+    fn merge_old_level_names(&mut self) {
+        for (old, new) in [("Normal", Difficulty::Medium), ("Expert", Difficulty::Hard)] {
+            if let Some(l) = self.by_difficulty.remove(old) {
+                let e = self
+                    .by_difficulty
+                    .entry(new.name().to_string())
+                    .or_default();
+                e.games += l.games;
+                e.wins += l.wins;
+            }
+        }
     }
 }
 
@@ -188,5 +205,20 @@ mod tests {
         let old = LifetimeStats::from_json(r#"{"games_played": 4}"#).unwrap();
         assert_eq!(old.games_played, 4);
         assert_eq!(old.best_score, None);
+    }
+
+    #[test]
+    fn old_level_names_are_merged_on_load() {
+        let json = r#"{"games_played": 6, "games_won": 3,
+            "by_difficulty": {"Normal": {"games": 2, "wins": 1},
+                              "Hard": {"games": 3, "wins": 1},
+                              "Expert": {"games": 1, "wins": 1}}}"#;
+        let st = LifetimeStats::from_json(json).unwrap();
+        assert_eq!(
+            st.level(Difficulty::Medium),
+            LevelStats { games: 2, wins: 1 }
+        );
+        assert_eq!(st.level(Difficulty::Hard), LevelStats { games: 4, wins: 2 });
+        assert_eq!(st.by_difficulty.len(), 2);
     }
 }

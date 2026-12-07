@@ -18,7 +18,8 @@ fn configs() -> Vec<AiConfig> {
     vec![
         AiConfig::Random,
         AiConfig::for_difficulty(Difficulty::Easy),
-        AiConfig::for_difficulty(Difficulty::Normal),
+        AiConfig::Heuristic(Default::default()),
+        AiConfig::for_difficulty(Difficulty::Medium),
         quick_search(),
     ]
 }
@@ -72,7 +73,7 @@ fn bots_are_deterministic() {
             Rules::default(),
             42,
             f,
-            &|s| make_bot(Difficulty::Normal, s),
+            &|s| make_bot_with(&AiConfig::Heuristic(Default::default()), s),
             None,
             60,
         );
@@ -80,7 +81,7 @@ fn bots_are_deterministic() {
             Rules::default(),
             42,
             f,
-            &|s| make_bot(Difficulty::Normal, s),
+            &|s| make_bot_with(&AiConfig::Heuristic(Default::default()), s),
             None,
             60,
         );
@@ -93,7 +94,7 @@ fn bots_are_deterministic() {
 fn decisions_rank_legal_cards() {
     let mut g = Game::new(Rules::default(), 5);
     let mut bots: Vec<Box<dyn Bot>> = vec![
-        make_bot(Difficulty::Normal, 1),
+        make_bot_with(&AiConfig::Heuristic(Default::default()), 1),
         make_bot_with(&quick_search(), 2),
         make_bot(Difficulty::Easy, 3),
         make_bot_with(&quick_search(), 4),
@@ -130,11 +131,13 @@ fn no_panics_over_many_games() {
     let cfgs = [
         AiConfig::Random,
         AiConfig::for_difficulty(Difficulty::Easy),
-        AiConfig::for_difficulty(Difficulty::Normal),
+        AiConfig::Heuristic(Default::default()),
+        AiConfig::for_difficulty(Difficulty::Medium),
     ];
     for seed in 0..60u64 {
-        let mut bots: [Box<dyn Bot>; 4] =
-            std::array::from_fn(|s| make_bot_with(&cfgs[(s + seed as usize) % 3], seed + s as u64));
+        let mut bots: [Box<dyn Bot>; 4] = std::array::from_fn(|s| {
+            make_bot_with(&cfgs[(s + seed as usize) % cfgs.len()], seed + s as u64)
+        });
         let stats = play_game(Rules::default(), seed, &mut bots, None, 300);
         assert!(!stats.capped);
     }
@@ -164,9 +167,9 @@ fn search_bot_shoots_with_a_dominant_hand() {
     });
     let mut bots: Vec<Box<dyn Bot>> = vec![
         make_bot_with(&hard, 1),
-        make_bot(Difficulty::Normal, 2),
-        make_bot(Difficulty::Normal, 3),
-        make_bot(Difficulty::Normal, 4),
+        make_bot_with(&AiConfig::Heuristic(Default::default()), 2),
+        make_bot_with(&AiConfig::Heuristic(Default::default()), 3),
+        make_bot_with(&AiConfig::Heuristic(Default::default()), 4),
     ];
     while !round.is_complete() {
         let seat = round.to_play().unwrap();

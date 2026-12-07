@@ -120,7 +120,7 @@ mod tests {
     fn settings_stats_and_game_round_trip() {
         let mut st = MemoryStorage::new();
         let settings = Settings {
-            difficulty: Difficulty::Expert,
+            difficulty: Difficulty::Hard,
             ..Settings::default()
         };
         save_settings(&mut st, &settings).unwrap();

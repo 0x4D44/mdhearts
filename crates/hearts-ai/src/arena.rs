@@ -314,7 +314,7 @@ pub fn summarize(results: &[DealResult]) -> BenchSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Difficulty, RandomBot, make_bot};
+    use crate::{AiConfig, Difficulty, RandomBot, make_bot, make_bot_with};
 
     #[test]
     fn duplicate_is_deterministic_and_symmetric_for_identical_bots() {
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn games_with_every_level_finish() {
-        let n: BotFactory = &|s| make_bot(Difficulty::Normal, s);
+        let n: BotFactory = &|s| make_bot_with(&AiConfig::Heuristic(Default::default()), s);
         let e: BotFactory = &|s| make_bot(Difficulty::Easy, s);
         let r = play_duplicate(Rules::default(), 3, e, n, None, 200);
         for g in &r.games {

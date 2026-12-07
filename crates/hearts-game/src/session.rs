@@ -32,8 +32,8 @@ impl Default for SessionConfig {
         SessionConfig {
             rules: Rules::default(),
             seed: 1,
-            difficulty: Difficulty::Normal,
-            hint_difficulty: Difficulty::Expert,
+            difficulty: Difficulty::Medium,
+            hint_difficulty: Difficulty::Hard,
             human: Some(Seat::South),
         }
     }
@@ -68,7 +68,7 @@ pub struct SavedGame {
 }
 
 fn default_hint() -> Difficulty {
-    Difficulty::Expert
+    Difficulty::Hard
 }
 
 impl SavedGame {

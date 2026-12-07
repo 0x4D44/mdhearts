@@ -149,8 +149,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            difficulty: Difficulty::Normal,
-            hint_difficulty: Difficulty::Expert,
+            difficulty: Difficulty::Medium,
+            hint_difficulty: Difficulty::Hard,
             rules: Rules::default(),
             animation_speed: AnimationSpeed::Normal,
             sound: true,
@@ -210,6 +210,14 @@ mod tests {
         assert_eq!(s.card_back, CardBack::Classic);
         assert_eq!(s.rules, Rules::default());
         assert!(s.sound);
+    }
+
+    #[test]
+    fn old_four_level_names_still_load() {
+        let s =
+            Settings::from_json(r#"{"difficulty":"Normal","hint_difficulty":"Expert"}"#).unwrap();
+        assert_eq!(s.difficulty, Difficulty::Medium);
+        assert_eq!(s.hint_difficulty, Difficulty::Hard);
     }
 
     #[test]

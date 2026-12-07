@@ -10,17 +10,20 @@ use serde::{Deserialize, Serialize};
 pub enum AiConfig {
     /// Uniformly random legal cards (a baseline for benchmarks).
     Random,
+    /// The shipped neural network, no search (the Medium level).
+    Network,
     /// Simple rules (the Easy level).
     Easy(EasyConfig),
-    /// One-trick heuristic with card counting (the Normal level).
+    /// One-trick heuristic with card counting ("Normal"; also the rollout policy in search).
     Heuristic(HeuristicConfig),
-    /// Determinized Monte Carlo search (the Hard and Expert levels).
+    /// Determinized Monte Carlo search (the Hard level; `SearchConfig::expert()` is a
+    /// larger budget kept for benchmarks).
     Search(SearchConfig),
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
-        AiConfig::for_difficulty(Difficulty::Normal)
+        AiConfig::for_difficulty(Difficulty::Medium)
     }
 }
 
@@ -29,9 +32,8 @@ impl AiConfig {
     pub fn for_difficulty(d: Difficulty) -> AiConfig {
         match d {
             Difficulty::Easy => AiConfig::Easy(EasyConfig::default()),
-            Difficulty::Normal => AiConfig::Heuristic(HeuristicConfig::default()),
+            Difficulty::Medium => AiConfig::Network,
             Difficulty::Hard => AiConfig::Search(SearchConfig::hard()),
-            Difficulty::Expert => AiConfig::Search(SearchConfig::expert()),
         }
     }
 
@@ -39,6 +41,7 @@ impl AiConfig {
     pub fn name(&self) -> &'static str {
         match self {
             AiConfig::Random => "Random",
+            AiConfig::Network => "Medium",
             AiConfig::Easy(_) => "Easy",
             AiConfig::Heuristic(_) => "Normal",
             AiConfig::Search(s) if *s == SearchConfig::expert() => "Expert",

@@ -1,6 +1,7 @@
 //! Bot specifications on the command line.
 //!
-//! A spec is a level name (`random`, `easy`, `normal`, `hard`, `expert`), a path to a
+//! A spec is a bot name (`random`, `easy`, `medium`, `hard`, plus `normal` for the
+//! card-counting heuristic and `expert` for the larger search budget), a path to a
 //! JSON `AiConfig` file, or inline JSON, optionally followed by comma-separated
 //! `key=value` overrides with dotted paths, e.g. `hard,worlds=120,policy.point_cost=1.2`.
 
@@ -12,9 +13,10 @@ pub fn parse_spec(spec: &str) -> Result<AiConfig, String> {
     let config = match base.to_ascii_lowercase().as_str() {
         "random" => AiConfig::Random,
         "easy" => AiConfig::for_difficulty(Difficulty::Easy),
-        "normal" => AiConfig::for_difficulty(Difficulty::Normal),
+        "medium" | "network" => AiConfig::for_difficulty(Difficulty::Medium),
+        "normal" => AiConfig::Heuristic(hearts_ai::HeuristicConfig::default()),
         "hard" => AiConfig::for_difficulty(Difficulty::Hard),
-        "expert" => AiConfig::for_difficulty(Difficulty::Expert),
+        "expert" => AiConfig::Search(hearts_ai::SearchConfig::expert()),
         _ => {
             let text = if base.trim_start().starts_with('{') {
                 base.to_string()
@@ -82,8 +84,8 @@ mod tests {
     #[test]
     fn parses_names_and_overrides() {
         assert_eq!(
-            parse_spec("normal").unwrap(),
-            AiConfig::for_difficulty(Difficulty::Normal)
+            parse_spec("medium").unwrap(),
+            AiConfig::for_difficulty(Difficulty::Medium)
         );
         let AiConfig::Search(s) = parse_spec("hard,worlds=7,policy.point_cost=2.5").unwrap() else {
             panic!("expected search")

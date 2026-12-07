@@ -17,14 +17,13 @@ codebase. The AI opponents play fairly: they never see your cards.
 * **Rules:** classic Microsoft Hearts by default. Options include the target score, moon
   scoring (add 26 to the others or subtract 26 from yourself), the queen of spades breaking
   hearts, the jack of diamonds worth −10, points on the first trick, and no-pass games.
-* **Four AI levels:**
+* **Three AI levels:**
 
 | Level | Approach |
 |---|---|
 | Easy | A few simple rules; makes beginner mistakes on purpose |
-| Normal | Card-counting heuristic with void inference, moon attempts and blocking |
+| Medium | A small neural network trained from the Hard bot and by self-play; instant moves |
 | Hard | Determinized Monte Carlo search: samples hidden hands consistent with what has been seen, models opponents, and searches its passes too |
-| Expert | Hard with a bigger search budget |
 
 Measured strength is in [docs/ai.md](docs/ai.md). The neural-network experiments are in
 [docs/nn.md](docs/nn.md).
@@ -62,7 +61,7 @@ rotated through every seat, as full games, and the report includes confidence in
 | Crate | Purpose |
 |---|---|
 | `hearts-core` | Deterministic rules engine, player views (information sets), replayable game records |
-| `hearts-ai` | Bots (Easy, Normal, Hard, Expert), sampling and search, benchmark arena |
+| `hearts-ai` | Bots (Easy, Medium, Hard, plus the heuristic used inside search), sampling and search, benchmark arena |
 | `hearts-nn` | Neural-network features and pure-Rust inference |
 | `hearts-game` | Session layer: undo, hints, history, stats, settings, save/restore |
 | `hearts-gui` | The eframe app for desktop and web |

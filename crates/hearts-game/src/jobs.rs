@@ -204,7 +204,7 @@ mod tests {
             },
             purpose,
             seat: game.awaiting()[0],
-            difficulty: Difficulty::Normal,
+            difficulty: Difficulty::Medium,
             seed: 5,
             record: game.record(),
         }

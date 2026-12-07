@@ -117,7 +117,7 @@ pub fn load_model(path: &str) -> Result<Model, String> {
 /// * `value:PATH[:WORLDS[:DEPTH]]` (PIMC with value-net leaves, see [`ValueBot`])
 /// * `search[:WORLDS]` (the `hearts-ai` search bot, Hard settings, custom world budget)
 /// * `prior:PATH:WEIGHT[:WORLDS]` (that search bot with this network as a policy prior)
-/// * `ai:easy|normal|hard|expert` (bots from `hearts-ai`)
+/// * `ai:easy|medium|normal|hard|expert` (bots from `hearts-ai`)
 pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     match parts[0] {
@@ -168,14 +168,17 @@ pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
             }))
         }
         "ai" => {
-            let d = match parts.get(1).copied().unwrap_or("normal") {
-                "easy" => Difficulty::Easy,
-                "normal" => Difficulty::Normal,
-                "hard" => Difficulty::Hard,
-                "expert" => Difficulty::Expert,
+            // `normal` (the card-counting heuristic) and `expert` (the larger search budget)
+            // are not player levels any more but stay available for benchmarks.
+            let cfg = match parts.get(1).copied().unwrap_or("normal") {
+                "easy" => hearts_ai::AiConfig::for_difficulty(Difficulty::Easy),
+                "medium" => hearts_ai::AiConfig::for_difficulty(Difficulty::Medium),
+                "normal" => hearts_ai::AiConfig::Heuristic(Default::default()),
+                "hard" => hearts_ai::AiConfig::for_difficulty(Difficulty::Hard),
+                "expert" => hearts_ai::AiConfig::Search(hearts_ai::SearchConfig::expert()),
                 other => return Err(format!("unknown difficulty {other}")),
             };
-            Ok(Box::new(move |s| hearts_ai::make_bot(d, s)))
+            Ok(Box::new(move |s| hearts_ai::make_bot_with(&cfg, s)))
         }
         "search" => {
             let worlds: u32 = parts

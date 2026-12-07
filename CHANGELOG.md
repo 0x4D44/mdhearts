@@ -16,8 +16,11 @@ A ground-up re-architecture. See `ARCHITECTURE.md` and `docs/v1-assessment.md`.
   that share the win, rule options, a portable deterministic RNG, and event-sourced game
   records (save, undo and replay are replays).
 - **AI:** bots receive only a `PlayerView`, so they can no longer see hidden hands (v1
-  Normal/Hard/Search could). The new levels are Easy, Normal (heuristic), Hard
-  (determinized Monte Carlo search with opponent modelling and search-based passing) and Expert. Strength is measured
+  Normal/Hard/Search could). There are three levels: Easy (simple rules),
+  Medium (a small neural network distilled from Hard and fine-tuned by self-play) and
+  Hard (determinized Monte Carlo search with opponent modelling and search-based
+  passing). Saves from earlier 2.0 builds that name Normal or Expert load as Medium
+  and Hard. Strength is measured
   with a duplicate-format benchmark (`mdhearts-cli bench`); results are in `docs/ai.md`.
 - **Neural networks:** feature encoding, pure-Rust inference and a training pipeline
   (`hearts-nn`, `hearts-train`); experiments in `docs/nn.md`.

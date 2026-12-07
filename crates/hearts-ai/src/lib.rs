@@ -9,11 +9,13 @@
 //!
 //! Levels (see `docs/ai.md` for the algorithms and benchmark results):
 //! * **Easy** ([`EasyBot`]): a few simple rules and occasional random cards.
-//! * **Normal** ([`HeuristicBot`]): a card-scoring policy with card counting, void
-//!   inference, moon attempts and moon blocking.
-//! * **Hard** and **Expert** ([`SearchBot`]): determinized Monte Carlo search over
-//!   hidden hands sampled consistently with voids and passes, with policy rollouts and
-//!   an exact endgame solver. Expert uses a larger budget.
+//! * **Medium** ([`NetworkBot`]): the shipped neural network's best move, no search.
+//! * **Hard** ([`SearchBot`]): determinized Monte Carlo search over hidden hands
+//!   sampled consistently with voids and passes, with policy rollouts.
+//!
+//! Not offered as levels, but used and benchmarked: [`HeuristicBot`] (card counting,
+//! void inference, moon attempts and blocking; it is the rollout policy inside search)
+//! and the larger-budget `SearchConfig::expert()`.
 //!
 //! Every bot is configured by a typed [`AiConfig`]; [`make_bot_with`] builds one.
 
@@ -24,6 +26,7 @@ pub mod endgame;
 pub mod evaluator;
 pub mod inference;
 pub mod knowledge;
+pub mod network;
 pub mod normal;
 pub mod pass;
 pub mod policy;
@@ -37,6 +40,7 @@ pub use config::{
 };
 pub use easy::EasyBot;
 pub use evaluator::Evaluator;
+pub use network::NetworkBot;
 pub use normal::HeuristicBot;
 pub use search::SearchBot;
 
@@ -45,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 /// A Hearts-playing agent.
 pub trait Bot: Send + std::fmt::Debug {
-    /// Short display name, e.g. `"Normal"`.
+    /// Short display name, e.g. `"Medium"`.
     fn name(&self) -> &str;
 
     /// Chooses three cards to pass. Called only during a passing round.
@@ -84,26 +88,23 @@ impl Decision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Difficulty {
     Easy,
+    /// Saved games and settings from before the three-level change used `Normal`.
     #[default]
-    Normal,
+    #[serde(alias = "Normal")]
+    Medium,
+    /// Saved games and settings from before the three-level change used `Expert`.
+    #[serde(alias = "Expert")]
     Hard,
-    Expert,
 }
 
 impl Difficulty {
-    pub const ALL: [Difficulty; 4] = [
-        Difficulty::Easy,
-        Difficulty::Normal,
-        Difficulty::Hard,
-        Difficulty::Expert,
-    ];
+    pub const ALL: [Difficulty; 3] = [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard];
 
     pub fn name(self) -> &'static str {
         match self {
             Difficulty::Easy => "Easy",
-            Difficulty::Normal => "Normal",
+            Difficulty::Medium => "Medium",
             Difficulty::Hard => "Hard",
-            Difficulty::Expert => "Expert",
         }
     }
 }
@@ -117,6 +118,7 @@ pub fn make_bot(difficulty: Difficulty, seed: u64) -> Box<dyn Bot> {
 pub fn make_bot_with(config: &AiConfig, seed: u64) -> Box<dyn Bot> {
     match config {
         AiConfig::Random => Box::new(RandomBot::new(seed)),
+        AiConfig::Network => Box::new(NetworkBot::shipped()),
         AiConfig::Easy(c) => Box::new(EasyBot::new(c.clone(), seed)),
         AiConfig::Heuristic(c) => Box::new(HeuristicBot::new(c.clone())),
         AiConfig::Search(c) => {
@@ -174,7 +176,9 @@ mod tests {
     #[test]
     fn random_bots_finish_a_game() {
         let mut g = Game::new(Rules::default(), 1);
-        let mut bots: Vec<Box<dyn Bot>> = (0..4).map(|i| make_bot(Difficulty::Normal, i)).collect();
+        let mut bots: Vec<Box<dyn Bot>> = (0..4)
+            .map(|i| make_bot_with(&AiConfig::Heuristic(Default::default()), i))
+            .collect();
         while !g.is_over() {
             let seat = g.awaiting()[0];
             let v = g.view(seat);
@@ -207,7 +211,8 @@ mod tests {
     fn every_level_is_deterministic_and_legal() {
         let mut g = Game::new(Rules::default(), 5);
         for s in Seat::ALL {
-            let cards = make_bot(Difficulty::Normal, 0).choose_pass(&g.view(s));
+            let cards =
+                make_bot_with(&AiConfig::Heuristic(Default::default()), 0).choose_pass(&g.view(s));
             g.apply(Action::Pass { seat: s, cards }).unwrap();
         }
         let seat = g.awaiting()[0];
