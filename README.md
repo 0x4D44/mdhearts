@@ -23,8 +23,8 @@ codebase. The AI opponents play fairly: they never see your cards.
 |---|---|
 | Easy | A few simple rules; makes beginner mistakes on purpose |
 | Normal | Card-counting heuristic with void inference, moon attempts and blocking |
-| Hard | Determinized Monte Carlo search (sampling hidden hands consistent with what has been seen) plus an exact endgame |
-| Expert | Hard with opponent modelling, search-based passing and a bigger budget |
+| Hard | Determinized Monte Carlo search: samples hidden hands consistent with what has been seen, models opponents, and searches its passes too |
+| Expert | Hard with a bigger search budget |
 
 Measured strength is in [docs/ai.md](docs/ai.md). The neural-network experiments are in
 [docs/nn.md](docs/nn.md).

@@ -17,8 +17,8 @@ let bot = hearts_ai::make_bot_with(&AiConfig::for_difficulty(Difficulty::Expert)
 |--------|----------------|------------------------------------------------------------------|
 | Easy   | `EasyBot`      | A few fixed rules, no card counting, 10% random cards            |
 | Normal | `HeuristicBot` | Card-scoring policy with card counting, void inference, moon attempts and blocking; heuristic passing |
-| Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC) with policy rollouts, exact endgame |
-| Expert | `SearchBot`    | Hard plus opponent-model inference, simulation-scored passing and a larger budget |
+| Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC, 150 worlds) with policy rollouts, opponent-model inference and simulation-scored passing |
+| Expert | `SearchBot`    | Hard with a larger budget (400 worlds; 300-world pass search over 24 candidates) |
 
 RESULTS_PLACEHOLDER
 
@@ -91,7 +91,9 @@ Perfect-information Monte Carlo:
    play the shooting rules, as the Normal bot would;
 4. once this seat holds at most `endgame_cards` cards, replace the rollout with an exact
    **max-n** solve (each player maximizes its own utility; interchangeable cards are
-   merged). Two-player alpha-beta would be unsound for four players, so it is not used;
+   merged). Two-player alpha-beta would be unsound for four players, so it is not used.
+   The presets set `endgame_cards = 0`: the solver assumes perfect opponents and measured
+   worse than policy rollouts against this field, so it is available but off by default;
 5. pick the card with the best weighted mean utility.
 
 The utility of a finished round for a seat is `-(own points - relative_weight * mean of

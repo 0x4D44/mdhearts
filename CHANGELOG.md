@@ -17,7 +17,7 @@ A ground-up re-architecture. See `ARCHITECTURE.md` and `docs/v1-assessment.md`.
   records (save, undo and replay are replays).
 - **AI:** bots receive only a `PlayerView`, so they can no longer see hidden hands (v1
   Normal/Hard/Search could). The new levels are Easy, Normal (heuristic), Hard
-  (determinized Monte Carlo search with an exact endgame) and Expert. Strength is measured
+  (determinized Monte Carlo search with opponent modelling and search-based passing) and Expert. Strength is measured
   with a duplicate-format benchmark (`mdhearts-cli bench`); results are in `docs/ai.md`.
 - **Neural networks:** feature encoding, pure-Rust inference and a training pipeline
   (`hearts-nn`, `hearts-train`); experiments in `docs/nn.md`.
