@@ -53,9 +53,24 @@ Reading the table:
   +1.47 (Easy) against v1 Normal. v2 Random loses by +11.3 against v2 Normal, versus +6.3
   against v1 Normal, so the fair v2 Normal is itself much stronger than v1's.
 
-Next steps for Expert: ISMCTS or multiple rollouts per world, improving Normal's moon
-blocking (which also strengthens rollouts), and distilling Hard into the network for
-cheap rollouts (see `docs/nn.md`).
+### Expert experiments
+
+Four variants of Expert against three Hard bots (100 deals, seed 1000, same deals for
+each). None separates from Hard, so the presets are unchanged:
+
+| Expert variant | Δ pts/round | Win % | ms/move |
+|---|---|---|---|
+| Sharper opponent inference (`inference_temperature=0.5`) | −0.28 ± 0.36 | 26.8 ± 3.7 | 25 |
+| Game wins weighted higher (`eval.game_win_value=60`) | −0.21 ± 0.38 | 29.0 ± 4.2 | 25 |
+| Two noisy rollouts per world (`worlds=200, rollouts_per_world=2, rollout_noise=0.1`) | +0.21 ± 0.35 | 26.0 ± 3.9 | 23 |
+| Shipped network as a policy prior (`prior_weight=1.0`) | +0.01 ± 0.33 | 24.8 ± 4.0 | 25 |
+
+More samples, sharper inference, a different objective and a learned prior all leave
+Expert level with Hard. This points at the shared limit: every world is scored by
+rollouts with the same rule-based policy, so extra budget averages the same bias more
+precisely. Next steps: a stronger rollout policy (for example the RL network in
+`docs/nn.md`, if it can be made fast enough inside search), ISMCTS to reduce strategy
+fusion, and better moon blocking in Normal, which also strengthens rollouts.
 
 ## Building blocks
 
