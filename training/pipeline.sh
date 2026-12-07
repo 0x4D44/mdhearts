@@ -31,6 +31,13 @@ $T train --data $DATA "$D/dagger1.0.hnd" "$D/dagger1.1.hnd" --hidden 256,256 --e
    --soft-mix 0.5 --seed 1 --out "$R/dagger_256x256.hnn" 2> "$R/train_dagger.log"
 $T bench --test "nn:$R/dagger_256x256.hnn" --field heuristic --seeds 400 | tee -a "$R/imitation.txt"
 
+# Imitation of the hearts-ai Hard bot. The shipped data used Hard's earlier 60-world
+# preset, so a rerun with today's preset will not reproduce it bit for bit.
+$T gen --actor ai:hard --games 4000 --seed 2 --threads 2 --out "$D/hard" 2> "$R/gen_hard.log"
+$T train --data "$D/hard.0.hnd" "$D/hard.1.hnd" --hidden 256,256 --epochs 12 --soft-mix 0.5 \
+   --seed 1 --out "$R/imit_hard_256x256.hnn" 2> "$R/train_imit_hard.log"
+$T bench --test "nn:$R/imit_hard_256x256.hnn" --field ai:normal --seeds 1000 | tee -a "$R/imitation.txt"
+
 # --- (b) Value head as a leaf evaluator -----------------------------------------------
 for depth in 0 1 3; do
   $T bench --test "value:$R/dagger_256x256.hnn:20:$depth" --field heuristic --seeds 200 | tee -a "$R/value.txt"
@@ -40,3 +47,14 @@ done
 $T rl --init "$R/dagger_256x256.hnn" --iters 60 --games 200 --lr 3e-5 --league heuristic \
    --sup-data "$D/pimc100.0.hnd" --sup-ratio 0.5 --out "$R/rl_256x256.hnn" 2> "$R/rl.log"
 $T bench --test "nn:$R/rl_256x256.hnn" --field heuristic --seeds 400 | tee -a "$R/rl.txt"
+
+# RL from the Hard-taught network: this produced crates/hearts-nn/weights/shipped.hnn.
+$T rl --init "$R/imit_hard_256x256.hnn" --iters 500 --games 200 --lr 1e-4 --league heuristic \
+   --snapshot-every 25 --eval-every 50 --sup-data "$D/hard.0.hnd" --sup-ratio 0.5 --seed 2 \
+   --out "$R/rl500_256x256.hnn" 2> "$R/rl500.log"
+$T rl --init "$R/rl500_256x256.hnn" --iters 500 --games 200 --lr 1e-4 \
+   --league heuristic,ai:normal --snapshot-every 25 --eval-every 50 --eval-field ai:normal \
+   --sup-data "$D/hard.0.hnd" --sup-ratio 0.5 --seed 3 --out "$R/rl1000_256x256.hnn" 2> "$R/rl1000.log"
+for f in ai:normal "nn:$R/rl500_256x256.hnn"; do
+  $T bench --test "nn:$R/rl1000_256x256.hnn" --field "$f" --seeds 1000 | tee -a "$R/rl.txt"
+done

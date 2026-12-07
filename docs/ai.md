@@ -37,7 +37,7 @@ native release build, one core.
 | **Hard** | Normal | 100 | **−8.21 ± 0.47** | **91.4 ± 2.6** | 27.5 | 6.3 |
 | **Hard** | Hard (previous preset) | 100 | −0.18 ± 0.46 | **35.6 ± 4.4** | 11.4 | 5.8 |
 | Expert | Hard | 100 | −0.15 ± 0.41 | 28.4 ± 4.5 | 5.7 | 16.8 |
-| NN policy (`hearts-nn` shipped) | Normal | 400 | −1.65 ± 0.12 | 43.4 ± 2.1 | 1.5 | 0.015 |
+| NN policy (`hearts-nn` shipped, RL-tuned) | Normal | 1000 | −1.47 ± 0.09 | 40.9 ± 1.4 | 3.9 | 0.010 |
 
 Reading the table:
 

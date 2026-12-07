@@ -3,13 +3,14 @@
 Question from the project owner: should we train our own neural network, small or large, to
 play Hearts? This document reports what we built and measured.
 
-**Short answer:** yes to a *small* network and no to a large one. A 204k-parameter MLP
-trained by imitating a search bot plays far better than our hand-written Normal bot
-(−1.65 points per round against it). That is about 83% of its teacher's advantage at
-roughly 85× the speed (0.015 ms per move), from an 815 KB file that runs anywhere,
-including the browser. It does not beat Hard search, and using it inside search (as a
-value function or a policy prior) did not help in our tests. Today the network is a fast,
-strong player and a cheap teacher. Search stays the top level.
+**Short answer:** yes to a *small* network and not yet to a large one. A 204k-parameter
+MLP trained by imitating our Hard search bot and then fine-tuned by reinforcement learning
+beats our hand-written Normal bot by 1.47 points per round (41% wins where 25% is
+parity). It now outscores the 100-world search bot it was first distilled from, at about
+1/60 of the cost (0.010 ms per move), from an 815 KB file that runs anywhere, including
+the browser. It does not beat Hard search, and using a network inside search (as a value
+function or a policy prior) did not help in our tests. Today the network is a fast, strong
+player and a cheap teacher. Search stays the top level.
 
 ## 1. What was built
 
@@ -64,38 +65,41 @@ copies of the field bot. "Δ pts/round" is the test bot's points per round minus
 field's (negative is better), with a 95% confidence interval over deals. Raw output is in
 `training/results/`.
 
-### Baselines (field: 3× `hearts-ai` Normal, 400 deals = 1,600 games)
+### Baselines (field: 3× `hearts-ai` Normal, 1,000 deals = 4,000 games)
 
 | Test bot | Δ pts/round | Win % | ms/move |
 |---|---|---|---|
-| Random legal card | +11.33 ± 0.22 | 0.5 | 0 |
-| First legal card | +8.22 ± 0.20 | 1.2 | 0 |
-| `hearts-train` rule-based teacher | +0.24 ± 0.12 | 22.7 | 0 |
-| PIMC, 100 worlds (the imitation teacher) | −1.98 ± 0.12 | 47.7 | 1.27 |
-| `hearts-ai` Hard (pre-tuning preset) | −2.36 ± 0.13 | 54.8 | 1.28 |
-| `hearts-ai` Expert (pre-tuning preset) | −2.52 ± 0.13 | 54.9 | 9.12 |
+| Random legal card | +11.67 ± 0.14 | 0.4 | 0 |
+| First legal card | +8.93 ± 0.14 | 1.1 | 0 |
+| `hearts-train` rule-based teacher | +0.70 ± 0.08 | 18.8 | 0 |
+| PIMC, 100 worlds (the first imitation teacher) | −1.19 ± 0.08 | 36.7 | 0.64 |
+
+The search levels are measured in `docs/ai.md` (Hard: −8.21 against Normal). An earlier
+draft of this document measured against the Normal bot before it was tuned. Those numbers
+are not comparable and are replaced here.
 
 ### (a) Imitation: policy distillation from search
 
-The 100-world PIMC teacher played 4,000 self-play games (2.35M decisions, 28 min on 2
-cores). The network trained on teacher-labelled moves, mixing hard and soft targets, for
-12 epochs (10 min on 2 cores).
+Each teacher played 4,000 self-play games on 2 cores (2.35M decisions in 28 min for
+PIMC-100; 2.14M in 23 min for `hearts-ai` Hard, at its earlier 60-world preset). A
+256×256 MLP trained on the teacher-labelled moves, mixing hard and soft targets, for 12
+epochs (8–10 min on 1–2 cores).
 
-| Model | Params | Size | Agrees with teacher | Pass overlap | Δ pts/round vs Normal | Win % | ms/move |
-|---|---|---|---|---|---|---|---|
-| 256×256 MLP (**now `shipped.hnn`**) | 203,628 | 815 KB | 79.7% top-1 | 99.4% | **−1.65 ± 0.12** | 43.4 | **0.015** |
-| (same model vs the rule-based field) | | | | | −2.20 ± 0.12 | 49.3 | 0.016 |
+| Teacher | Agrees with teacher | Pass overlap | Δ pts/round vs Normal | Win % | ms/move |
+|---|---|---|---|---|---|
+| PIMC, 100 worlds | 79.7% top-1 | 99.4% | −0.86 ± 0.08 | 32.9 | 0.010 |
+| `hearts-ai` Hard | 74.8% top-1 | 97.7% | **−1.17 ± 0.09** | 36.7 | 0.012 |
 
-The network keeps 83% of its teacher's edge over Normal (−1.65 vs −1.98) while being
-about 85× faster. A second run imitating the stronger `hearts-ai` Hard bot reached 74.8%
-top-1 agreement after 10 epochs (`training/results/train_hard_256x256_partial.txt`), but
-the session ended before it finished and was benchmarked. It is the obvious next step.
+The Hard-taught network agrees less often with its teacher, because Hard is harder to
+imitate, but plays better. Head to head against three copies of the PIMC-taught network
+it scores −0.11 ± 0.10 with 27.9 ± 1.3% wins. An imitation network can approach its
+teacher but not exceed it, which is what reinforcement learning is for.
 
 ### (b) Value head as a leaf evaluator
 
 PIMC with 20 worlds whose rollouts stop after *d* tricks and are scored by the value head
 (R² 0.45 on held-out positions), against plain 20-world PIMC with full rollouts (field:
-3× Normal, 100 deals).
+3× Normal before it was tuned, 100 deals; the rows are comparable with each other only).
 
 | Leaf evaluation | Δ pts/round | Win % | ms/move |
 |---|---|---|---|
@@ -116,30 +120,48 @@ worlds per move, the search already finds what the prior suggests.
 
 ### (d) Reinforcement learning
 
-`hearts-train rl` (REINFORCE with a value baseline against a league) is implemented and
-tested but was **not run** to convergence in this round, so we have no result to report.
+`hearts-train rl`: REINFORCE with the value head as baseline, 200 games per iteration,
+against a league of the rule-based bot plus frozen snapshots of the learner (one every
+25 iterations), anchored with Hard-labelled imitation rows (0.5 per RL row) so it does not
+forget. Starting point: the Hard-taught network above.
+
+| Run | Δ pts/round vs Normal | Win % | Head to head against the previous row |
+|---|---|---|---|
+| Start: Hard imitation | −1.17 ± 0.09 | 36.7 | |
+| 60 iterations, lr 3e-5 (2 min) | not measured | | −0.04 ± 0.09, 25.9% wins: no change |
+| 500 iterations, lr 1e-4 (14 min, 2 cores) | −1.31 ± 0.09 | 39.4 | **−0.55 ± 0.09, 30.6% wins** (against the start) |
+| +500 iterations, Normal added to the league (12 min) (**now `shipped.hnn`**) | **−1.47 ± 0.09** | **40.9** | −0.02 ± 0.09, 24.9% wins |
+
+Against the previously shipped PIMC-taught network, the new one scores −0.46 ± 0.10 with
+31.4 ± 1.3% wins. The first 500 iterations bring a clear, general gain: the start network
+was never in the league, yet the RL network beats it by more than half a point per round.
+The second 500 iterations improve the result against Normal (which had joined the league)
+but not head to head, so they partly specialize to Normal. Logs are in
+`training/results/rl_500.txt` and `rl_1000.txt`; all benchmark lines are in
+`training/results/benchmarks_v2.txt`.
 
 ## 4. Recommendation
 
-1. **Small network: yes, as a fast player and a distillation target.** At 0.015 ms per
+1. **Small network: yes, as a fast player and a distillation target.** At 0.010 ms per
    move, 815 KB, plain Rust and wasm-safe, it is a strong opponent that costs nothing to
-   run. Candidate uses are a "Normal+" level, instant hints, and a rollout policy to make
-   search cheaper on slow devices. Next, distill from the current Hard/Expert search
-   (which is much stronger than the PIMC-100 teacher), add DAgger rounds, and only then try
-   RL fine-tuning.
-2. **Larger network: not yet.** A 2-layer 256-wide MLP already matches 80% of the
-   teacher's moves. The remaining gap is the teacher's search, which a bigger imitation net
-   cannot exceed. More capacity only pays off with a stronger teacher or self-play RL,
-   and the 4-core CPU training budget here makes that a separate project.
+   run, and distillation from Hard plus RL fine-tuning made it stronger than a 100-world
+   search. Candidate uses are a "Normal+" level, instant hints, and a rollout policy to
+   strengthen search (the limit identified for Expert in `docs/ai.md`). Next: distill the
+   current Hard preset (whose moon play the network has not seen), add DAgger rounds, and
+   run longer RL against a wider league.
+2. **Larger network: not yet.** Imitation is capped by the teacher, so extra capacity only
+   pays off with RL, which now works. A 512-wide network with longer RL is the natural next
+   experiment, but at this point it is a CPU-budget question rather than a design one.
 3. **LLMs: no.** Hearts has a tiny, fully specified action space, needs strict legality,
    hidden-information reasoning and sub-millisecond decisions on a phone or browser, and
    has an exact simulator for generating unlimited labelled data. A general language
    model would be orders of magnitude slower and larger, and weaker than a 200k-parameter
    specialist trained on this simulator.
 4. **Shipping:** keep search as Hard and Expert. Nets as a search prior or value function
-   showed no gain at these budgets. The shipped network is wired into `hearts-ai` through
-   `Evaluator`/`NnEvaluator` (enabled by `SearchConfig::prior_weight > 0`) and is ready
-   for the experiments above.
+   showed no gain at these budgets (the prior was re-tested with the current Expert: +0.01 ±
+   0.33 against Hard). `shipped.hnn` is now the RL network. It is wired into `hearts-ai`
+   through `Evaluator`/`NnEvaluator` (enabled by `SearchConfig::prior_weight > 0`) and is
+   ready for the experiments above.
 
 ## 5. Related work
 

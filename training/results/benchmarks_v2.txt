@@ -1,0 +1,18 @@
+# Re-measured 2026-12-07 against the current hearts-ai Normal (hearts-train bench, 1000 deals)
+random vs 3x ai:normal: seeds=1000 games=4000 | delta ppr +11.673 ± 0.143 | win 0.4% ± 0.2 | test ppr 15.805 field ppr 4.132 | moons/100r 3.29 | 0.000 ms/move | 0s
+first vs 3x ai:normal: seeds=1000 games=4000 | delta ppr +8.934 ± 0.135 | win 1.1% ± 0.3 | test ppr 13.834 field ppr 4.900 | moons/100r 3.45 | 0.000 ms/move | 1s
+heuristic vs 3x ai:normal: seeds=1000 games=4000 | delta ppr +0.698 ± 0.079 | win 18.8% ± 1.1 | test ppr 7.620 field ppr 6.922 | moons/100r 0.55 | 0.000 ms/move | 1s
+pimc:100 vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.191 ± 0.084 | win 36.7% ± 1.4 | test ppr 6.288 field ppr 7.478 | moons/100r 2.02 | 0.641 ms/move | 89s
+nn:shipped(previous imit_256x256) vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -0.858 ± 0.082 | win 32.9% ± 1.3 | test ppr 6.601 field ppr 7.459 | moons/100r 1.53 | 0.010 ms/move | 2s
+nn:imit_hard_256x256.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.166 ± 0.087 | win 36.7% ± 1.4 | test ppr 6.597 field ppr 7.763 | moons/100r 3.14 | 0.012 ms/move | 3s
+nn:rl500_256x256.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.305 ± 0.087 | win 39.4% ± 1.4 | test ppr 6.545 field ppr 7.850 | moons/100r 3.74 | 0.010 ms/move | 2s
+nn:rl1000_256x256.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.469 ± 0.091 | win 40.9% ± 1.4 | test ppr 6.448 field ppr 7.916 | moons/100r 3.89 | 0.010 ms/move | 2s
+
+# Head to head
+nn:imit_hard_256x256.hnn vs 3x heuristic: seeds=400 games=1600 | delta ppr -2.300 ± 0.144 | win 51.8% ± 2.3 | test ppr 5.746 field ppr 8.046 | moons/100r 4.75 | 0.010 ms/move | 1s
+nn:rl500_256x256.hnn vs 3x nn:shipped(previous imit_256x256): seeds=1000 games=4000 | delta ppr -0.499 ± 0.097 | win 31.5% ± 1.4 | test ppr 7.206 field ppr 7.705 | moons/100r 4.01 | 0.011 ms/move | 6s
+nn:rl1000_256x256.hnn vs 3x nn:shipped(previous imit_256x256): seeds=1000 games=4000 | delta ppr -0.460 ± 0.100 | win 31.4% ± 1.3 | test ppr 7.265 field ppr 7.724 | moons/100r 3.95 | 0.010 ms/move | 5s
+nn:rl1000_256x256.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.469 ± 0.091 | win 40.9% ± 1.4 | test ppr 6.448 field ppr 7.916 | moons/100r 3.89 | 0.010 ms/move | 4s
+nn:rl1000_256x256.hnn vs 3x nn:rl500_256x256.hnn: seeds=1000 games=4000 | delta ppr -0.017 ± 0.090 | win 24.9% ± 1.2 | test ppr 8.830 field ppr 8.847 | moons/100r 4.05 | 0.010 ms/move | 9s
+nn:rl500_256x256.hnn vs 3x heuristic: seeds=1000 games=4000 | delta ppr -2.670 ± 0.096 | win 55.6% ± 1.4 | test ppr 5.590 field ppr 8.259 | moons/100r 5.64 | 0.012 ms/move | 3s
+nn:rl500_256x256.hnn vs 3x nn:imit_hard_256x256.hnn: seeds=1000 games=4000 | delta ppr -0.548 ± 0.091 | win 30.6% ± 1.3 | test ppr 8.298 field ppr 8.846 | moons/100r 4.98 | 0.012 ms/move | 11s
