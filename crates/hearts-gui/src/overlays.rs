@@ -63,7 +63,7 @@ fn score_table(ui: &mut egui::Ui, result: &RoundResult) {
                 let pts = result.score.awarded[s.index()];
                 let mut cell = RichText::new(format!("{pts:+}"));
                 if result.score.moon == Some(s) {
-                    cell = RichText::new(format!("{pts:+} ☾")).color(GOLD).strong();
+                    cell = RichText::new(format!("{pts:+} 🌙")).color(GOLD).strong();
                 }
                 ui.label(cell);
                 ui.label(RichText::new(result.totals[s.index()].to_string()).strong());

@@ -95,7 +95,7 @@ pub fn side_panel(app: &mut HeartsApp, ui: &mut egui::Ui) {
                     Tab::Help => "How to play",
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("✕").on_hover_text("Close (Esc)").clicked() {
+                    if ui.button("🗙").on_hover_text("Close (Esc)").clicked() {
                         app.ui.tab = None;
                     }
                 });
@@ -218,7 +218,7 @@ fn scores(app: &HeartsApp, ui: &mut egui::Ui) {
                     let pts = row.awarded[s.index()];
                     let mut text = RichText::new(format!("{pts}"));
                     if row.moon == Some(s) {
-                        text = RichText::new(format!("{pts} ☾"))
+                        text = RichText::new(format!("{pts} 🌙"))
                             .color(crate::draw::GOLD)
                             .strong();
                     }
@@ -252,7 +252,7 @@ fn scores(app: &HeartsApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     ui.label(
         RichText::new(format!(
-            "Game ends at {} points. Lowest score wins. ☾ = shot the moon.",
+            "Game ends at {} points. Lowest score wins. 🌙 = shot the moon.",
             sheet.target
         ))
         .small(),
@@ -261,9 +261,9 @@ fn scores(app: &HeartsApp, ui: &mut egui::Ui) {
 
 fn arrow(d: hearts_core::PassDirection) -> &'static str {
     match d {
-        hearts_core::PassDirection::Left => "←",
-        hearts_core::PassDirection::Right => "→",
-        hearts_core::PassDirection::Across => "↑",
+        hearts_core::PassDirection::Left => "⬅",
+        hearts_core::PassDirection::Right => "➡",
+        hearts_core::PassDirection::Across => "⬆",
         hearts_core::PassDirection::Hold => "·",
     }
 }
@@ -428,7 +428,7 @@ fn help(ui: &mut egui::Ui) {
     ui.label(RichText::new("Keyboard").strong());
     egui::Grid::new("keys").num_columns(2).show(ui, |ui| {
         for (k, v) in [
-            ("← →", "Choose a card"),
+            ("⬅ ➡", "Choose a card"),
             ("Enter / Space", "Play or select the card"),
             ("P", "Pass the selected cards"),
             ("H", "Hint"),

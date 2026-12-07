@@ -43,3 +43,43 @@ fn visuals() -> Visuals {
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 50, 44);
     v
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use eframe::egui::{Context, FontFamily, FontId};
+
+    /// Every non-ASCII character in the UI's string literals must have a glyph on
+    /// desktop, where there is no browser font fallback (a missing one draws as a box).
+    #[test]
+    fn desktop_fonts_cover_every_symbol_the_ui_draws() {
+        let mut symbols = std::collections::BTreeSet::new();
+        let mut dirs = vec![std::path::PathBuf::from("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(path).unwrap();
+                    for literal in text.split('"').skip(1).step_by(2) {
+                        symbols.extend(literal.chars().filter(|c| !c.is_ascii()));
+                    }
+                }
+            }
+        }
+        assert!(symbols.contains(&'♥'));
+        let ctx = Context::default();
+        super::apply(&ctx);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        let missing: Vec<char> = ctx.fonts_mut(|f| {
+            symbols
+                .iter()
+                .copied()
+                .filter(|&c| !f.has_glyph(&FontId::new(15.0, FontFamily::Proportional), c))
+                .collect()
+        });
+        assert!(missing.is_empty(), "no glyph for {missing:?}");
+    }
+}

@@ -1521,6 +1521,7 @@ dependencies = [
  "cpal",
  "directories",
  "eframe",
+ "egui",
  "hearts-ai",
  "hearts-core",
  "hearts-game",
