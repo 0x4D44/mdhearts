@@ -6,8 +6,9 @@ Guidance for Claude Code (and other coding agents) working in this repository.
 
 **mdhearts** is a Rust implementation of the card game Hearts: a deterministic rules
 engine, fair AI players, and one cross-platform UI (Windows, macOS, Linux, Web/WASM).
-Read [ARCHITECTURE.md](ARCHITECTURE.md) first. `legacy/` holds the v1 code for reference
-only. It is not part of the workspace; do not build or extend it.
+Read [ARCHITECTURE.md](ARCHITECTURE.md) first. Per-area docs: `docs/ai.md` (bots and
+benchmarks), `docs/nn.md` (neural networks), `docs/BUILDING.md` (platforms, packaging, CI),
+`crates/hearts-gui/README.md` (UI).
 
 ## Commands
 

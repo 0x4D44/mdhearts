@@ -4,7 +4,6 @@ description = "Neural-network feature encoding and pure-Rust MLP inference for H
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 
 [dependencies]
 hearts-core.workspace = true

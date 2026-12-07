@@ -4,7 +4,6 @@ description = "Self-play data generation, neural-network training and duplicate-
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 publish = false
 
 [[bin]]

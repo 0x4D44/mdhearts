@@ -1,9 +1,9 @@
 # MDHearts Architecture (v2)
 
-This is the target architecture for the v2 rewrite. It answers one question: *if we
-built MDHearts from scratch today, how would we structure it?* The v1 code (Win32-only
-UI, 134 `MDH_*` environment variables, bots that read hidden hands) is parked in
-`legacy/` for reference only. It is not built and will be deleted once v2 reaches parity.
+This is the v2 architecture. It answers one question: *if we built MDHearts from scratch
+today, how would we structure it?* It replaced v1 (Win32-only UI, 134 `MDH_*` environment
+variables, bots that read hidden hands). `docs/v1-assessment.md` explains why, and v1
+remains in git history (tag the commit before 2.0.0 if you need it).
 
 ## Principles
 

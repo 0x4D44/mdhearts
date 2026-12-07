@@ -35,6 +35,6 @@
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 0x4D44 Software. MIT licensed.</string>
+	<string>Copyright © 0x4D44.</string>
 </dict>
 </plist>

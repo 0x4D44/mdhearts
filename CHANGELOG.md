@@ -1,6 +1,34 @@
-Changelog
+# Changelog
 
-All notable changes to this project will be documented here.
+All notable changes to this project are documented here.
+
+## 2.0.0 (2026-12-06): v2 rewrite
+
+A ground-up re-architecture. See `ARCHITECTURE.md` and `docs/v1-assessment.md`.
+
+- **Platforms:** one eframe/egui UI for Windows, macOS, Linux and the web (WebAssembly),
+  replacing the Win32-only UI. CI covers all three desktop OSes plus the web build;
+  releases ship a Windows installer, a universal macOS app, a Linux tarball and a web zip.
+- **Gameplay:** undo, hints with reasons, trick history and last-trick viewer, running
+  score sheet, lifetime statistics, automatic save and restore, animations and
+  synthesized sound, keyboard play, ten card backs, and rule variants.
+- **Rules engine:** rewritten with atomic validation (rejected moves change nothing), ties
+  that share the win, rule options, a portable deterministic RNG, and event-sourced game
+  records (save, undo and replay are replays).
+- **AI:** bots receive only a `PlayerView`, so they can no longer see hidden hands (v1
+  Normal/Hard/Search could). The new levels are Easy, Normal (heuristic), Hard
+  (determinized Monte Carlo search with an exact endgame) and Expert. Strength is measured
+  with a duplicate-format benchmark (`mdhearts-cli bench`); results are in `docs/ai.md`.
+- **Neural networks:** feature encoding, pure-Rust inference and a training pipeline
+  (`hearts-nn`, `hearts-train`); experiments in `docs/nn.md`.
+- **Configuration:** all 134 `MDH_*` environment variables removed in favour of typed
+  settings and CLI flags.
+- **Housekeeping:** Rust 1.100.1 (edition 2024) pinned; `unsafe` forbidden workspace-wide;
+  the v1 code, about 1,000 stale design, tuning and scratch files, and the unused
+  `hearts-ui` crate removed.
+
+## v1 history
+
 2025-11-18 - Core Rules & AI Reliability
 - **Rules**: First-trick guard now lets a club-void follower shed hearts/QS only when no safe cards remain; regression tests cover both branches.
 - **Tracker**: Passing no longer removes cards from `UnseenTracker`, keeping unseen counts accurate until cards are actually played.

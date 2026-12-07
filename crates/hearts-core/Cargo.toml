@@ -4,7 +4,6 @@ description = "Deterministic Hearts rules engine: cards, rules, rounds, games, p
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 
 [dependencies]
 serde.workspace = true

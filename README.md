@@ -1,104 +1,88 @@
 # MDHearts
 
-**MDHearts** is a high-performance, modern implementation of the classic card game **Hearts**, written in **Rust**. 
+A modern implementation of the classic card game **Hearts**, written in Rust. It runs
+natively on **Windows, macOS and Linux** and in the **browser** (WebAssembly), from one
+codebase. The AI opponents play fairly: they never see your cards.
 
-It features a native Windows (Direct2D) user interface and a sophisticated, multi-tiered Artificial Intelligence system designed for competitive play and research. The project is structured as a Cargo workspace, separating core game logic from the application layer and UI.
+## Features
 
----
+* **Play:** a felt table with animated dealing, passing, card play and trick collection,
+  synthesized sound effects, keyboard controls, and a moon-shot celebration.
+* **Help while you play:** undo to your previous decision, hints with a reason ("duck under
+  the A♠…"), legal-move highlighting, a trick history and last-trick viewer, and a running
+  score sheet with moon markers.
+* **Your progress:** the game in progress is saved and restored automatically, plus
+  lifetime statistics overall and per difficulty, and settings for difficulty, rule
+  variants, animation speed, sound and ten card backs.
+* **Rules:** classic Microsoft Hearts by default. Options include the target score, moon
+  scoring (add 26 to the others or subtract 26 from yourself), the queen of spades breaking
+  hearts, the jack of diamonds worth −10, points on the first trick, and no-pass games.
+* **Four AI levels:**
 
-## 🌟 Key Features
+| Level | Approach |
+|---|---|
+| Easy | A few simple rules; makes beginner mistakes on purpose |
+| Normal | Card-counting heuristic with void inference, moon attempts and blocking |
+| Hard | Determinized Monte Carlo search (sampling hidden hands consistent with what has been seen) plus an exact endgame |
+| Expert | Hard with opponent modelling, search-based passing and a bigger budget |
 
-*   **Native Windows UI:** Uses Direct2D and DirectWrite for crisp, hardware-accelerated rendering and native OS integration.
-*   **Advanced AI:** Features multiple bot difficulty levels, ranging from basic heuristics to advanced Monte Carlo-style search algorithms.
-*   **High Performance:** Written in 100% Rust, optimizing for zero-allocation game loops during AI simulation.
-*   **Determinism:** Fully deterministic game replay support via seed control, essential for AI debugging and regression testing.
-*   **Headless Simulation:** Extensive CLI tools for running millions of hands to statistically verify AI improvements.
+Measured strength is in [docs/ai.md](docs/ai.md). The neural-network experiments are in
+[docs/nn.md](docs/nn.md).
 
-## 🏗️ Architecture
+## Quick start
 
-The project is organized as a Cargo workspace with three primary crates:
-
-| Crate | Description |
-| :--- | :--- |
-| **`hearts-core`** | **The Source of Truth.** Pure Rust implementation of Hearts rules, state management, scoring, and card models. Platform-agnostic. |
-| **`hearts-ui`** | **Presentation Layer.** Handles Direct2D rendering, asset management, and view logic. |
-| **`hearts-app`** | **Application Layer.** The entry point. Handles the Win32 message loop, orchestrates the `GameController`, and manages AI threads. |
-
-## 🚀 Getting Started
-
-### Prerequisites
-*   **OS:** Windows 10 or 11 (Required for the GUI).
-*   **Build Tool:** Rust (latest stable).
-
-### Building and Running
-
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/your-username/mdhearts.git
-    cd mdhearts
-    ```
-
-2.  **Run the Game (GUI):**
-    This compiles the project and launches the native Windows application.
-    ```bash
-    cargo run -p hearts-app --bin mdhearts --release
-    ```
-
-3.  **Run Tests:**
-    Run the comprehensive test suite (including the rigorous AI logic tests).
-    ```bash
-    cargo test --all
-    ```
-
-## 🤖 The AI System
-
-MDHearts includes several distinct AI "Planners":
-
-1.  **Easy / Legacy:** Basic rule-following. Avoids penalties but lacks strategic depth.
-2.  **Normal (Heuristic):** A strong heuristic-based bot. It understands "Shooting the Moon", defensive passing, and suit voiding.
-3.  **Hard (FutureHard):** Implements a 1-ply search with "wide" candidate consideration. It simulates the current trick to make optimal decisions based on probability.
-4.  **Search (MCTS-like):** A deeper search bot (still experimental) capable of looking ahead multiple tricks.
-
-### AI Configuration
-
-You can control the bot difficulty via environment variables or CLI arguments.
-
-**Environment Variables:**
-*   `MDH_BOT_DIFFICULTY`: Sets the bot logic (`easy`, `normal`, `hard`, `search`).
-*   `MDH_DEBUG_LOGS`: Set to `1` to see the AI's internal scoring and decision-making process in the console.
-*   `MDH_HARD_TIME_CAP_MS`: Limits the thinking time for the Hard/Search bots (default: 10ms).
-
-## 🛠️ CLI Tools & Evaluation
-
-MDHearts is built for research. It includes powerful CLI tools to evaluate bot performance.
-
-### Headless Match
-Run a single headless match and see the result:
 ```bash
-cargo run -p hearts-app --bin mdhearts -- --headless --seed 12345
+cargo run -p hearts-gui --release       # desktop app (binary: mdhearts)
 ```
 
-### Batch Comparison
-Run 1000 games comparing the "Hard" bot (West) against "Normal" bots (others):
+For the web version:
+
 ```bash
-# Usage: <subject_seat> <games> <batch_size>
-cargo run -p hearts-app --bin mdhearts --release -- --compare-batch west 1000 50
+cargo install trunk --locked
+cd crates/hearts-gui && trunk serve --release   # http://127.0.0.1:8080
 ```
 
-### Explain Decision
-Force the AI to explain why it chose a specific card for a specific game state (snapshot):
+Linux needs the usual windowing and audio headers, and Windows and macOS need nothing
+extra. Full per-platform instructions and packaging (Windows installer, macOS `.app`/`.dmg`,
+Linux tarball, web zip) are in [docs/BUILDING.md](docs/BUILDING.md).
+
+## Tools
+
 ```bash
-cargo run -p hearts-app --bin mdhearts -- --explain-once <path_to_snapshot.json>
+cargo run -p hearts-cli --release -- bench --test hard --baseline normal --deals 200 --threads 2
+cargo run -p hearts-cli --release -- explain --help
+cargo run -p hearts-cli --release -- replay saved-game.json
 ```
 
-## 📂 Project Structure
+`bench` is a duplicate-format benchmark. Each deal is played four times with the test bot
+rotated through every seat, as full games, and the report includes confidence intervals.
 
-*   `assets/`: Images and resources (card sprites).
-*   `crates/`: Source code for the Rust crates.
-*   `designs/`: Engineering journals, implementation plans, and AI tuning reports.
-*   `docs/`: Detailed documentation on CLI usage, setup, and coding standards.
-*   `tools/`: PowerShell and Shell scripts for automated evaluation pipelines (e.g., `run_eval.ps1`).
+## Project layout
 
-## 📜 License
+| Crate | Purpose |
+|---|---|
+| `hearts-core` | Deterministic rules engine, player views (information sets), replayable game records |
+| `hearts-ai` | Bots (Easy, Normal, Hard, Expert), sampling and search, benchmark arena |
+| `hearts-nn` | Neural-network features and pure-Rust inference |
+| `hearts-game` | Session layer: undo, hints, history, stats, settings, save/restore |
+| `hearts-gui` | The eframe app for desktop and web |
+| `hearts-cli` | `mdhearts-cli`: bench, explain, replay |
+| `hearts-train` | Self-play data generation and network training (not shipped) |
 
-Private / Proprietary. (See `LICENSE` file if applicable).
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the design. [docs/v1-assessment.md](docs/v1-assessment.md)
+records why v1 was rewritten.
+
+## Development
+
+```bash
+cargo test --workspace
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.1). CI builds and tests on
+Linux, macOS and Windows and builds the web version (`.github/workflows/`).
+
+## Licence
+
+Card art is CC0 (see `assets/card_back_license.txt`). The code has no licence file yet.

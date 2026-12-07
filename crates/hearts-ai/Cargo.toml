@@ -4,7 +4,6 @@ description = "Hearts AI players. Bots only ever see a PlayerView (no peeking at
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 
 [dependencies]
 hearts-core.workspace = true
