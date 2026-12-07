@@ -1,0 +1,11 @@
+training 203628 params on 2034657 records (107087 validation), hidden [256, 256]
+epoch   1    51.7s | train ce 0.924 pass 1.443 value mse 59.9 | val play top1 71.93% ce 0.762 (n=100947) | pass overlap 94.52% (n=6140) | value rmse 7.37 pts (std 8.97, R² 0.325)
+epoch   2   103.0s | train ce 0.881 pass 1.293 value mse 53.4 | val play top1 72.81% ce 0.743 (n=100947) | pass overlap 95.59% (n=6140) | value rmse 7.34 pts (std 8.97, R² 0.330)
+epoch   3   135.0s | train ce 0.870 pass 1.256 value mse 52.3 | val play top1 73.44% ce 0.733 (n=100947) | pass overlap 96.45% (n=6140) | value rmse 7.27 pts (std 8.97, R² 0.343)
+epoch   4   187.1s | train ce 0.862 pass 1.232 value mse 51.6 | val play top1 74.06% ce 0.722 (n=100947) | pass overlap 96.63% (n=6140) | value rmse 7.26 pts (std 8.97, R² 0.345)
+epoch   5   244.0s | train ce 0.856 pass 1.216 value mse 51.0 | val play top1 74.22% ce 0.716 (n=100947) | pass overlap 97.13% (n=6140) | value rmse 7.26 pts (std 8.97, R² 0.345)
+epoch   6   297.7s | train ce 0.850 pass 1.206 value mse 50.6 | val play top1 74.26% ce 0.714 (n=100947) | pass overlap 97.19% (n=6140) | value rmse 7.23 pts (std 8.97, R² 0.350)
+epoch   7   357.5s | train ce 0.846 pass 1.197 value mse 50.1 | val play top1 74.44% ce 0.712 (n=100947) | pass overlap 97.42% (n=6140) | value rmse 7.22 pts (std 8.97, R² 0.352)
+epoch   8   415.4s | train ce 0.842 pass 1.191 value mse 49.7 | val play top1 74.60% ce 0.708 (n=100947) | pass overlap 97.54% (n=6140) | value rmse 7.24 pts (std 8.97, R² 0.349)
+epoch   9   477.6s | train ce 0.838 pass 1.186 value mse 49.4 | val play top1 74.74% ce 0.706 (n=100947) | pass overlap 97.56% (n=6140) | value rmse 7.23 pts (std 8.97, R² 0.350)
+epoch  10   544.3s | train ce 0.836 pass 1.183 value mse 49.1 | val play top1 74.75% ce 0.705 (n=100947) | pass overlap 97.75% (n=6140) | value rmse 7.22 pts (std 8.97, R² 0.352)
