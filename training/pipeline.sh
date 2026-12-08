@@ -58,3 +58,42 @@ $T rl --init "$R/rl500_256x256.hnn" --iters 500 --games 200 --lr 1e-4 \
 for f in ai:normal "nn:$R/rl500_256x256.hnn"; do
   $T bench --test "nn:$R/rl1000_256x256.hnn" --field "$f" --seeds 1000 | tee -a "$R/rl.txt"
 done
+
+# --- (d) Step 4: DAgger with the current Hard preset, then RL (now shipped.hnn) ---------
+# Start from the network shipped before this step (rl1000 above; results call it shipped_v2).
+V2="$R/rl1000_256x256.hnn"
+# Control: more RL with the old anchor (run with --iters 1500, stopped by hand after 312;
+# level head to head at every eval).
+$T rl --init "$V2" --iters 300 --games 200 --lr 1e-4 --league heuristic,ai:normal,ai:easy \
+   --snapshot-every 25 --eval-every 100 --eval-field "nn:$V2" --eval-seeds 300 \
+   --sup-data "$D/hard.0.hnd" --sup-ratio 0.5 --seed 4 --out "$R/rlA.hnn" 2> "$R/rlA.log"
+# DAgger round 1: the network plays (temperature 1), the current Hard labels.
+$T gen --actor "nn:$V2:1.0" --teacher ai:hard --games 600 --seed 100 --threads 2 \
+   --out "$R/dagger_hard" 2> "$R/gen_dagger_hard.log"
+DG1="$R/dagger_hard.0.hnd $R/dagger_hard.1.hnd"
+$T rl --init "$V2" --iters 400 --games 200 --lr 1e-4 --league heuristic,ai:normal,ai:easy \
+   --snapshot-every 25 --eval-every 100 --eval-field "nn:$V2" --eval-seeds 300 \
+   --sup-data $DG1 --sup-ratio 0.5 --seed 5 --out "$R/rlB.hnn" 2> "$R/rlB.log"
+# DAgger round 2 from B, then RL with both rounds as the anchor.
+$T gen --actor "nn:$R/rlB.hnn:1.0" --teacher ai:hard --games 600 --seed 200 --threads 2 \
+   --out "$R/dagger2_hard" 2> "$R/gen_dagger2_hard.log"
+DG="$DG1 $R/dagger2_hard.0.hnd $R/dagger2_hard.1.hnd"
+$T rl --init "$R/rlB.hnn" --iters 500 --games 200 --lr 1e-4 \
+   --league "heuristic,ai:normal,ai:easy,nn:$V2" --snapshot-every 25 --eval-every 100 \
+   --eval-field "nn:$V2" --eval-seeds 300 --sup-data $DG --sup-ratio 0.5 --seed 6 \
+   --out "$R/rlC.hnn" 2> "$R/rlC.log"
+# Supervised fine-tuning on the DAgger data (RL does not train the pass head).
+for e in 2 6 12; do
+  $T train --init "$R/rlC.hnn" --data $DG --hidden 256,256 --epochs $e --lr 1e-4 --soft-mix 0.5 \
+     --seed 7 --out "$R/rlC_sup$e.hnn" 2> "$R/train_rlC_sup$e.log"
+done
+# Final RL from the 12-epoch model: this produced crates/hearts-nn/weights/shipped.hnn.
+$T rl --init "$R/rlC_sup12.hnn" --iters 300 --games 200 --lr 1e-4 \
+   --league "heuristic,ai:normal,ai:easy,nn:$V2,nn:$R/rlC.hnn" --snapshot-every 25 \
+   --eval-every 100 --eval-field "nn:$R/rlC_sup12.hnn" --eval-seeds 300 --sup-data $DG \
+   --sup-ratio 0.5 --seed 8 --out "$R/rlE.hnn" 2> "$R/rlE.log"
+for m in rlB rlC rlC_sup12 rlE; do
+  for f in "nn:$V2" ai:normal ai:easy; do
+    $T bench --test "nn:$R/$m.hnn" --field "$f" --seeds 1000 | tee -a "$R/step4.txt"
+  done
+done

@@ -1,0 +1,4 @@
+# RL run A (init shipped, league heuristic,ai:normal,ai:easy + snapshots, anchor old-Hard data hard.0, lr 1e-4, seed 4). Stopped at iteration 312: no head-to-head signal.
+  eval vs 3x nn:training/runs/shipped_v2.hnn: seeds=300 games=1200 | delta ppr +0.022 ± 0.152 | win 23.5% ± 2.0 | test ppr 8.801 field ppr 8.779 | moons/100r 4.18 | 0.014 ms/move
+  eval vs 3x nn:training/runs/shipped_v2.hnn: seeds=300 games=1200 | delta ppr +0.006 ± 0.169 | win 25.8% ± 2.1 | test ppr 8.888 field ppr 8.882 | moons/100r 4.38 | 0.025 ms/move
+  eval vs 3x nn:training/runs/shipped_v2.hnn: seeds=300 games=1200 | delta ppr +0.081 ± 0.180 | win 24.4% ± 2.1 | test ppr 8.922 field ppr 8.841 | moons/100r 4.25 | 0.020 ms/move

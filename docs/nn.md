@@ -4,13 +4,14 @@ Question from the project owner: should we train our own neural network, small o
 play Hearts? This document reports what we built and measured.
 
 **Short answer:** yes to a *small* network and not yet to a large one. A 204k-parameter
-MLP trained by imitating our Hard search bot and then fine-tuned by reinforcement learning
-beats our hand-written Normal bot by 1.47 points per round (41% wins where 25% is
-parity). It now outscores the 100-world search bot it was first distilled from, at about
-1/60 of the cost (0.010 ms per move), from an 815 KB file that runs anywhere, including
-the browser. It does not beat Hard search, and using a network inside search (as a value
-function or a policy prior) did not help in our tests. Today the network is a fast, strong
-player and a cheap teacher. Search stays the top level.
+MLP trained by imitating our Hard search bot, fine-tuned by reinforcement learning, then
+corrected with DAgger labels from the current Hard (section 3d) beats our hand-written
+Normal bot by 3.74 points per round (64% wins where 25% is parity) and the previous
+network by 2.21 (48% wins). It outscores the 100-world search bot it was first distilled
+from, at about 1/60 of the cost (0.011 ms per move), from an 815 KB file that runs
+anywhere, including the browser. It does not beat Hard search, and using a network inside
+search (as a value function or a policy prior) did not help in our tests. Today the
+network is a fast, strong player and a cheap teacher. Search stays the top level.
 
 ## 1. What was built
 
@@ -130,7 +131,7 @@ forget. Starting point: the Hard-taught network above.
 | Start: Hard imitation | −1.17 ± 0.09 | 36.7 | |
 | 60 iterations, lr 3e-5 (2 min) | not measured | | −0.04 ± 0.09, 25.9% wins: no change |
 | 500 iterations, lr 1e-4 (14 min, 2 cores) | −1.31 ± 0.09 | 39.4 | **−0.55 ± 0.09, 30.6% wins** (against the start) |
-| +500 iterations, Normal added to the league (12 min) (**now `shipped.hnn`**) | **−1.47 ± 0.09** | **40.9** | −0.02 ± 0.09, 24.9% wins |
+| +500 iterations, Normal added to the league (12 min) (shipped until step 4 below) | −1.47 ± 0.09 | 40.9 | −0.02 ± 0.09, 24.9% wins |
 
 Against the previously shipped PIMC-taught network, the new one scores −0.46 ± 0.10 with
 31.4 ± 1.3% wins. The first 500 iterations bring a clear, general gain: the start network
@@ -140,18 +141,58 @@ but not head to head, so they partly specialize to Normal. Logs are in
 `training/results/rl_500.txt` and `rl_1000.txt`; all benchmark lines are in
 `training/results/benchmarks_v2.txt`.
 
+#### Step 4: DAgger with the current Hard, then RL (now `shipped.hnn`)
+
+More RL with the old anchor did nothing: 312 further iterations from the shipped network
+(league: rule bot, Normal, Easy, snapshots; anchor: the 60-world Hard data) stayed level
+with it head to head (+0.02 to +0.08 ± 0.17 at iterations 100–300, 300 deals). The anchor
+was the limit, so it was replaced with fresh labels from the **current** Hard preset on the
+network's own positions (DAgger: `gen --actor nn:...:1.0 --teacher ai:hard`, 600 games,
+~310k decisions, 18–29 min on 2 cores per round). On those positions the old network
+agreed with today's Hard on 72% of plays but only **48% of passed cards**: the current
+Hard passes very differently (it plans moon shots).
+
+| Model (all 256×256, f32, 815 KB, 0.011 ms/move) | vs 3× Normal | Win % | vs 3× previous shipped | Win % | vs 3× Easy | Win % |
+|---|---|---|---|---|---|---|
+| Previous shipped (RL, 1000 iterations) | −1.47 ± 0.09 | 40.9 | 0 | 25 | −3.95 ± 0.08 | 70.8 |
+| B: RL 400 it. from it, anchor = DAgger round 1 | −1.81 ± 0.10 | 45.0 | −0.44 ± 0.11 | 30.2 | −4.02 ± 0.08 | 70.8 |
+| C: RL 500 it. from B, anchor = DAgger rounds 1+2 | −1.90 ± 0.10 | 46.1 | −0.45 ± 0.11 | 30.8 | −4.06 ± 0.08 | 71.9 |
+| C + 12 supervised epochs on DAgger 1+2 (lr 1e-4) | **−4.97 ± 0.14** | **73.5** | −1.92 ± 0.16 | 47.1 | −5.69 ± 0.12 | 81.6 |
+| **E: RL 300 it. from that (now `shipped.hnn`)** | −3.74 ± 0.12 | 64.4 | **−2.21 ± 0.14** | **48.1** | −5.50 ± 0.11 | 80.9 |
+
+1,000 deals each. The DAgger anchor alone gave RL a signal again (B: −0.44 head to head),
+a second DAgger round (C) was level with B (+0.04 ± 0.10). The big step came from
+supervised fine-tuning on the DAgger data, which RL cannot do: `hearts-train rl` trains
+the play head only, so the pass head had kept the old passes. Two epochs lifted the
+pass overlap with Hard from 48% to 58% and scored −0.63 ± 0.14 against C; six epochs
+(64%) another −0.23 ± 0.12; twelve (66%) were level with six head to head and better
+against Normal. Its games have many moon shots (15–19 per 100 rounds, all players), which
+exploits Normal's weak moon defence. A final 300 RL iterations (league adds the previous
+shipped network and C) gave up some of that Normal-specific gain but beat it head to head
+by −0.71 ± 0.12, and against the previous shipped network it scores **−2.21 ± 0.14 with
+48.1 ± 1.5% wins**. That RL network is now `shipped.hnn`, i.e. the Medium level. Against three Hard bots (100 deals) it scores
+−0.88 ± 0.33 with 28.9 ± 4.6% wins (the previous network, 200 deals: −0.81 ± 0.22, 23.6 ±
+2.8%): it takes fewer points per round than Hard, as before, but its win rate is not
+clearly above parity, so it does not yet beat Hard. A wider
+network was not tried in this step: the gain came from better labels for passing and
+moon play, not from capacity, and the CPU budget went to Hard labelling.
+Logs: `training/results/rl_v3_*.txt`, `train_v3_sup12.txt`, `gen_v3_dagger.txt`; benchmarks:
+`training/results/benchmarks_v3.txt`.
+
 ## 4. Recommendation
 
-1. **Small network: yes, as a fast player and a distillation target.** At 0.010 ms per
+1. **Small network: yes, as a fast player and a distillation target.** At 0.011 ms per
    move, 815 KB, plain Rust and wasm-safe, it is a strong opponent that costs nothing to
    run, and distillation from Hard plus RL fine-tuning made it stronger than a 100-world
    search. It is now the **Medium** level. Other candidate uses are instant hints and
-   a rollout policy to strengthen search (the limit identified for Expert in `docs/ai.md`). Next: distill the
-   current Hard preset (whose moon play the network has not seen), add DAgger rounds, and
-   run longer RL against a wider league.
+   a rollout policy to strengthen search (the limit identified for Expert in `docs/ai.md`).
+   DAgger labels from the current Hard were the step-4 win, mostly through passing and
+   moon play. Next: more DAgger rounds sized for passing (pass records are only ~6% of
+   the data, and pass overlap with Hard is still 66%), and RL that also trains the pass head.
 2. **Larger network: not yet.** Imitation is capped by the teacher, so extra capacity only
-   pays off with RL, which now works. A 512-wide network with longer RL is the natural next
-   experiment, but at this point it is a CPU-budget question rather than a design one.
+   pays off with RL, which now works. In step 4 better labels paid off far more than
+   longer RL on the old labels did; a 512-wide network is still untried and is a CPU-budget
+   question rather than a design one.
 3. **LLMs: no.** Hearts has a tiny, fully specified action space, needs strict legality,
    hidden-information reasoning and sub-millisecond decisions on a phone or browser, and
    has an exact simulator for generating unlimited labelled data. A general language
@@ -159,7 +200,7 @@ but not head to head, so they partly specialize to Normal. Logs are in
    specialist trained on this simulator.
 4. **Shipping:** keep search as Hard and Expert. Nets as a search prior or value function
    showed no gain at these budgets (the prior was re-tested with the current Expert: +0.01 ±
-   0.33 against Hard). `shipped.hnn` is now the RL network. It is wired into `hearts-ai`
+   0.33 against Hard). `shipped.hnn` is now the step-4 network (DAgger + RL). It is wired into `hearts-ai`
    through `Evaluator`/`NnEvaluator` (enabled by `SearchConfig::prior_weight > 0`) and is
    ready for the experiments above.
 

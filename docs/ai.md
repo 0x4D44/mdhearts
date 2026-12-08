@@ -16,7 +16,7 @@ let bot = hearts_ai::make_bot_with(&AiConfig::Search(SearchConfig::expert()), se
 | Level  | Bot            | Algorithm                                                        |
 |--------|----------------|------------------------------------------------------------------|
 | Easy   | `EasyBot`      | A few fixed rules, no card counting, 10% random cards            |
-| Medium | `NetworkBot`   | The shipped `hearts-nn` network's best move, no search (distilled from Hard, then RL fine-tuned; see `docs/nn.md`) |
+| Medium | `NetworkBot`   | The shipped `hearts-nn` network's best move, no search (distilled from Hard, RL fine-tuned, then DAgger-corrected with the current Hard; see `docs/nn.md`) |
 | Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC, 150 worlds) with policy rollouts, opponent-model inference and simulation-scored passing |
 
 Two more bots are kept for benchmarks and as building blocks, but are not offered as
@@ -31,10 +31,15 @@ than Hard). Saved games and settings that name them load as Medium and Hard.
 
 | Test bot | Field (×3) | Deals | Δ pts/round | Win % |
 |---|---|---|---|---|
-| Medium | Easy | 1000 | −4.01 ± 0.06 | 73.7 ± 1.4 |
-| Easy | Medium | 1000 | +4.29 ± 0.11 | 4.0 ± 0.6 |
-| Hard | Medium | 200 | −0.34 ± 0.38 | **39.4 ± 3.3** |
-| Medium | Hard | 200 | −0.81 ± 0.22 | 23.6 ± 2.8 |
+| Medium | Easy | 1000 | −5.50 ± 0.11 | 80.9 ± 1.2 |
+| Easy | Medium | 1000 | +4.12 ± 0.11 | 3.1 ± 0.5 |
+| Hard | Medium (previous network) | 200 | −0.34 ± 0.38 | **39.4 ± 3.3** |
+| Medium (previous network) | Hard | 200 | −0.81 ± 0.22 | 23.6 ± 2.8 |
+| Medium | Hard | 100 | −0.88 ± 0.33 | 28.9 ± 4.6 |
+
+Medium's network was replaced in step 4 of `docs/nn.md` (DAgger with the current Hard,
+then RL); it beats the previous network by −2.21 ± 0.14 points per round with 48% wins.
+Rows marked "previous network" were measured before that.
 
 Easy to Medium is a large step. Hard wins clearly more games than Medium, but not by
 scoring fewer points: it shoots the moon in 14% of rounds, which makes points a noisy
@@ -59,7 +64,7 @@ native release build, one core.
 | **Hard** | Normal | 100 | **−8.21 ± 0.47** | **91.4 ± 2.6** | 27.5 | 6.3 |
 | **Hard** | Hard (previous preset) | 100 | −0.18 ± 0.46 | **35.6 ± 4.4** | 11.4 | 5.8 |
 | Expert | Hard | 100 | −0.15 ± 0.41 | 28.4 ± 4.5 | 5.7 | 16.8 |
-| NN policy (`hearts-nn` shipped, RL-tuned) | Normal | 1000 | −1.47 ± 0.09 | 40.9 ± 1.4 | 3.9 | 0.010 |
+| NN policy (`hearts-nn` shipped = Medium, DAgger + RL) | Normal | 1000 | −3.74 ± 0.12 | 64.4 ± 1.4 | 12.6 | 0.011 |
 
 Reading the table:
 

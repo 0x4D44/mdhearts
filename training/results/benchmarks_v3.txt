@@ -1,0 +1,26 @@
+# 2026-12-08, step 4 (hearts-train bench, 1000 deals). shipped_v2.hnn = the network shipped before this step (rl1000_256x256). rlE.hnn is now shipped.hnn.
+nn:training/runs/rlB.hnn vs 3x nn:training/runs/shipped_v2.hnn: seeds=1000 games=4000 | delta ppr -0.442 ± 0.107 | win 30.2% ± 1.3 | test ppr 8.592 field ppr 9.033 | moons/100r 6.44 | 0.013 ms/move | 12s
+nn:training/runs/rlB.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.810 ± 0.100 | win 45.0% ± 1.4 | test ppr 6.450 field ppr 8.260 | moons/100r 6.06 | 0.013 ms/move | 5s
+nn:training/runs/rlB.hnn vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -4.021 ± 0.081 | win 70.8% ± 1.3 | test ppr 4.346 field ppr 8.366 | moons/100r 4.14 | 0.014 ms/move | 4s
+nn:training/runs/shipped_v2.hnn vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -3.949 ± 0.081 | win 70.8% ± 1.4 | test ppr 4.315 field ppr 8.264 | moons/100r 3.01 | 0.013 ms/move | 4s
+nn:training/runs/rlC.hnn vs 3x nn:training/runs/rlB.hnn: seeds=1000 games=4000 | delta ppr +0.038 ± 0.100 | win 24.8% ± 1.2 | test ppr 9.103 field ppr 9.065 | moons/100r 4.67 | 0.020 ms/move | 19s
+nn:training/runs/rlC.hnn vs 3x nn:training/runs/shipped_v2.hnn: seeds=1000 games=4000 | delta ppr -0.447 ± 0.108 | win 30.8% ± 1.3 | test ppr 8.532 field ppr 8.980 | moons/100r 6.27 | 0.021 ms/move | 20s
+nn:training/runs/rlC.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -1.903 ± 0.101 | win 46.1% ± 1.5 | test ppr 6.367 field ppr 8.270 | moons/100r 6.10 | 0.023 ms/move | 9s
+nn:training/runs/rlC.hnn vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -4.061 ± 0.084 | win 71.9% ± 1.3 | test ppr 4.342 field ppr 8.403 | moons/100r 4.30 | 0.022 ms/move | 6s
+nn:training/runs/rlC_sup.hnn vs 3x nn:training/runs/rlC.hnn: seeds=1000 games=4000 | delta ppr -0.625 ± 0.136 | win 34.5% ± 1.4 | test ppr 8.930 field ppr 9.554 | moons/100r 9.14 | 0.020 ms/move | 19s
+nn:training/runs/rlC_sup.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -3.764 ± 0.126 | win 64.7% ± 1.4 | test ppr 5.897 field ppr 9.662 | moons/100r 13.52 | 0.020 ms/move | 7s
+nn:training/runs/rlC_sup.hnn vs 3x nn:training/runs/shipped_v2.hnn: seeds=1000 games=4000 | delta ppr -1.579 ± 0.143 | win 43.6% ± 1.5 | test ppr 8.325 field ppr 9.904 | moons/100r 12.20 | 0.020 ms/move | 19s
+nn:training/runs/rlC_sup.hnn vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -5.544 ± 0.110 | win 82.5% ± 1.2 | test ppr 4.077 field ppr 9.621 | moons/100r 10.94 | 0.020 ms/move | 5s
+nn:training/runs/rlC_sup6.hnn vs 3x nn:training/runs/rlC_sup.hnn: seeds=1000 games=4000 | delta ppr -0.226 ± 0.122 | win 27.9% ± 1.3 | test ppr 10.125 field ppr 10.351 | moons/100r 8.28 | 0.022 ms/move | 17s
+nn:training/runs/rlC_sup6.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -4.557 ± 0.134 | win 70.2% ± 1.3 | test ppr 5.701 field ppr 10.258 | moons/100r 16.60 | 0.020 ms/move | 7s
+nn:training/runs/rlC_sup12.hnn vs 3x nn:training/runs/rlC_sup6.hnn: seeds=1000 games=4000 | delta ppr +0.042 ± 0.119 | win 25.3% ± 1.2 | test ppr 10.771 field ppr 10.729 | moons/100r 8.45 | 0.011 ms/move | 8s
+nn:training/runs/rlC_sup12.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -4.969 ± 0.140 | win 73.5% ± 1.3 | test ppr 5.664 field ppr 10.633 | moons/100r 18.68 | 0.011 ms/move | 4s
+nn:training/runs/rlE.hnn vs 3x nn:training/runs/rlC_sup12.hnn: seeds=1000 games=4000 | delta ppr -0.707 ± 0.122 | win 27.6% ± 1.3 | test ppr 10.276 field ppr 10.983 | moons/100r 6.78 | 0.012 ms/move | 9s
+nn:training/runs/rlE.hnn vs 3x nn:training/runs/shipped_v2.hnn: seeds=1000 games=4000 | delta ppr -2.213 ± 0.137 | win 48.1% ± 1.5 | test ppr 7.931 field ppr 10.144 | moons/100r 12.61 | 0.012 ms/move | 10s
+nn:training/runs/rlE.hnn vs 3x ai:normal: seeds=1000 games=4000 | delta ppr -3.737 ± 0.124 | win 64.4% ± 1.4 | test ppr 5.841 field ppr 9.578 | moons/100r 12.62 | 0.012 ms/move | 4s
+nn:training/runs/rlE.hnn vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -5.495 ± 0.108 | win 80.9% ± 1.2 | test ppr 4.079 field ppr 9.574 | moons/100r 10.46 | 0.012 ms/move | 3s
+nn:training/runs/rlC_sup12.hnn vs 3x nn:training/runs/shipped_v2.hnn: seeds=1000 games=4000 | delta ppr -1.922 ± 0.155 | win 47.1% ± 1.5 | test ppr 8.424 field ppr 10.347 | moons/100r 15.34 | 0.011 ms/move | 10s
+nn:training/runs/rlC_sup12.hnn vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -5.692 ± 0.123 | win 81.6% ± 1.2 | test ppr 4.428 field ppr 10.120 | moons/100r 14.33 | 0.011 ms/move | 3s
+nn:training/runs/rlE.hnn vs 3x ai:hard: seeds=100 games=400 | delta ppr -0.877 ± 0.329 | win 28.9% ± 4.6 | test ppr 8.987 field ppr 9.864 | moons/100r 3.55 | 0.049 ms/move | 517s
+ai:medium vs 3x ai:easy: seeds=1000 games=4000 | delta ppr -5.495 ± 0.108 | win 80.9% ± 1.2 | test ppr 4.079 field ppr 9.574 | moons/100r 10.46 | 0.024 ms/move | 6s
+ai:easy vs 3x ai:medium: seeds=1000 games=4000 | delta ppr +4.118 ± 0.112 | win 3.1% ± 0.5 | test ppr 13.038 field ppr 8.920 | moons/100r 0.97 | 0.000 ms/move | 15s

@@ -1,0 +1,14 @@
+  thread 0: 50 / 300 games, 27184 samples
+  thread 0: 100 / 300 games, 53752 samples
+  thread 0: 150 / 300 games, 80228 samples
+  thread 0: 200 / 300 games, 106804 samples
+  thread 0: 250 / 300 games, 132836 samples
+  thread 0: 300 / 300 games, 158096 samples
+wrote 314468 samples from 600 games in 1740.1s
+  thread 0: 50 / 300 games, 25436 samples
+  thread 0: 100 / 300 games, 51528 samples
+  thread 0: 150 / 300 games, 77992 samples
+  thread 0: 200 / 300 games, 103252 samples
+  thread 0: 250 / 300 games, 128348 samples
+  thread 0: 300 / 300 games, 152392 samples
+wrote 304016 samples from 600 games in 1080.4s
