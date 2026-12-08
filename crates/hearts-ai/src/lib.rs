@@ -26,6 +26,7 @@ pub mod endgame;
 pub mod evaluator;
 pub mod inference;
 pub mod knowledge;
+pub mod moon;
 pub mod net_rollout;
 pub mod network;
 pub mod normal;

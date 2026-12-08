@@ -99,6 +99,46 @@ precisely. Next steps: a stronger rollout policy (for example the RL network in
 `docs/nn.md`, if it can be made fast enough inside search), ISMCTS to reduce strategy
 fusion, and better moon blocking in Normal, which also strengthens rollouts.
 
+### Moon-play experiments
+
+`examples/moon_stats.rs` (`cargo run --release -p hearts-ai --example moon_stats -- hard
+medium 50 2000`) counts, for a test bot against a field, the rounds in which it chose a
+moon plan, how they ended, and the opponents' moon threats (one seat holding every point,
+at least 10). Hard against three Medium bots, 50 deals (200 games, 1559 rounds):
+
+* Hard chooses a moon plan at some point in 52% of rounds; 36% of those succeed (18.5
+  moons per 100 rounds). A failed attempt costs it 13.0 points taken, +9.4 relative to the
+  field, so attempts are still clearly profitable against Medium.
+* Mediums shoot 8.5 times per 100 rounds against Hard (2.8 per seat), against 4.8 per
+  seat among four Mediums, so Hard already blocks better than Medium.
+* Typical blocking failure: with the shooter holding every point, Hard throws its high
+  hearts onto the shooter's tricks. Its own rollout continuation never keeps a stopper,
+  so the rollouts see the moon succeed either way.
+
+With `hearts-train bench` against three Mediums, Hard won 51.5% (seeds 1000000–099) and
+56.4% (1000100–199) on this version, not the 39.4% in the table above. The knobs added for
+moon play (all off by default) and what they measured, against three Mediums on the first
+100 seeds (Hard: −2.21 ± 0.59, 51.5 ± 5.4%):
+
+| Variant | Δ pts/round | Win % | Moons /100 rounds |
+|---|---|---|---|
+| `moon_consider_strength=7` (fewer moon plans) | −1.70 ± 0.44 | 45.2 ± 4.7 | 12.4 |
+| `moon_threat_points=6` (a seat holding every point shoots in rollouts) | −1.81 ± 0.59 | 48.2 ± 5.6 | 17.9 |
+| `moon_plan_margin=2` | −2.20 ± 0.59 | 51.2 ± 5.5 | 18.2 |
+| `policy.moon_keep_stopper=3` | −2.09 ± 0.42 | 51.2 ± 5.1 | 11.7 |
+| `policy.moon_keep_stopper=3, policy.moon_alarm_points=5` | −1.63 ± 0.41 | 43.1 ± 5.2 | 10.1 |
+| `opponent_policy={moon_alarm_points:5, moon_keep_heart:2}` | −2.59 ± 0.48 | 54.3 ± 4.8 | 15.1 |
+
+The alert opponent model (last row) cuts Hard's moon plans from 52% to 35% of rounds and
+raises their success from 36% to 43%. Over 200 seeds against Medium it ties Hard (54.1%
+against 54.0% wins, −2.55 against −2.36), it ties Hard head to head (100 deals:
+−0.39 ± 0.39, 24.8 ± 4.5%), and it gives up much of the edge over Normal (−5.64 ± 0.43,
+78.1 ± 3.5% against Hard's −8.21, 91.4%), because it no longer expects Normal's weak
+blocking. Keeping the stopper (`policy.moon_keep_stopper=3`) scores better head to head
+(100 deals against three Hards: −0.68 ± 0.33, but 26.4 ± 3.8% wins) and halves Hard's
+moon rate. None of these variants wins clearly more games than Hard, so the preset is
+unchanged.
+
 ## Building blocks
 
 ### Knowledge and sampling (`knowledge.rs`, `sampler.rs`)
@@ -140,6 +180,10 @@ a small low-card bias and a bonus for leading low spades to flush the queen.
 `moon_alarm_points`), feeding them points is penalized, while taking a point yourself or
 dumping one on a third player earns `moon_block_value`.
 
+`moon_keep_heart` and `moon_keep_stopper` (both 0 by default) keep the highest heart back
+against a threat; `moon_keep_stopper` only when the threat is winning the trick and lower
+hearts are still out, so that heart can win a heart trick later.
+
 **Moon attempts:** `moon_strength` rates a hand (cards that win by force, heart length,
 control of the queen) and is zero once anyone else has a point. Above
 `moon_attempt_strength` the bot switches to shooting rules: lead sure winners (long suits,
@@ -177,7 +221,11 @@ The utility of a finished round for a seat is `-(own points - relative_weight * 
 the others' points)` with moon scoring applied, plus `game_win_value * (win share -
 0.25)` when the round ends the game. When the hand is strong (`moon_consider_strength`)
 each card is also evaluated with a *moon plan* (this seat keeps shooting in the rollout),
-so moon attempts are chosen by simulation, not by a fixed rule.
+so moon attempts are chosen by simulation, not by a fixed rule. `moon_plan_margin` makes a
+moon plan beat the best normal plan by a margin. `moon.rs` decides how the other seats play
+in the rollouts: `moon_threat_points` makes a seat that publicly holds every point shoot,
+and `opponent_policy` gives the other seats (in rollouts and inference) their own
+`PolicyConfig`, for example a more alert blocker than Normal.
 
 `Evaluator` is the plug-in point for a learned model: `SearchBot::with_evaluator`
 attaches one, and its policy prior (probability of each legal card) is added to the root
@@ -232,11 +280,11 @@ missing fields, so a JSON file only needs the knobs it changes:
 | Struct | Knobs |
 |---|---|
 | `EasyConfig` | `mistake_rate` |
-| `PolicyConfig` | `point_cost`, `win_cost`, `overtake`, `queen_danger`, `high_spade_danger`, `heart_danger`, `high_card_danger`, `void_bonus`, `flush_queen_bonus`, `lead_rank_cost`, `moon_alarm_points`, `moon_feed_cost`, `moon_block_value`, `moon_attempt_strength` |
+| `PolicyConfig` | `point_cost`, `win_cost`, `overtake`, `queen_danger`, `high_spade_danger`, `heart_danger`, `high_card_danger`, `void_bonus`, `flush_queen_bonus`, `lead_rank_cost`, `moon_alarm_points`, `moon_feed_cost`, `moon_block_value`, `moon_keep_heart`, `moon_keep_stopper`, `moon_attempt_strength` |
 | `PassConfig` | `queen`, `high_spade`, `heart_rank`, `rank`, `void_bonus`, `queen_guard` |
 | `HeuristicConfig` | `policy`, `pass`, `near_target_caution`, `attempt_moons` |
 | `EvalConfig` | `relative_weight`, `game_win_value` |
-| `SearchConfig` | `worlds`, `rollouts_per_world`, `endgame_cards`, `endgame_node_limit`, `consider_moon`, `moon_consider_strength`, `rollout_noise`, `inference_temperature`, `inference_floor`, `pass_worlds`, `pass_candidates`, `prior_weight`, `policy`, `pass`, `eval`, `rollout` (`policy` = `heuristic`\|`network`, `net_seats` = `all`\|`opponents`, `net_tricks`) |
+| `SearchConfig` | `worlds`, `rollouts_per_world`, `endgame_cards`, `endgame_node_limit`, `consider_moon`, `moon_consider_strength`, `rollout_noise`, `inference_temperature`, `inference_floor`, `pass_worlds`, `pass_candidates`, `prior_weight`, `moon_threat_points`, `opponent_policy`, `moon_plan_margin`, `policy`, `pass`, `eval`, `rollout` (`policy` = `heuristic`\|`network`, `net_seats` = `all`\|`opponents`, `net_tricks`) |
 
 `SearchConfig::hard()` and `SearchConfig::expert()` are the presets used by the levels.
 

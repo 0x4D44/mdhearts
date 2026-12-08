@@ -269,6 +269,17 @@ pub fn score_card(ctx: &Ctx, cfg: &PolicyConfig, c: u8) -> f32 {
     {
         score -= cfg.moon_keep_heart;
     }
+    // Against a moon threat that is winning this trick, do not throw away the highest
+    // heart while lower hearts are still out: it is the stopper that can beat one later.
+    if cfg.moon_keep_stopper > 0.0
+        && !winning
+        && bit & HEARTS != 0
+        && c == crate::sim::high(ctx.hand & HEARTS)
+        && ctx.outstanding & below_in_suit(c) != 0
+        && ctx.moon_threat(cfg.moon_alarm_points) == Some(current_seat)
+    {
+        score -= cfg.moon_keep_stopper;
+    }
 
     if leading {
         score -= cfg.lead_rank_cost * (c % 13) as f32;
@@ -479,6 +490,20 @@ mod tests {
         assert_eq!(name(choose_normal(&c, &cfg)), "KH");
         c.penalty = [0, 20, 0, 0];
         assert_eq!(name(choose_normal(&c, &cfg)), "2D");
+    }
+
+    #[test]
+    fn keeps_the_heart_stopper_against_a_shooter() {
+        // Seat 1 holds every point and leads a club; seat 2 is void in clubs.
+        let mut c = ctx("QH 5H", &["KC"], 1);
+        c.penalty = [0, 20, 0, 0];
+        let mut cfg = PolicyConfig::default();
+        assert_eq!(name(choose_normal(&c, &cfg)), "QH");
+        cfg.moon_keep_stopper = 3.0;
+        assert_eq!(name(choose_normal(&c, &cfg)), "5H");
+        // Without a threat the knob changes nothing.
+        c.penalty = [0, 20, 1, 0];
+        assert_eq!(name(choose_normal(&c, &cfg)), "QH");
     }
 
     #[test]

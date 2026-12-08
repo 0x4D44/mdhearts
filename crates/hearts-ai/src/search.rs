@@ -18,6 +18,7 @@ use crate::endgame::{Solver, utilities};
 use crate::evaluator::Evaluator;
 use crate::inference::log_likelihood;
 use crate::knowledge::Knowledge;
+use crate::moon::{opponent_modes, seat_policy};
 use crate::pass::choose_pass;
 use crate::policy::{Ctx, Mode, choose, moon_strength};
 use crate::sampler::Sampler;
@@ -55,26 +56,8 @@ impl SearchBot {
     }
 }
 
-/// The policy context for an arbitrary seat of a world (its own hand plus public info).
-fn ctx_for_seat(sim: &Sim, seat: usize) -> Ctx {
-    let hand = sim.hands[seat];
-    Ctx {
-        seat,
-        hand,
-        legal: hand,
-        outstanding: sim.remaining() & !hand,
-        trick: sim.trick,
-        trick_len: sim.trick_len,
-        leader: sim.leader,
-        tricks_done: sim.tricks_done,
-        hearts_broken: sim.hearts_broken,
-        penalty: sim.penalty,
-        voids: sim.voids,
-    }
-}
-
 /// Plays a world to the end with the policy.
-fn rollout(sim: &mut Sim, modes: &[Mode; 4], cfg: &SearchConfig, rng: &mut Rng64) {
+fn rollout(sim: &mut Sim, modes: &[Mode; 4], me: usize, cfg: &SearchConfig, rng: &mut Rng64) {
     while !sim.is_over() {
         let ctx = Ctx::from_sim(sim);
         let c = if cfg.rollout_noise > 0.0 && rng.unit_f64() < cfg.rollout_noise {
@@ -82,7 +65,7 @@ fn rollout(sim: &mut Sim, modes: &[Mode; 4], cfg: &SearchConfig, rng: &mut Rng64
             let n = legal.count_ones() as usize;
             Bits(legal).nth(rng.index(n)).expect("non-empty legal set")
         } else {
-            choose(&ctx, modes[ctx.seat], &cfg.policy)
+            choose(&ctx, modes[ctx.seat], seat_policy(cfg, ctx.seat, me))
         };
         sim.play(c);
     }
@@ -136,7 +119,7 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
                 log_likelihood(
                     view,
                     &hands,
-                    &cfg.policy,
+                    seat_policy(cfg, (me + 1) & 3, me),
                     cfg.inference_temperature,
                     cfg.inference_floor,
                 ) as f64
@@ -157,13 +140,7 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
             .world_with_hands(hands)
             .expect("sampled worlds are consistent");
         let base = Sim::from_round(&world);
-        let mut modes = [Mode::Normal; 4];
-        for (s, m) in modes.iter_mut().enumerate() {
-            if s != me && moon_strength(&ctx_for_seat(&base, s)) >= cfg.policy.moon_attempt_strength
-            {
-                *m = Mode::Shoot;
-            }
-        }
+        let modes = opponent_modes(&base, me, cfg);
         if use_endgame {
             let mut values = Vec::with_capacity(cands.len());
             let mut solver = Solver::new(cfg.endgame_node_limit, scores, target, &cfg.eval);
@@ -194,7 +171,7 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
                 let mut r = Rng64::new(seed);
                 match net.as_mut() {
                     Some(n) => n.rollout(&mut sim, &m, cfg, &mut r),
-                    None => rollout(&mut sim, &m, cfg, &mut r),
+                    None => rollout(&mut sim, &m, me, cfg, &mut r),
                 }
                 cand.sum += w * utilities(sim.awards(), scores, target, &cfg.eval)[me] as f64;
             }
@@ -204,7 +181,18 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
     let n = total_weight.max(1e-12);
     let mut out: Vec<(Card, Mode, f32)> = cands
         .iter()
-        .map(|c| (Card::from_index(c.card), c.plan, (c.sum / n) as f32))
+        .map(|c| {
+            let margin = if c.plan == Mode::Shoot {
+                cfg.moon_plan_margin
+            } else {
+                0.0
+            };
+            (
+                Card::from_index(c.card),
+                c.plan,
+                (c.sum / n) as f32 - margin,
+            )
+        })
         .collect();
     out.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
     out

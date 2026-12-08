@@ -317,7 +317,11 @@ impl NetRollout {
             } else if self.uses_net(sim, seat, modes) {
                 self.player.choose(sim, &info)
             } else {
-                choose(&Ctx::from_sim(sim), modes[seat], &cfg.policy)
+                choose(
+                    &Ctx::from_sim(sim),
+                    modes[seat],
+                    crate::moon::seat_policy(cfg, seat, self.me),
+                )
             };
             play_tracked(sim, &mut info, c);
         }

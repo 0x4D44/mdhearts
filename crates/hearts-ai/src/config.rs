@@ -99,6 +99,9 @@ pub struct PolicyConfig {
     pub moon_block_value: f32,
     /// Penalty for giving up the highest heart while a moon threat exists.
     pub moon_keep_heart: f32,
+    /// Penalty for throwing away the highest heart (while lower hearts are out) on a
+    /// trick the moon threat is winning: that heart is the stopper that can block later.
+    pub moon_keep_stopper: f32,
     /// Hand-strength threshold (see `policy::moon_strength`) for attempting a moon.
     pub moon_attempt_strength: f32,
 }
@@ -121,6 +124,7 @@ impl Default for PolicyConfig {
             moon_feed_cost: 3.0,
             moon_block_value: 4.0,
             moon_keep_heart: 0.0,
+            moon_keep_stopper: 0.0,
             moon_attempt_strength: 10.7,
         }
     }
@@ -230,6 +234,15 @@ pub struct SearchConfig {
     /// Weight of a learned policy prior (see `Evaluator`) added to the search scores.
     /// Ignored when no evaluator is attached.
     pub prior_weight: f32,
+    /// In rollouts (and inference), a seat holding every point so far, with at least
+    /// this many, is assumed to be shooting (0 = only moon-strong sampled hands shoot).
+    pub moon_threat_points: u8,
+    /// Policy of the other seats in rollouts and in inference (`None` = `policy`), for
+    /// example a more alert moon blocker than the Normal bot.
+    pub opponent_policy: Option<PolicyConfig>,
+    /// A moon plan must beat the best normal plan by this many points (per round) to be
+    /// chosen; it offsets the optimism of rollouts and of taking the better of two plans.
+    pub moon_plan_margin: f32,
     /// Rollout policy weights.
     pub policy: PolicyConfig,
     /// Passing heuristic.
@@ -263,6 +276,9 @@ impl SearchConfig {
             pass_worlds: 100,
             pass_candidates: 20,
             prior_weight: 0.0,
+            moon_threat_points: 0,
+            opponent_policy: None,
+            moon_plan_margin: 0.0,
             policy: PolicyConfig::default(),
             pass: PassConfig::default(),
             eval: EvalConfig::default(),
