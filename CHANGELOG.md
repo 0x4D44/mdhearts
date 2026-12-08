@@ -22,6 +22,10 @@ A ground-up re-architecture. See `ARCHITECTURE.md` and `docs/v1-assessment.md`.
   passing). Saves from earlier 2.0 builds that name Normal or Expert load as Medium
   and Hard. Strength is measured
   with a duplicate-format benchmark (`mdhearts-cli bench`); results are in `docs/ai.md`.
+- **Stronger Medium and Hard:** Medium's network was retrained with corrections from
+  Hard on its own games (DAgger) and more self-play; Hard keeps its top heart back
+  against a moon threat. Optional, off by default: network rollouts and more moon knobs
+  for search. Medium and Hard are now about level (`docs/ai.md`).
 - **Neural networks:** feature encoding, pure-Rust inference and a training pipeline
   (`hearts-nn`, `hearts-train`); experiments in `docs/nn.md`.
 - **Configuration:** all 134 `MDH_*` environment variables removed in favour of typed

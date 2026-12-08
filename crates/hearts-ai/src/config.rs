@@ -279,7 +279,11 @@ impl SearchConfig {
             moon_threat_points: 0,
             opponent_policy: None,
             moon_plan_margin: 0.0,
-            policy: PolicyConfig::default(),
+            // Keep the top heart back against a moon threat (docs/ai.md, "Moon-play experiments").
+            policy: PolicyConfig {
+                moon_keep_stopper: 3.0,
+                ..PolicyConfig::default()
+            },
             pass: PassConfig::default(),
             eval: EvalConfig::default(),
             rollout: crate::net_rollout::RolloutConfig::default(),
@@ -313,6 +317,6 @@ mod tests {
         let c: AiConfig = serde_json::from_str(r#"{"kind":"search","worlds":7}"#).unwrap();
         let AiConfig::Search(s) = c else { panic!() };
         assert_eq!(s.worlds, 7);
-        assert_eq!(s.policy, PolicyConfig::default());
+        assert_eq!(s.policy, SearchConfig::hard().policy);
     }
 }

@@ -33,19 +33,20 @@ than Hard). Saved games and settings that name them load as Medium and Hard.
 |---|---|---|---|---|
 | Medium | Easy | 1000 | −5.50 ± 0.11 | 80.9 ± 1.2 |
 | Easy | Medium | 1000 | +4.12 ± 0.11 | 3.1 ± 0.5 |
-| Hard | Medium (previous network) | 200 | −0.34 ± 0.38 | **39.4 ± 3.3** |
-| Medium (previous network) | Hard | 200 | −0.81 ± 0.22 | 23.6 ± 2.8 |
-| Medium | Hard | 100 | −0.88 ± 0.33 | 28.9 ± 4.6 |
+| Hard | Medium | 200 | −0.16 ± 0.27 | 26.2 ± 2.7 |
+| Medium | Hard | 200 | −0.93 ± 0.26 | 27.3 ± 3.3 |
+| Hard (before the moon stopper) | Medium | 200 | +1.12 ± 0.33 | 23.8 ± 2.8 |
+| Hard (previous preset) | Medium (previous network) | 200 | −2.36 | 54.0 |
 
 Medium's network was replaced in step 4 of `docs/nn.md` (DAgger with the current Hard,
 then RL); it beats the previous network by −2.21 ± 0.14 points per round with 48% wins.
-Rows marked "previous network" were measured before that.
 
-Easy to Medium is a large step. Hard wins clearly more games than Medium, but not by
-scoring fewer points: it shoots the moon in 14% of rounds, which makes points a noisy
-measure (when Hard shoots, every other player, including the other Hards, takes 26). The
-win rate is the measure that matters, and by it Hard is ahead but by much less than its
-margin over Normal suggests. Improving Hard is the main open AI task.
+**Medium and Hard are now level.** Easy to Medium is a large step, but against the new
+network Hard no longer wins more games: 26% with Hard as the test bot and 27% with
+Medium as the test bot, both within noise of the 25% parity. Against the previous network
+Hard won 54%. Hard's best lead is still its margin over the heuristic (Normal), which the
+network does not share; head to head with the network it has none. Making Hard clearly
+stronger than Medium again is the main open AI task (see "Next steps" below).
 
 ## Measured strength
 
@@ -116,7 +117,7 @@ at least 10). Hard against three Medium bots, 50 deals (200 games, 1559 rounds):
   so the rollouts see the moon succeed either way.
 
 With `hearts-train bench` against three Mediums, Hard won 51.5% (seeds 1000000–099) and
-56.4% (1000100–199) on this version, not the 39.4% in the table above. The knobs added for
+56.4% (1000100–199) on this version, not the 39.4% recorded earlier for that pairing. The knobs added for
 moon play (all off by default) and what they measured, against three Mediums on the first
 100 seeds (Hard: −2.21 ± 0.59, 51.5 ± 5.4%):
 
@@ -136,8 +137,30 @@ against 54.0% wins, −2.55 against −2.36), it ties Hard head to head (100 dea
 78.1 ± 3.5% against Hard's −8.21, 91.4%), because it no longer expects Normal's weak
 blocking. Keeping the stopper (`policy.moon_keep_stopper=3`) scores better head to head
 (100 deals against three Hards: −0.68 ± 0.33, but 26.4 ± 3.8% wins) and halves Hard's
-moon rate. None of these variants wins clearly more games than Hard, so the preset is
-unchanged.
+moon rate. None of these variants won clearly more games than Hard against the previous network.
+
+**Adopted: the stopper.** Against the new Medium network and head to head (200 deals each,
+same seeds), keeping the stopper is the best variant, so `SearchConfig::hard()` now sets
+`policy.moon_keep_stopper = 3`:
+
+| Hard variant | vs 3× Medium | vs 3× old Hard | vs 3× Normal | Moons /100 rounds vs Normal |
+|---|---|---|---|---|
+| Previous preset | +1.12 ± 0.33, 23.8% | — | −8.35 ± 0.32, 91.4% | 28.8 |
+| Stopper (own play and rollouts) — **new preset** | −0.16 ± 0.27, 26.2% | −1.00 ± 0.24, 28.8% | −5.65 ± 0.27, 81.6% | 15.8 |
+| Stopper for its own seat only (`opponent_policy={}`) | +0.58 ± 0.30, 25.6% | — | −6.98 ± 0.30, 88.1% | 21.8 |
+
+The cost is against Normal: the stopper also makes Hard's simulated opponents block, so
+it stops exploiting Normal's weak blocking and shoots half as often. Normal is not a
+level, and people and the network block better than it does, so the levels that are
+offered were preferred.
+
+### Next steps for Hard
+
+- Hard and the network are now about equal. Searching with the network as a policy
+  prior (`prior_weight`) or as the opponent model (`rollout.policy=network`) was level or
+  only exploited Medium itself; a mixed or sampled opponent model is untried.
+- An opponent model learned from what the other players actually do in the game,
+  rather than one fixed policy for every opponent.
 
 ## Building blocks
 
