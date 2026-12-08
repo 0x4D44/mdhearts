@@ -1,5 +1,6 @@
 //! Desktop audio output through cpal with a tiny software mixer.
 
+use super::limiter::Limiter;
 use super::synth::{Sfx, synth};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
@@ -77,6 +78,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels.max(1) as usize;
+    let mut limiter = Limiter::default();
     device
         .build_output_stream::<T, _, _>(
             config,
@@ -92,7 +94,7 @@ where
                             voice.pos += 1;
                         }
                     }
-                    let sample = T::from_sample(v.clamp(-1.0, 1.0));
+                    let sample = T::from_sample(limiter.process(v).clamp(-1.0, 1.0));
                     for o in frame.iter_mut() {
                         *o = sample;
                     }

@@ -1,5 +1,7 @@
 //! Sound effects: synthesized buffers played through cpal (desktop) or Web Audio (browser).
 
+#[cfg(any(test, all(not(target_arch = "wasm32"), feature = "native-audio")))]
+mod limiter;
 pub mod synth;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-audio"))]

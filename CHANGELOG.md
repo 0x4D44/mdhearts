@@ -8,6 +8,9 @@ All notable changes to this project are documented here.
   was involved, because `exp`/`ln` came from different math libraries. Game and AI code
   now use the pure-Rust `libm`, and CI checks that native and wasm play identical games.
 - **Web speed:** wasm builds use WebAssembly SIMD, about twice as fast for Hard.
+- **Fixed:** overlapping sound effects (a deal burst plus a cue) were summed and hard-clipped,
+  which crackles. Desktop audio now goes through a peak limiter and web audio through a
+  limiting compressor; a single effect is unchanged.
 
 ## 2.0.0 (2026-12-06): v2 rewrite
 
