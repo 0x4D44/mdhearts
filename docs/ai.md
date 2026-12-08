@@ -35,6 +35,7 @@ than Hard). Saved games and settings that name them load as Medium and Hard.
 | Easy | Medium | 1000 | +4.12 ± 0.11 | 3.1 ± 0.5 |
 | Hard | Medium | 200 | −1.92 ± 0.28 | **43.8 ± 3.0** |
 | Hard | Normal | 200 | −4.56 ± 0.30 | 73.5 ± 3.0 |
+| Hard | Hard (heuristic rollouts, 150 worlds) | 200 | −0.58 ± 0.28 | 27.9 ± 3.0 |
 | Hard (network rollouts only, 40 worlds) | Medium | 200 | −2.32 ± 0.27 | 46.9 ± 3.4 |
 | Hard (network rollouts only, 40 worlds) | Normal | 200 | −1.68 ± 0.27 | 50.6 ± 3.3 |
 | Hard (network rollouts only, 40 worlds) | Hard (heuristic rollouts, 150 worlds) | 200 | +0.09 ± 0.27 | 27.8 ± 2.9 |
@@ -53,8 +54,8 @@ level with the new network (26% wins either way round). With the network playing
 every world it won 47% against three Mediums, but only 51% against Normal (the
 heuristic-rollout Hard won 82%): its rollouts expected every opponent to play like the
 network, so the gain was mostly modelling Medium exactly. The preset now splits the 60
-sampled worlds evenly (`rollout.net_share = 0.5`): 44% wins against Medium and 74%
-against Normal, about 40–50 ms per move natively. On the web, bots think in a Web Worker,
+sampled worlds evenly (`rollout.net_share = 0.5`): 44% wins against Medium, 74%
+against Normal, and −0.58 ± 0.28 points per round (28% wins) against the previous Hard, about 40–50 ms per move natively. On the web, bots think in a Web Worker,
 so the slower moves do not block the UI.
 
 ## Measured strength
