@@ -213,6 +213,7 @@ pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
                     policy: RolloutPolicy::Network,
                     net_seats,
                     net_tricks,
+                    ..RolloutConfig::default()
                 },
                 ..SearchConfig::hard()
             };

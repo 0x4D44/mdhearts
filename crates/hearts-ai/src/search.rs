@@ -135,7 +135,10 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
     }
     let mut total_weight = 0.0f64;
     let mut net = crate::net_rollout::NetRollout::for_search(view, cfg);
-    for (hands, weight) in sampled {
+    let share = f64::from(cfg.rollout.net_share.clamp(0.0, 1.0));
+    for (i, (hands, weight)) in sampled.into_iter().enumerate() {
+        // Spread the network's share of worlds evenly over the sample.
+        let net_world = ((i + 1) as f64 * share).floor() > (i as f64 * share).floor();
         let world = view
             .world_with_hands(hands)
             .expect("sampled worlds are consistent");
@@ -169,7 +172,7 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
                 let mut m = modes;
                 m[me] = cand.plan;
                 let mut r = Rng64::new(seed);
-                match net.as_mut() {
+                match net.as_mut().filter(|_| net_world) {
                     Some(n) => n.rollout(&mut sim, &m, cfg, &mut r),
                     None => rollout(&mut sim, &m, me, cfg, &mut r),
                 }

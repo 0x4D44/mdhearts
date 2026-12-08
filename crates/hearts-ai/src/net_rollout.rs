@@ -53,6 +53,9 @@ pub struct RolloutConfig {
     /// Use the network only for this many tricks after the root position (counting the
     /// trick in progress), then the heuristic. 13 = the whole round.
     pub net_tricks: u8,
+    /// Fraction of sampled worlds the network plays out; the rest use the heuristic.
+    /// A mix models opponents more robustly than either policy alone.
+    pub net_share: f32,
 }
 
 impl Default for RolloutConfig {
@@ -61,6 +64,7 @@ impl Default for RolloutConfig {
             policy: RolloutPolicy::Heuristic,
             net_seats: NetSeats::All,
             net_tricks: 13,
+            net_share: 1.0,
         }
     }
 }
