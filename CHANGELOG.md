@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+- **Fixed:** native and web builds could play the same seed differently once the network
+  was involved, because `exp`/`ln` came from different math libraries. Game and AI code
+  now use the pure-Rust `libm`, and CI checks that native and wasm play identical games.
+- **Web speed:** wasm builds use WebAssembly SIMD, about twice as fast for Hard.
+
 ## 2.0.0 (2026-12-06): v2 rewrite
 
 A ground-up re-architecture. See `ARCHITECTURE.md` and `docs/v1-assessment.md`.

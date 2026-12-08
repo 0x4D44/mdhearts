@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,wasm32-wasip1
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -83,6 +83,11 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown
           -p hearts-core -p hearts-ai -p hearts-nn -p hearts-game -p hearts-gui
           -- -D warnings
+      - name: Native and wasm play identical games
+        run: |
+          cargo build --release -p hearts-cli
+          cargo build --release -p hearts-cli --target wasm32-wasip1
+          .github/scripts/same-games.sh
       - uses: taiki-e/install-action@v2
         with:
           tool: trunk

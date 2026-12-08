@@ -102,6 +102,12 @@ path (the release zip uses this). Any static file server works, for example
 `python3 -m http.server -d dist 8080`. Opening `index.html` from `file://` does not
 work because browsers block loading WebAssembly that way.
 
+`.cargo/config.toml` turns on WebAssembly SIMD (`+simd128`, supported by every current
+browser) for wasm builds: a game of four Hard bots runs about 1.5× native time with it
+and about 3× without. Results are bit-identical to native builds: game and AI code use
+the pure-Rust `libm` for `exp`/`ln` (platform math libraries differ in the last bit),
+and CI checks that native and wasm play identical games.
+
 ## Packaging
 
 All packaging inputs live in `packaging/` and `installers/`. Version numbers below
@@ -181,7 +187,7 @@ installs the system packages listed above.
 
 | Workflow      | Trigger                           | What it does |
 |---------------|-----------------------------------|--------------|
-| `ci.yml`      | pushes to `main`, pull requests   | `cargo fmt --check`; `clippy --workspace --all-targets -D warnings`; `cargo test --workspace` on Ubuntu, macOS and Windows; builds and lints the wasm crates for `wasm32-unknown-unknown` and runs `trunk build --release` |
+| `ci.yml`      | pushes to `main`, pull requests   | `cargo fmt --check`; `clippy --workspace --all-targets -D warnings`; `cargo test --workspace` on Ubuntu, macOS and Windows; builds and lints the wasm crates for `wasm32-unknown-unknown`, checks that native and `wasm32-wasip1` builds of `mdhearts-cli` play identical games (`.github/scripts/same-games.sh`, under Node), and runs `trunk build --release` |
 | `pages.yml`   | pushes to `main`, manual          | builds the web version with the correct `--public-url` for GitHub Pages and deploys it |
 | `release.yml` | tags `v*`, manual                 | builds every package and publishes a GitHub release |
 

@@ -82,9 +82,9 @@ pub fn log_likelihood(
                         actual = i;
                     }
                 }
-                let z: f32 = scores[..n].iter().map(|v| (v - max).exp()).sum();
-                let p = (scores[actual] - max).exp() / z;
-                ll += ((1.0 - floor) * p + floor / n as f32).ln();
+                let z: f32 = scores[..n].iter().map(|v| libm::expf(v - max)).sum();
+                let p = libm::expf(scores[actual] - max) / z;
+                ll += libm::logf((1.0 - floor) * p + floor / n as f32);
             }
         }
         sim.play(c);

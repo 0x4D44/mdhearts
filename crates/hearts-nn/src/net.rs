@@ -179,7 +179,7 @@ pub fn masked_softmax(logits: &[f32; CARDS], mask: u64) -> [f32; CARDS] {
     let mut sum = 0.0;
     for (i, &l) in logits.iter().enumerate() {
         if mask >> i & 1 == 1 {
-            let e = (l - max).exp();
+            let e = libm::expf(l - max);
             out[i] = e;
             sum += e;
         }

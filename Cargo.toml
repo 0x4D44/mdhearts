@@ -15,6 +15,8 @@ hearts-game = { path = "crates/hearts-game" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Portable exp/ln: the same bits on every target (native libm and wasm differ).
+libm = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

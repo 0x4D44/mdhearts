@@ -1,0 +1,8 @@
+# WebAssembly SIMD (supported by every current browser) roughly halves the time the
+# network and search take on the web. It does not change results: see the
+# native-vs-wasm determinism check in .github/workflows/ci.yml.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]

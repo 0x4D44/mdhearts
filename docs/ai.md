@@ -55,8 +55,9 @@ every world it won 47% against three Mediums, but only 51% against Normal (the
 heuristic-rollout Hard won 82%): its rollouts expected every opponent to play like the
 network, so the gain was mostly modelling Medium exactly. The preset now splits the 60
 sampled worlds evenly (`rollout.net_share = 0.5`): 44% wins against Medium, 74%
-against Normal, and −0.58 ± 0.28 points per round (28% wins) against the previous Hard, about 40–50 ms per move natively. On the web, bots think in a Web Worker,
-so the slower moves do not block the UI.
+against Normal, and −0.58 ± 0.28 points per round (28% wins) against the previous Hard, about 40–50 ms per move natively. On the web (WebAssembly with SIMD) a
+Hard move takes about 1.5× its native time; bots think in a Web Worker, so the slower
+moves do not block the UI.
 
 ## Measured strength
 

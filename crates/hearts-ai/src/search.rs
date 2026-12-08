@@ -131,7 +131,7 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
         .collect();
     let max_ll = sampled.iter().map(|w| w.1).fold(f64::MIN, f64::max);
     for w in sampled.iter_mut() {
-        w.1 = (w.1 - max_ll).exp();
+        w.1 = libm::exp(w.1 - max_ll);
     }
     let mut total_weight = 0.0f64;
     let mut net = crate::net_rollout::NetRollout::for_search(view, cfg);
