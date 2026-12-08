@@ -260,10 +260,11 @@ impl Default for SearchConfig {
 
 impl SearchConfig {
     /// The Hard preset (about 50 ms per decision natively; see `docs/ai.md`). The
-    /// shipped network plays out every sampled world, so fewer worlds are needed.
+    /// shipped network plays out half the sampled worlds and the heuristic the other
+    /// half, a mixed opponent model that holds up against both kinds of player.
     pub fn hard() -> SearchConfig {
         SearchConfig {
-            worlds: 40,
+            worlds: 60,
             rollouts_per_world: 1,
             // The exact solver measured worse than policy rollouts against this field
             // (it assumes perfect opponents), so it is off by default.
@@ -289,6 +290,7 @@ impl SearchConfig {
             eval: EvalConfig::default(),
             rollout: crate::net_rollout::RolloutConfig {
                 policy: crate::net_rollout::RolloutPolicy::Network,
+                net_share: 0.5,
                 ..Default::default()
             },
         }
