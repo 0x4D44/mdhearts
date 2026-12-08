@@ -36,6 +36,7 @@ than Hard). Saved games and settings that name them load as Medium and Hard.
 | Hard | Medium | 200 | −1.92 ± 0.28 | **43.8 ± 3.0** |
 | Hard | Normal | 200 | −4.56 ± 0.30 | 73.5 ± 3.0 |
 | Hard | Hard (heuristic rollouts, 150 worlds) | 200 | −0.58 ± 0.28 | 27.9 ± 3.0 |
+| Hard | Hard (heuristic rollouts, 150 worlds), seeds 2000000+ | 400 | −0.47 ± 0.19 | **30.1 ± 2.1** |
 | Hard (network rollouts only, 40 worlds) | Medium | 200 | −2.32 ± 0.27 | 46.9 ± 3.4 |
 | Hard (network rollouts only, 40 worlds) | Normal | 200 | −1.68 ± 0.27 | 50.6 ± 3.3 |
 | Hard (network rollouts only, 40 worlds) | Hard (heuristic rollouts, 150 worlds) | 200 | +0.09 ± 0.27 | 27.8 ± 2.9 |
@@ -55,7 +56,8 @@ every world it won 47% against three Mediums, but only 51% against Normal (the
 heuristic-rollout Hard won 82%): its rollouts expected every opponent to play like the
 network, so the gain was mostly modelling Medium exactly. The preset now splits the 60
 sampled worlds evenly (`rollout.net_share = 0.5`): 44% wins against Medium, 74%
-against Normal, and −0.58 ± 0.28 points per round (28% wins) against the previous Hard, about 40–50 ms per move natively. On the web (WebAssembly with SIMD) a
+against Normal, and against the previous Hard −0.47 ± 0.19 points per round with 30.1 ± 2.1% wins
+(400 fresh deals; 200 earlier deals gave −0.58, 27.9%), about 40–50 ms per move natively. On the web (WebAssembly with SIMD) a
 Hard move takes about 1.5× its native time; bots think in a Web Worker, so the slower
 moves do not block the UI.
 
