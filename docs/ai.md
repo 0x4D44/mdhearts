@@ -17,7 +17,7 @@ let bot = hearts_ai::make_bot_with(&AiConfig::Search(SearchConfig::expert()), se
 |--------|----------------|------------------------------------------------------------------|
 | Easy   | `EasyBot`      | A few fixed rules, no card counting, 10% random cards            |
 | Medium | `NetworkBot`   | The shipped `hearts-nn` network's best move, no search (distilled from Hard, RL fine-tuned, then DAgger-corrected with the current Hard; see `docs/nn.md`) |
-| Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC, 150 worlds) with policy rollouts, opponent-model inference and simulation-scored passing |
+| Hard   | `SearchBot`    | Determinized Monte Carlo search (PIMC, 40 worlds) with the Medium network playing out every world, opponent-model inference and simulation-scored passing |
 
 Two more bots are kept for benchmarks and as building blocks, but are not offered as
 levels: **Normal** (`HeuristicBot`: card-scoring policy with card counting, void
@@ -33,20 +33,23 @@ than Hard). Saved games and settings that name them load as Medium and Hard.
 |---|---|---|---|---|
 | Medium | Easy | 1000 | −5.50 ± 0.11 | 80.9 ± 1.2 |
 | Easy | Medium | 1000 | +4.12 ± 0.11 | 3.1 ± 0.5 |
-| Hard | Medium | 200 | −0.16 ± 0.27 | 26.2 ± 2.7 |
-| Medium | Hard | 200 | −0.93 ± 0.26 | 27.3 ± 3.3 |
-| Hard (before the moon stopper) | Medium | 200 | +1.12 ± 0.33 | 23.8 ± 2.8 |
+| Hard | Medium | 200 | −2.32 ± 0.27 | **46.9 ± 3.4** |
+| Hard | Hard (heuristic rollouts, 150 worlds) | 200 | +0.09 ± 0.27 | 27.8 ± 2.9 |
+| Hard (heuristic rollouts) | Medium | 200 | −0.16 ± 0.27 | 26.2 ± 2.7 |
+| Medium | Hard (heuristic rollouts) | 200 | −0.93 ± 0.26 | 27.3 ± 3.3 |
+| Hard (heuristic rollouts, before the moon stopper) | Medium | 200 | +1.12 ± 0.33 | 23.8 ± 2.8 |
 | Hard (previous preset) | Medium (previous network) | 200 | −2.36 | 54.0 |
 
 Medium's network was replaced in step 4 of `docs/nn.md` (DAgger with the current Hard,
 then RL); it beats the previous network by −2.21 ± 0.14 points per round with 48% wins.
 
-**Medium and Hard are now level.** Easy to Medium is a large step, but against the new
-network Hard no longer wins more games: 26% with Hard as the test bot and 27% with
-Medium as the test bot, both within noise of the 25% parity. Against the previous network
-Hard won 54%. Hard's best lead is still its margin over the heuristic (Normal), which the
-network does not share; head to head with the network it has none. Making Hard clearly
-stronger than Medium again is the main open AI task (see "Next steps" below).
+**Hard uses the network in its rollouts.** With heuristic rollouts Hard was level with
+the new network (26% wins either way round). Letting the shipped network play out every
+sampled world (`rollout.policy = network`, 40 worlds, about 50 ms per move natively)
+makes Hard win 47% of games against three Mediums, and it holds its own against the
+previous heuristic-rollout Hard. Part of the gain against Medium is that the rollouts
+model Medium exactly; against other opponents it is level with the previous Hard, not
+weaker. On the web, bots think in a Web Worker, so the slower moves do not block the UI.
 
 ## Measured strength
 

@@ -259,10 +259,11 @@ impl Default for SearchConfig {
 }
 
 impl SearchConfig {
-    /// The Hard preset (about 10 ms per decision natively; see `docs/ai.md`).
+    /// The Hard preset (about 50 ms per decision natively; see `docs/ai.md`). The
+    /// shipped network plays out every sampled world, so fewer worlds are needed.
     pub fn hard() -> SearchConfig {
         SearchConfig {
-            worlds: 150,
+            worlds: 40,
             rollouts_per_world: 1,
             // The exact solver measured worse than policy rollouts against this field
             // (it assumes perfect opponents), so it is off by default.
@@ -286,14 +287,17 @@ impl SearchConfig {
             },
             pass: PassConfig::default(),
             eval: EvalConfig::default(),
-            rollout: crate::net_rollout::RolloutConfig::default(),
+            rollout: crate::net_rollout::RolloutConfig {
+                policy: crate::net_rollout::RolloutPolicy::Network,
+                ..Default::default()
+            },
         }
     }
 
     /// The Expert preset: a larger budget than Hard.
     pub fn expert() -> SearchConfig {
         SearchConfig {
-            worlds: 400,
+            worlds: 120,
             pass_worlds: 300,
             pass_candidates: 24,
             ..SearchConfig::hard()

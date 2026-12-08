@@ -165,14 +165,18 @@ fn network_rollouts_finish_and_search_is_deterministic() {
     let b = crate::search::search(&view, &cfg, &mut Rng64::new(1));
     assert_eq!(a, b);
     assert!(a.iter().all(|(c, _, _)| view.legal_plays().contains(*c)));
-    let heuristic = crate::search::search(&view, &SearchConfig::hard(), &mut Rng64::new(1));
+    let mut hcfg = SearchConfig::hard();
+    hcfg.rollout = RolloutConfig::default();
+    let heuristic = crate::search::search(&view, &hcfg, &mut Rng64::new(1));
     assert_eq!(heuristic.len(), a.len());
 }
 
 #[test]
-fn default_config_keeps_heuristic_rollouts() {
+fn hard_uses_network_rollouts_and_heuristic_is_selectable() {
     let c: SearchConfig = serde_json::from_str("{}").unwrap();
-    assert_eq!(c.rollout, RolloutConfig::default());
+    assert_eq!(c.rollout.policy, RolloutPolicy::Network);
+    assert_eq!(RolloutConfig::default().policy, RolloutPolicy::Heuristic);
+    let c: SearchConfig = serde_json::from_str(r#"{"rollout":{"policy":"heuristic"}}"#).unwrap();
     assert_eq!(c.rollout.policy, RolloutPolicy::Heuristic);
     let c: SearchConfig =
         serde_json::from_str(r#"{"rollout":{"policy":"network","net_tricks":2}}"#).unwrap();
