@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 hearts-core.workspace = true
 hearts-ai.workspace = true
+serde_json.workspace = true
 hearts-nn = { path = "../hearts-nn" }
 ndarray = { version = "0.16", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }

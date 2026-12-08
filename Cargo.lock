@@ -1552,6 +1552,7 @@ dependencies = [
  "hearts-core",
  "hearts-nn",
  "ndarray",
+ "serde_json",
 ]
 
 [[package]]

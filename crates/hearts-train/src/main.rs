@@ -94,7 +94,7 @@ enum Cmd {
     ///
     /// Bot specs: random, first, heuristic, pimc[:WORLDS], nn:PATH[:TEMP], nn:shipped,
     /// value:PATH[:WORLDS[:DEPTH]], search[:WORLDS], prior:PATH:WEIGHT[:WORLDS],
-    /// ai:easy|normal|hard|expert.
+    /// ai:easy|medium|normal|hard|expert, json:{AiConfig JSON}.
     Bench {
         #[arg(long)]
         test: String,

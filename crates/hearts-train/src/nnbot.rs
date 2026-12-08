@@ -118,7 +118,14 @@ pub fn load_model(path: &str) -> Result<Model, String> {
 /// * `search[:WORLDS]` (the `hearts-ai` search bot, Hard settings, custom world budget)
 /// * `prior:PATH:WEIGHT[:WORLDS]` (that search bot with this network as a policy prior)
 /// * `ai:easy|medium|normal|hard|expert` (bots from `hearts-ai`)
+/// * `json:{...}` (any `hearts-ai` bot from inline `AiConfig` JSON, e.g.
+///   `json:{"kind":"search","moon_consider_strength":7}`)
 pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
+    if let Some(json) = spec.strip_prefix("json:") {
+        let cfg: hearts_ai::AiConfig =
+            serde_json::from_str(json).map_err(|e| format!("{spec}: {e}"))?;
+        return Ok(Box::new(move |s| hearts_ai::make_bot_with(&cfg, s)));
+    }
     let parts: Vec<&str> = spec.split(':').collect();
     match parts[0] {
         "random" => Ok(Box::new(|s| Box::new(RandomBot::new(s)) as Box<dyn Bot>)),
@@ -254,10 +261,12 @@ mod tests {
             "ai:normal",
             "search:5",
             "prior:shipped:1:5",
+            r#"json:{"kind":"search","worlds":5}"#,
         ] {
             assert!(parse_spec(s).is_ok(), "{s}");
         }
         assert!(parse_spec("bogus").is_err());
+        assert!(parse_spec("json:{nope").is_err());
         assert!(parse_spec("nn:/does/not/exist").is_err());
     }
 }
