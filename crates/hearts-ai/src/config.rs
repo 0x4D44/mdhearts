@@ -235,6 +235,8 @@ pub struct SearchConfig {
     /// Passing heuristic.
     pub pass: PassConfig,
     pub eval: EvalConfig,
+    /// Which policy plays the rollouts (heuristic by default; see `net_rollout`).
+    pub rollout: crate::net_rollout::RolloutConfig,
 }
 
 impl Default for SearchConfig {
@@ -264,6 +266,7 @@ impl SearchConfig {
             policy: PolicyConfig::default(),
             pass: PassConfig::default(),
             eval: EvalConfig::default(),
+            rollout: crate::net_rollout::RolloutConfig::default(),
         }
     }
 

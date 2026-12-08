@@ -118,6 +118,8 @@ pub fn load_model(path: &str) -> Result<Model, String> {
 /// * `search[:WORLDS]` (the `hearts-ai` search bot, Hard settings, custom world budget)
 /// * `prior:PATH:WEIGHT[:WORLDS]` (that search bot with this network as a policy prior)
 /// * `ai:easy|medium|normal|hard|expert` (bots from `hearts-ai`)
+/// * `netroll:WORLDS:NET_TRICKS[:opp]` (Hard with the shipped network playing the first
+///   NET_TRICKS tricks of every rollout, for all seats or only the opponents)
 pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     match parts[0] {
@@ -179,6 +181,37 @@ pub fn parse_spec(spec: &str) -> Result<Box<Factory>, String> {
                 other => return Err(format!("unknown difficulty {other}")),
             };
             Ok(Box::new(move |s| hearts_ai::make_bot_with(&cfg, s)))
+        }
+        "netroll" => {
+            use hearts_ai::net_rollout::{NetSeats, RolloutConfig, RolloutPolicy};
+            let usage = || format!("{spec}: netroll:WORLDS:NET_TRICKS[:opp] expected");
+            let worlds: u32 = parts
+                .get(1)
+                .ok_or_else(usage)?
+                .parse()
+                .map_err(|_| usage())?;
+            let net_tricks: u8 = parts
+                .get(2)
+                .ok_or_else(usage)?
+                .parse()
+                .map_err(|_| usage())?;
+            let net_seats = match parts.get(3).copied() {
+                None | Some("all") => NetSeats::All,
+                Some("opp") => NetSeats::Opponents,
+                Some(_) => return Err(usage()),
+            };
+            let cfg = SearchConfig {
+                worlds,
+                rollout: RolloutConfig {
+                    policy: RolloutPolicy::Network,
+                    net_seats,
+                    net_tricks,
+                },
+                ..SearchConfig::hard()
+            };
+            Ok(Box::new(move |s| {
+                Box::new(SearchBot::new(cfg.clone(), s, "NetRollout")) as Box<dyn Bot>
+            }))
         }
         "search" => {
             let worlds: u32 = parts

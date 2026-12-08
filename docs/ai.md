@@ -185,6 +185,40 @@ scores with weight `prior_weight`. `NnEvaluator` adapts the `hearts-nn` model;
 `make_bot_with` attaches the shipped network automatically when `prior_weight > 0`. The
 default presets keep it at 0 (see the results below).
 
+### Network rollouts (`net_rollout.rs`)
+
+`rollout.policy = network` lets the shipped network (the Medium bot) play the rollouts
+instead of the heuristic, for `net_tricks` tricks after the root position (then the
+heuristic), for every seat or only the opponents (`net_seats`). The searching seat keeps
+the heuristic shooting rules while it evaluates a moon plan. The network's features are
+encoded straight from `Sim` plus the root's public information (scores, pass direction,
+who took the queen, each seat's own pass knowledge), with reusable buffers; a unit test
+checks they equal `hearts_nn::encode` of the real `PlayerView` on thousands of random
+positions and that the chosen card equals `Model::best_play`. Each simulated seat uses
+only its own sampled hand plus public information; the passes between the two seats not
+involved in the searching seat's exchange are not part of a sampled world, so those
+seats encode an empty pass block. The default (`heuristic`) leaves Hard unchanged.
+
+One network decision costs about 10 µs, so network rollouts are 5–8× slower than
+heuristic ones. Results (deals = seeds; vs Hard: `mdhearts-cli bench --seed 1000`; vs
+Medium: `hearts-train bench --field ai:medium`, default seed start, `netroll:W:N` spec;
+ms/move measured on a shared, loaded machine):
+
+| Test bot | Field (×3) | Deals | Δ pts/round | Win % | ms/move |
+|---|---|---|---|---|---|
+| Hard, network for the current trick only (`net_tricks=1`) | Hard | 40 | −0.49 ± 0.69 | 28.7 ± 6.7 | 21 |
+| Hard, `worlds=100, net_tricks=3` | Hard | 40 | −0.52 ± 0.70 | 25.9 ± 7.0 | 48 |
+| Hard, `worlds=40`, network for the whole rollout | Hard | 40 | −0.25 ± 0.67 | 26.6 ± 6.5 | 53 |
+| Hard (current preset) | Medium | 100 | −2.21 ± 0.59 | 51.5 ± 5.4 | 7.9 |
+| Hard, `worlds=40`, network for the whole rollout | Medium | 100 | **−5.41 ± 0.60** | **75.8 ± 4.3** | 56 |
+
+Against Hard the network rollouts are level with heuristic rollouts at every budget
+tried. Against Medium they are much stronger, because the rollouts then model the
+opponents exactly (the Medium bot *is* the network): the search finds and exploits its
+weaknesses, mostly by shooting the moon (27 per 100 rounds). A better rollout policy is
+therefore mainly a better *opponent model*; whether it helps against people is
+untested, so the presets keep heuristic rollouts.
+
 ## Configuration
 
 `AiConfig` (serde, `#[serde(tag = "kind")]`) is one of `random`, `easy(EasyConfig)`,
@@ -202,7 +236,7 @@ missing fields, so a JSON file only needs the knobs it changes:
 | `PassConfig` | `queen`, `high_spade`, `heart_rank`, `rank`, `void_bonus`, `queen_guard` |
 | `HeuristicConfig` | `policy`, `pass`, `near_target_caution`, `attempt_moons` |
 | `EvalConfig` | `relative_weight`, `game_win_value` |
-| `SearchConfig` | `worlds`, `rollouts_per_world`, `endgame_cards`, `endgame_node_limit`, `consider_moon`, `moon_consider_strength`, `rollout_noise`, `inference_temperature`, `inference_floor`, `pass_worlds`, `pass_candidates`, `prior_weight`, `policy`, `pass`, `eval` |
+| `SearchConfig` | `worlds`, `rollouts_per_world`, `endgame_cards`, `endgame_node_limit`, `consider_moon`, `moon_consider_strength`, `rollout_noise`, `inference_temperature`, `inference_floor`, `pass_worlds`, `pass_candidates`, `prior_weight`, `policy`, `pass`, `eval`, `rollout` (`policy` = `heuristic`\|`network`, `net_seats` = `all`\|`opponents`, `net_tricks`) |
 
 `SearchConfig::hard()` and `SearchConfig::expert()` are the presets used by the levels.
 

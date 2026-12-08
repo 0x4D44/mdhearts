@@ -151,6 +151,7 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
         w.1 = (w.1 - max_ll).exp();
     }
     let mut total_weight = 0.0f64;
+    let mut net = crate::net_rollout::NetRollout::for_search(view, cfg);
     for (hands, weight) in sampled {
         let world = view
             .world_with_hands(hands)
@@ -191,7 +192,10 @@ pub fn search(view: &PlayerView, cfg: &SearchConfig, rng: &mut Rng64) -> Vec<(Ca
                 let mut m = modes;
                 m[me] = cand.plan;
                 let mut r = Rng64::new(seed);
-                rollout(&mut sim, &m, cfg, &mut r);
+                match net.as_mut() {
+                    Some(n) => n.rollout(&mut sim, &m, cfg, &mut r),
+                    None => rollout(&mut sim, &m, cfg, &mut r),
+                }
                 cand.sum += w * utilities(sim.awards(), scores, target, &cfg.eval)[me] as f64;
             }
         }
