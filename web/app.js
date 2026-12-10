@@ -456,6 +456,14 @@ function renderTracker(st) {
   }
 }
 
+function appliedRoundDeltas(penalties) {
+  const moonIdx = penalties.findIndex((p) => p === 26);
+  if (moonIdx >= 0) {
+    return penalties.map((_, i) => (i === moonIdx ? 0 : 26));
+  }
+  return penalties.slice();
+}
+
 function renderScoreboard(st) {
   const hist = st.round_history || [];
   const rows = hist
@@ -471,19 +479,38 @@ function renderScoreboard(st) {
     })
     .join("");
 
-  const cur = st.penalties_this_round;
-  const tot = st.standings;
+  let currentRow = "";
+  if (st.phase === "match_over") {
+    const tot = st.standings;
+    currentRow = `<tr class="chosen-row">
+      <td><strong>Final</strong></td>
+      <td><strong>${tot[0]}</strong></td>
+      <td><strong>${tot[1]}</strong></td>
+      <td><strong>${tot[2]}</strong></td>
+      <td><strong>${tot[3]}</strong></td>
+    </tr>`;
+  } else {
+    const deltas =
+      st.phase === "round_over"
+        ? appliedRoundDeltas(st.penalties_this_round)
+        : st.penalties_this_round;
+    const tot = st.standings.map((s, i) =>
+      st.phase === "round_over" ? s + deltas[i] : s
+    );
+    currentRow = `<tr class="chosen-row">
+      <td><strong>Now</strong></td>
+      <td>+${deltas[0]} (<strong>${tot[0]}</strong>)</td>
+      <td>+${deltas[1]} (<strong>${tot[1]}</strong>)</td>
+      <td>+${deltas[2]} (<strong>${tot[2]}</strong>)</td>
+      <td>+${deltas[3]} (<strong>${tot[3]}</strong>)</td>
+    </tr>`;
+  }
+
   $("scoreboard-table").innerHTML = `<table class="data-table">
     <thead><tr><th>Round</th><th>North</th><th>East</th><th>South</th><th>West</th></tr></thead>
     <tbody>
       ${rows}
-      <tr class="chosen-row">
-        <td><strong>Now</strong></td>
-        <td>+${cur[0]} (<strong>${tot[0]}</strong>)</td>
-        <td>+${cur[1]} (<strong>${tot[1]}</strong>)</td>
-        <td>+${cur[2]} (<strong>${tot[2]}</strong>)</td>
-        <td>+${cur[3]} (<strong>${tot[3]}</strong>)</td>
-      </tr>
+      ${currentRow}
     </tbody>
   </table>`;
 }
@@ -504,21 +531,28 @@ function renderSummaryOverlay(st) {
   const body = $("summary-body");
   const nextBtn = $("btn-summary-next");
 
+  let roundDeltas;
+  let totals;
   if (st.phase === "match_over") {
+    const last = (st.round_history || []).at(-1);
+    roundDeltas = last ? last.deltas : appliedRoundDeltas(st.penalties_this_round);
+    totals = st.standings;
     title.textContent = `Match Over — ${SEAT_LABEL[st.match_winner] || ""} Wins!`;
     nextBtn.textContent = "New Match";
   } else {
     const moonIdx = st.penalties_this_round.findIndex((p) => p === 26);
+    roundDeltas = appliedRoundDeltas(st.penalties_this_round);
+    totals = st.standings.map((s, i) => s + roundDeltas[i]);
     title.textContent =
       moonIdx >= 0
         ? `Round ${st.round_number} — 🌙 ${SEAT_LABEL[SEATS[moonIdx]]} Shot the Moon!`
         : `Round ${st.round_number} Complete`;
-    nextBtn.textContent = "Next Round";
+    nextBtn.textContent = totals.some((t) => t >= 100) ? "Finish Match" : "Next Round";
   }
 
   const rows = SEATS.map(
     (s, i) =>
-      `<tr><td><strong>${SEAT_LABEL[s]}</strong></td><td>+${st.penalties_this_round[i]}</td><td><strong>${st.standings[i]}</strong></td></tr>`
+      `<tr><td><strong>${SEAT_LABEL[s]}</strong></td><td>+${roundDeltas[i]}</td><td><strong>${totals[i]}</strong></td></tr>`
   ).join("");
   body.innerHTML = `<table class="data-table">
     <thead><tr><th>Seat</th><th>Round</th><th>Total</th></tr></thead>
