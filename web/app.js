@@ -1,0 +1,879 @@
+// MDHearts Web UI — talks to the Rust/WASM HeartsEngine running in worker.js
+
+const SEATS = ["north", "east", "south", "west"];
+const SEAT_LABEL = { north: "North", east: "East", south: "South", west: "West" };
+const SUIT_GLYPH = { clubs: "♣", diamonds: "♦", spades: "♠", hearts: "♥" };
+
+// Sprite sheet coordinates from assets/cards.json:
+// 13 cols (A, 2..10, J, Q, K) x 4 rows (spades, hearts, diamonds, clubs)
+const SUIT_ROW = { S: 0, H: 1, D: 2, C: 3 };
+const RANK_COL = {
+  A: 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5, "7": 6,
+  "8": 7, "9": 8, "10": 9, J: 10, Q: 11, K: 12,
+};
+
+const CARD_BACKS = [
+  { id: "card_back_blue.png", label: "Blue" },
+  { id: "card_back_red.png", label: "Red" },
+  { id: "card_back_grey.png", label: "Grey" },
+  { id: "card_back_retro_01.png", label: "Retro 1" },
+  { id: "card_back_retro_02.png", label: "Retro 2" },
+  { id: "card_back_retro_03.png", label: "Retro 3" },
+  { id: "card_back_retro_04.png", label: "Retro 4" },
+  { id: "card_back_AI_01.png", label: "AI 01" },
+  { id: "card_back_AI_02.png", label: "AI 02" },
+];
+
+// ── Worker RPC ────────────────────────────────────────────────────────
+const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+let nextMsgId = 1;
+const pending = new Map();
+
+worker.onmessage = (event) => {
+  const { id, ok, result, error } = event.data;
+  const entry = pending.get(id);
+  if (!entry) return;
+  pending.delete(id);
+  if (ok) entry.resolve(result);
+  else entry.reject(new Error(error));
+};
+
+worker.onerror = (err) => {
+  setBanner(`Worker error: ${err.message || "failed to load WASM"}`);
+};
+
+function rpc(cmd, args = {}) {
+  return new Promise((resolve, reject) => {
+    const id = nextMsgId++;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, cmd, args });
+  });
+}
+
+// ── UI State ──────────────────────────────────────────────────────────
+const ui = {
+  state: null,
+  selectedPass: new Set(),
+  hintCards: new Set(),
+  revealHands: false,
+  cardBack: localStorage.getItem("mdhearts.cardBack") || "card_back_blue.png",
+  botDelayMs: 420,
+  busy: false,
+  watchPaused: false,
+  trickPauseUntil: 0,
+  displayTrick: null, // holds completed 4-card trick briefly so user sees it
+  displayWinner: null,
+  lastExplain: null,
+  summaryDismissedRound: -1,
+  loopToken: 0,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function setBanner(text, thinking = false) {
+  const el = $("status-banner");
+  el.textContent = text;
+  el.classList.toggle("thinking", thinking);
+}
+
+function formatCardText(code) {
+  const suit = code.slice(-1);
+  const rank = code.slice(0, -1);
+  const sym = { C: "♣", D: "♦", S: "♠", H: "♥" }[suit] || suit;
+  const cls = suit === "H" || suit === "D" ? "suit-red" : "suit-black";
+  return `<span class="${cls}">${rank}${sym}</span>`;
+}
+
+function makeCardEl(code, faceUp = true) {
+  const div = document.createElement("span");
+  div.className = `card-el ${faceUp ? "face" : "back"}`;
+  if (faceUp && code) {
+    const suit = code.slice(-1);
+    const rank = code.slice(0, -1);
+    const col = RANK_COL[rank] ?? 0;
+    const row = SUIT_ROW[suit] ?? 0;
+    const xPct = (col / 12) * 100;
+    const yPct = (row / 3) * 100;
+    div.style.backgroundPosition = `${xPct}% ${yPct}%`;
+    div.setAttribute("aria-label", code);
+  } else {
+    div.style.backgroundImage = `url("./assets/${ui.cardBack}")`;
+    div.setAttribute("aria-label", "Face-down card");
+  }
+  return div;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ── Rendering ─────────────────────────────────────────────────────────
+function render() {
+  const st = ui.state;
+  if (!st) return;
+
+  // Topbar pills
+  $("pill-round").textContent = `Round ${st.round_number} · Trick ${st.trick_number}/13`;
+  $("pill-pass").textContent = `Pass: ${st.passing_direction}`;
+  const hp = $("pill-hearts");
+  hp.textContent = st.hearts_broken ? "♥ Hearts Broken" : "Hearts Unbroken";
+  hp.classList.toggle("hearts-broken", st.hearts_broken);
+  $("pill-seed").textContent = `Seed ${st.seed}`;
+  $("input-seed").value = String(st.seed);
+
+  // Sync per-seat difficulty dropdowns
+  SEATS.forEach((seat, idx) => {
+    const diff = st.seat_difficulties[seat];
+    const sel = $(`seat-diff-${seat}`);
+    if (sel) sel.value = diff;
+
+    const isHuman = st.human_seat === seat;
+    $(`diff-${seat}`).textContent = isHuman ? "human" : diff;
+    $(`rd-${seat}`).textContent = String(st.penalties_this_round[idx]);
+    $(`tot-${seat}`).textContent = String(st.standings[idx]);
+
+    const badge = $(`badge-${seat}`);
+    const isTurn =
+      st.phase === "playing" && !ui.displayTrick && st.expected_to_play === seat;
+    badge.classList.toggle("turn", isTurn);
+
+    // Void & moon flags
+    const flags = $(`flags-${seat}`);
+    flags.innerHTML = "";
+    for (const v of st.tracker.voids[seat]) {
+      const chip = document.createElement("span");
+      chip.className = "void-chip";
+      chip.textContent = SUIT_GLYPH[v] || v;
+      chip.title = `Known void in ${v}`;
+      flags.appendChild(chip);
+    }
+    const ms = st.tracker.moon_states[seat];
+    if (ms && ms !== "inactive") {
+      const mchip = document.createElement("span");
+      mchip.className = "moon-chip";
+      mchip.textContent = ms === "committed" ? "🌙 Moon!" : "🌙?";
+      mchip.title = `Moon state: ${ms}`;
+      flags.appendChild(mchip);
+    }
+  });
+
+  $("label-south").textContent = st.human_seat === "south" ? "South (You)" : "South (Bot)";
+  $("select-mode").value = st.human_seat === "south" ? "south" : "watch";
+  $("btn-reveal").classList.toggle("active", ui.revealHands);
+
+  // Opponent hands (N, W, E)
+  for (const seat of ["north", "west", "east"]) {
+    const container = $(`hand-${seat}`);
+    container.innerHTML = "";
+    container.classList.toggle("revealed", ui.revealHands);
+    const cards = st.hands[seat] || [];
+    for (const c of cards) {
+      container.appendChild(makeCardEl(c, ui.revealHands));
+    }
+  }
+
+  // South hand
+  renderSouthHand(st);
+
+  // Trick arena
+  const trickPlays = ui.displayTrick || st.current_trick;
+  const playMap = new Map(trickPlays.map((p) => [p.seat, p.card]));
+  for (const seat of SEATS) {
+    const slot = $(`slot-${seat}`);
+    slot.innerHTML = "";
+    slot.classList.toggle("winner-glow", Boolean(ui.displayWinner && ui.displayWinner === seat));
+    const card = playMap.get(seat);
+    if (card) {
+      slot.appendChild(makeCardEl(card, true));
+    }
+  }
+
+  // Action bar
+  renderActionBar(st);
+
+  // Banner (only overwrite if not mid-thinking)
+  if (!ui.busy) {
+    if (st.phase === "passing") {
+      if (st.human_seat === "south") {
+        setBanner(
+          `Pass 3 cards ${st.passing_direction} (${ui.selectedPass.size}/3 selected)`
+        );
+      } else {
+        setBanner(`Passing phase (${st.passing_direction}) — 4 bots`);
+      }
+    } else if (st.phase === "playing") {
+      if (ui.displayWinner) {
+        setBanner(`${SEAT_LABEL[ui.displayWinner]} takes the trick`);
+      } else if (st.expected_to_play === st.human_seat) {
+        setBanner("Your turn — choose a highlighted card");
+      } else {
+        setBanner(`${SEAT_LABEL[st.expected_to_play]} to play…`);
+      }
+    } else if (st.phase === "round_over") {
+      setBanner(`Round ${st.round_number} complete — review scores or deal next round`);
+    } else if (st.phase === "match_over") {
+      const w = st.match_winner ? SEAT_LABEL[st.match_winner] : "—";
+      setBanner(`Match complete — ${w} wins!`);
+    }
+  }
+
+  // Inspector panels
+  renderExplain(ui.lastExplain || st.last_bot_explain);
+  renderTracker(st);
+  renderScoreboard(st);
+  renderSummaryOverlay(st);
+}
+
+function renderSouthHand(st) {
+  const container = $("hand-south");
+  container.innerHTML = "";
+  const cards = st.hands.south || [];
+  const isHumanSouth = st.human_seat === "south";
+  const legalSet = new Set(
+    st.phase === "playing" && st.expected_to_play === "south" ? st.legal_moves : []
+  );
+  const receivedSet = new Set(st.pass_received || []);
+
+  for (const code of cards) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "card-btn";
+    btn.appendChild(makeCardEl(code, isHumanSouth || ui.revealHands));
+
+    if (receivedSet.has(code)) btn.classList.add("received");
+    if (ui.hintCards.has(code)) btn.classList.add("hinted");
+
+    if (st.phase === "passing" && isHumanSouth) {
+      btn.classList.add("pass-pick");
+      if (ui.selectedPass.has(code)) btn.classList.add("selected");
+      btn.addEventListener("click", () => togglePassCard(code));
+    } else if (st.phase === "playing" && isHumanSouth && !ui.displayTrick) {
+      if (legalSet.has(code) && !ui.busy) {
+        btn.classList.add("legal");
+        btn.addEventListener("click", () => onHumanPlay(code));
+      } else {
+        btn.classList.add("disabled");
+        btn.disabled = true;
+      }
+    } else {
+      btn.disabled = true;
+    }
+
+    container.appendChild(btn);
+  }
+}
+
+function renderActionBar(st) {
+  const bar = $("action-bar");
+  bar.innerHTML = "";
+
+  if (st.phase === "passing") {
+    if (st.human_seat === "south") {
+      const passBtn = document.createElement("button");
+      passBtn.type = "button";
+      passBtn.className = "btn primary";
+      passBtn.textContent = `Pass 3 Cards ${st.passing_direction}`;
+      passBtn.disabled = ui.selectedPass.size !== 3 || ui.busy;
+      passBtn.addEventListener("click", onSubmitPass);
+      bar.appendChild(passBtn);
+
+      const hintBtn = document.createElement("button");
+      hintBtn.type = "button";
+      hintBtn.className = "btn gold";
+      hintBtn.textContent = "AI Pass Hint";
+      hintBtn.disabled = ui.busy;
+      hintBtn.addEventListener("click", onPassHint);
+      bar.appendChild(hintBtn);
+    }
+
+    const autoBtn = document.createElement("button");
+    autoBtn.type = "button";
+    autoBtn.className = "btn";
+    autoBtn.textContent = "Auto Pass";
+    autoBtn.disabled = ui.busy;
+    autoBtn.addEventListener("click", onAutoPass);
+    bar.appendChild(autoBtn);
+  } else if (st.phase === "playing" && st.human_seat === null) {
+    const playPause = document.createElement("button");
+    playPause.type = "button";
+    playPause.className = "btn primary";
+    playPause.textContent = ui.watchPaused ? "Resume Bots" : "Pause Bots";
+    playPause.addEventListener("click", () => {
+      ui.watchPaused = !ui.watchPaused;
+      render();
+      if (!ui.watchPaused) pumpBots();
+    });
+    bar.appendChild(playPause);
+
+    const stepBtn = document.createElement("button");
+    stepBtn.type = "button";
+    stepBtn.className = "btn";
+    stepBtn.textContent = "Step 1 Move";
+    stepBtn.disabled = ui.busy;
+    stepBtn.addEventListener("click", async () => {
+      ui.watchPaused = true;
+      await stepSingleBot();
+    });
+    bar.appendChild(stepBtn);
+  } else if (st.phase === "round_over") {
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "btn primary";
+    nextBtn.textContent = "Score & Deal Next Round";
+    nextBtn.addEventListener("click", onFinishRound);
+    bar.appendChild(nextBtn);
+  } else if (st.phase === "match_over") {
+    const newBtn = document.createElement("button");
+    newBtn.type = "button";
+    newBtn.className = "btn primary";
+    newBtn.textContent = "Play Another Match";
+    newBtn.addEventListener("click", () => startNewMatch(null));
+    bar.appendChild(newBtn);
+  }
+}
+
+function renderExplain(exp) {
+  const meta = $("explain-meta");
+  const wrap = $("explain-candidates");
+  const statsBox = $("search-stats-box");
+  const statsGrid = $("search-stats-grid");
+
+  if (!exp) {
+    meta.innerHTML = "";
+    wrap.innerHTML =
+      '<div class="parts-line">Play a trick or click Hint / Evaluate to see candidate scores and search breakdowns.</div>';
+    statsBox.hidden = true;
+    return;
+  }
+
+  meta.innerHTML = `
+    <span class="stat-chip"><span>Seat</span>${SEAT_LABEL[exp.seat]}</span>
+    <span class="stat-chip"><span>AI</span>${exp.difficulty}</span>
+    <span class="stat-chip"><span>Style</span>${exp.style.replace("_", " ")}</span>
+    <span class="stat-chip"><span>Time</span>${exp.elapsed_ms} ms</span>
+    ${exp.chosen ? `<span class="stat-chip"><span>Pick</span>${formatCardText(exp.chosen)}</span>` : ""}
+  `;
+
+  if (!exp.candidates || exp.candidates.length === 0) {
+    wrap.innerHTML = '<div class="parts-line">No legal candidates for this seat right now.</div>';
+  } else {
+    const hasParts = exp.candidates.some((c) => c.parts);
+    const rows = exp.candidates
+      .map((c) => {
+        const chosenCls = c.card === exp.chosen ? "chosen-row" : "";
+        const delta = c.total_score - c.base_score;
+        const deltaStr = delta === 0 ? "0" : delta > 0 ? `+${delta}` : String(delta);
+        let partsCell = "";
+        if (hasParts && c.parts) {
+          const p = c.parts;
+          const items = [
+            p.feed && `feed ${p.feed}`,
+            p.self_capture && `self ${p.self_capture}`,
+            p.next_start && `next ${p.next_start}`,
+            p.next_probe && `probe ${p.next_probe}`,
+            p.qs_risk && `Q♠ ${p.qs_risk}`,
+            p.ctrl_hearts && `ctrl♥ ${p.ctrl_hearts}`,
+            p.ctrl_handoff && `handoff ${p.ctrl_handoff}`,
+            p.moon_relief && `moon ${p.moon_relief}`,
+            p.capped_delta && `cap ${p.capped_delta}`,
+          ].filter(Boolean);
+          partsCell = `<td class="parts-line">${items.join(" · ") || "—"}</td>`;
+        } else if (hasParts) {
+          partsCell = "<td>—</td>";
+        }
+        return `<tr class="${chosenCls}">
+          <td><strong>${formatCardText(c.card)}</strong></td>
+          <td>${c.base_score}</td>
+          ${hasParts ? `<td>${deltaStr}</td>` : ""}
+          <td><strong>${c.total_score}</strong></td>
+          ${partsCell}
+        </tr>`;
+      })
+      .join("");
+
+    wrap.innerHTML = `<table class="data-table">
+      <thead><tr>
+        <th>Card</th>
+        <th>Base</th>
+        ${hasParts ? "<th>Cont Δ</th>" : ""}
+        <th>Total</th>
+        ${hasParts ? "<th>Breakdown</th>" : ""}
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+  }
+
+  if (exp.stats) {
+    const s = exp.stats;
+    statsBox.hidden = false;
+    statsGrid.innerHTML = `
+      <span class="stat-chip"><span>Scanned</span>${s.scanned}</span>
+      <span class="stat-chip"><span>A/B/C</span>${s.scanned_phase_a}/${s.scanned_phase_b}/${s.scanned_phase_c}</span>
+      <span class="stat-chip"><span>Tier</span>${s.tier}</span>
+      <span class="stat-chip"><span>Leverage</span>${s.leverage_score}</span>
+      <span class="stat-chip"><span>Util</span>${s.utilization}%</span>
+      <span class="stat-chip"><span>D2 Samples</span>${s.depth2_samples}</span>
+      <span class="stat-chip"><span>Endgame DP</span>${s.endgame_dp_hits}</span>
+      <span class="stat-chip"><span>Next3 Hits</span>${s.next3_tiny_hits}</span>
+      <span class="stat-chip"><span>Nudges</span>${s.planner_nudge_hits}</span>
+    `;
+  } else {
+    statsBox.hidden = true;
+  }
+}
+
+function renderTracker(st) {
+  $("tracker-unseen").textContent = `${st.tracker.unseen_count} unseen`;
+  const rows = SEATS.map((seat) => {
+    const voids = st.tracker.voids[seat].map((v) => SUIT_GLYPH[v] || v).join(" ") || "—";
+    const b = st.tracker.beliefs[seat];
+    const qs = `${Math.round((b.qs_risk || 0) * 100)}%`;
+    const ml = `${Math.round((b.moon_likelihood || 0) * 100)}%`;
+    const ent = (b.entropy || 0).toFixed(2);
+    return `<tr>
+      <td><strong>${SEAT_LABEL[seat]}</strong></td>
+      <td>${voids}</td>
+      <td>${st.tracker.moon_states[seat]}</td>
+      <td>${qs}</td>
+      <td>${ml}</td>
+      <td>${ent}</td>
+    </tr>`;
+  }).join("");
+
+  $("tracker-table").innerHTML = `<table class="data-table">
+    <thead><tr><th>Seat</th><th>Voids</th><th>Moon</th><th>Q♠ Risk</th><th>Moon %</th><th>Ent</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+
+  const ltBox = $("last-trick-box");
+  if (!st.last_trick) {
+    ltBox.textContent = "No completed tricks yet this round.";
+  } else {
+    const plays = st.last_trick.plays
+      .map((p) => `${SEAT_LABEL[p.seat][0]}:${formatCardText(p.card)}`)
+      .join(" · ");
+    ltBox.innerHTML = `Winner: <strong>${SEAT_LABEL[st.last_trick.winner]}</strong> (+${st.last_trick.penalties} pts)<br>${plays}`;
+  }
+}
+
+function renderScoreboard(st) {
+  const hist = st.round_history || [];
+  const rows = hist
+    .map((r) => {
+      const m = r.moon_shooter ? ` 🌙 ${SEAT_LABEL[r.moon_shooter][0]}` : "";
+      return `<tr>
+        <td>R${r.round_number}${m}</td>
+        <td>+${r.deltas[0]} (${r.totals[0]})</td>
+        <td>+${r.deltas[1]} (${r.totals[1]})</td>
+        <td>+${r.deltas[2]} (${r.totals[2]})</td>
+        <td>+${r.deltas[3]} (${r.totals[3]})</td>
+      </tr>`;
+    })
+    .join("");
+
+  const cur = st.penalties_this_round;
+  const tot = st.standings;
+  $("scoreboard-table").innerHTML = `<table class="data-table">
+    <thead><tr><th>Round</th><th>North</th><th>East</th><th>South</th><th>West</th></tr></thead>
+    <tbody>
+      ${rows}
+      <tr class="chosen-row">
+        <td><strong>Now</strong></td>
+        <td>+${cur[0]} (<strong>${tot[0]}</strong>)</td>
+        <td>+${cur[1]} (<strong>${tot[1]}</strong>)</td>
+        <td>+${cur[2]} (<strong>${tot[2]}</strong>)</td>
+        <td>+${cur[3]} (<strong>${tot[3]}</strong>)</td>
+      </tr>
+    </tbody>
+  </table>`;
+}
+
+function renderSummaryOverlay(st) {
+  const overlay = $("summary-overlay");
+  if (
+    (st.phase !== "round_over" && st.phase !== "match_over") ||
+    ui.displayTrick ||
+    ui.summaryDismissedRound === st.round_number
+  ) {
+    overlay.hidden = true;
+    return;
+  }
+
+  overlay.hidden = false;
+  const title = $("summary-title");
+  const body = $("summary-body");
+  const nextBtn = $("btn-summary-next");
+
+  if (st.phase === "match_over") {
+    title.textContent = `Match Over — ${SEAT_LABEL[st.match_winner] || ""} Wins!`;
+    nextBtn.textContent = "New Match";
+  } else {
+    const moonIdx = st.penalties_this_round.findIndex((p) => p === 26);
+    title.textContent =
+      moonIdx >= 0
+        ? `Round ${st.round_number} — 🌙 ${SEAT_LABEL[SEATS[moonIdx]]} Shot the Moon!`
+        : `Round ${st.round_number} Complete`;
+    nextBtn.textContent = "Next Round";
+  }
+
+  const rows = SEATS.map(
+    (s, i) =>
+      `<tr><td><strong>${SEAT_LABEL[s]}</strong></td><td>+${st.penalties_this_round[i]}</td><td><strong>${st.standings[i]}</strong></td></tr>`
+  ).join("");
+  body.innerHTML = `<table class="data-table">
+    <thead><tr><th>Seat</th><th>Round</th><th>Total</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+// ── Game Actions ──────────────────────────────────────────────────────
+function togglePassCard(code) {
+  if (ui.selectedPass.has(code)) {
+    ui.selectedPass.delete(code);
+  } else if (ui.selectedPass.size < 3) {
+    ui.selectedPass.add(code);
+  }
+  render();
+}
+
+async function onPassHint() {
+  if (ui.busy) return;
+  try {
+    const cards = await rpc("suggest_pass", { seat: "south" });
+    ui.selectedPass = new Set(cards);
+    ui.hintCards = new Set(cards);
+    render();
+  } catch (e) {
+    setBanner(`Pass hint error: ${e.message}`);
+  }
+}
+
+async function onSubmitPass() {
+  if (ui.busy || ui.selectedPass.size !== 3) return;
+  ui.busy = true;
+  ui.hintCards.clear();
+  try {
+    ui.state = await rpc("submit_pass", { cards: Array.from(ui.selectedPass) });
+    ui.selectedPass.clear();
+  } catch (e) {
+    setBanner(`Pass error: ${e.message}`);
+  } finally {
+    ui.busy = false;
+  }
+  render();
+  pumpBots();
+}
+
+async function onAutoPass() {
+  if (ui.busy) return;
+  ui.busy = true;
+  ui.hintCards.clear();
+  ui.selectedPass.clear();
+  try {
+    ui.state = await rpc("auto_pass_all");
+  } catch (e) {
+    setBanner(`Auto-pass error: ${e.message}`);
+  } finally {
+    ui.busy = false;
+  }
+  render();
+  pumpBots();
+}
+
+async function onHumanPlay(code) {
+  if (ui.busy) return;
+  ui.busy = true;
+  ui.hintCards.clear();
+  try {
+    const res = await rpc("play_card", { card: code });
+    ui.state = res.state;
+    if (res.trick_completed && res.state.last_trick) {
+      await showCompletedTrick(res.state.last_trick);
+    }
+  } catch (e) {
+    setBanner(`Play error: ${e.message}`);
+  } finally {
+    ui.busy = false;
+  }
+  render();
+  pumpBots();
+}
+
+async function showCompletedTrick(lastTrick) {
+  ui.displayTrick = lastTrick.plays;
+  ui.displayWinner = lastTrick.winner;
+  render();
+  await sleep(Math.max(450, ui.botDelayMs + 250));
+  ui.displayTrick = null;
+  ui.displayWinner = null;
+}
+
+async function stepSingleBot() {
+  if (ui.busy || !ui.state || ui.state.phase !== "playing") return false;
+  const seat = ui.state.expected_to_play;
+  ui.busy = true;
+  setBanner(`${SEAT_LABEL[seat]} (${ui.state.seat_difficulties[seat]}) thinking…`, true);
+  try {
+    const res = await rpc("step_bot");
+    ui.state = res.state;
+    if (res.explain) ui.lastExplain = res.explain;
+    if (res.trick_completed && res.state.last_trick) {
+      await showCompletedTrick(res.state.last_trick);
+    }
+    return true;
+  } catch (e) {
+    setBanner(`Bot error: ${e.message}`);
+    return false;
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function pumpBots() {
+  const token = ++ui.loopToken;
+  while (token === ui.loopToken && ui.state) {
+    const st = ui.state;
+    if (st.phase === "passing") {
+      if (st.human_seat === null && !ui.watchPaused) {
+        await sleep(ui.botDelayMs);
+        if (token !== ui.loopToken) return;
+        await onAutoPass();
+        continue;
+      }
+      return;
+    }
+    if (st.phase !== "playing") return;
+    if (st.human_seat !== null && st.expected_to_play === st.human_seat) return;
+    if (st.human_seat === null && ui.watchPaused) return;
+
+    await sleep(ui.botDelayMs);
+    if (token !== ui.loopToken) return;
+    const ok = await stepSingleBot();
+    if (!ok) return;
+  }
+}
+
+async function onFinishRound() {
+  if (ui.busy) return;
+  ui.loopToken++;
+  ui.summaryDismissedRound = -1;
+  ui.selectedPass.clear();
+  ui.hintCards.clear();
+  ui.lastExplain = null;
+  if (ui.state && ui.state.phase === "match_over") {
+    await startNewMatch(null);
+    return;
+  }
+  ui.state = await rpc("finish_round");
+  render();
+  pumpBots();
+}
+
+async function startNewMatch(seed) {
+  ui.loopToken++;
+  ui.summaryDismissedRound = -1;
+  ui.selectedPass.clear();
+  ui.hintCards.clear();
+  ui.lastExplain = null;
+  ui.displayTrick = null;
+  ui.displayWinner = null;
+  const diff = $("global-difficulty").value;
+  ui.state = await rpc("new_match", { seed, difficulty: diff });
+  render();
+  pumpBots();
+}
+
+async function runEvaluate(seat, diffOverride) {
+  if (ui.busy || !ui.state) return;
+  if (ui.state.phase === "passing") {
+    if (seat === "south") await onPassHint();
+    return;
+  }
+  if (ui.state.phase !== "playing") return;
+  ui.busy = true;
+  setBanner(`Evaluating ${SEAT_LABEL[seat]}…`, true);
+  try {
+    const exp = await rpc("explain_seat", { seat, difficulty: diffOverride || null });
+    ui.lastExplain = exp;
+    ui.hintCards = exp.chosen ? new Set([exp.chosen]) : new Set();
+    switchTab("ai");
+  } catch (e) {
+    setBanner(`Explain error: ${e.message}`);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+function switchTab(name) {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    const active = btn.dataset.tab === name;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  document.querySelectorAll(".tab-pane").forEach((pane) => {
+    pane.classList.toggle("active", pane.id === `tab-${name}`);
+  });
+}
+
+function buildBackPicker() {
+  const picker = $("back-picker");
+  picker.innerHTML = "";
+  for (const item of CARD_BACKS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "back-thumb" + (ui.cardBack === item.id ? " active" : "");
+    btn.innerHTML = `<img src="./assets/${item.id}" alt="${item.label}" /><span>${item.label}</span>`;
+    btn.addEventListener("click", () => {
+      ui.cardBack = item.id;
+      localStorage.setItem("mdhearts.cardBack", item.id);
+      buildBackPicker();
+      render();
+    });
+    picker.appendChild(btn);
+  }
+}
+
+// ── Event Wiring ──────────────────────────────────────────────────────
+function wireEvents() {
+  $("global-difficulty").addEventListener("change", async (e) => {
+    ui.state = await rpc("set_difficulty", { difficulty: e.target.value });
+    render();
+  });
+
+  $("btn-new-match").addEventListener("click", () => startNewMatch(null));
+
+  $("btn-hint").addEventListener("click", () => {
+    const seat = ui.state?.human_seat || ui.state?.expected_to_play || "south";
+    const diff = $("eval-diff").value || $("global-difficulty").value;
+    $("eval-seat").value = seat;
+    runEvaluate(seat, diff);
+  });
+
+  $("btn-eval-now").addEventListener("click", () => {
+    runEvaluate($("eval-seat").value, $("eval-diff").value || null);
+  });
+
+  $("btn-reveal").addEventListener("click", () => {
+    ui.revealHands = !ui.revealHands;
+    render();
+  });
+
+  $("btn-toggle-inspector").addEventListener("click", () => {
+    const ws = $("workspace");
+    const collapsed = ws.classList.toggle("inspector-collapsed");
+    $("btn-toggle-inspector").classList.toggle("active", !collapsed);
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  $("btn-summary-next").addEventListener("click", onFinishRound);
+  $("btn-summary-inspect").addEventListener("click", () => {
+    if (ui.state) ui.summaryDismissedRound = ui.state.round_number;
+    render();
+  });
+
+  // Lab controls
+  $("btn-deal-seed").addEventListener("click", () => {
+    const raw = $("input-seed").value.trim();
+    if (!/^\d+$/.test(raw)) {
+      setBanner("Seed must be a non-negative integer");
+      return;
+    }
+    startNewMatch(raw);
+  });
+
+  $("btn-random-seed").addEventListener("click", () => startNewMatch(null));
+
+  $("btn-restart-round").addEventListener("click", async () => {
+    ui.loopToken++;
+    ui.selectedPass.clear();
+    ui.hintCards.clear();
+    ui.lastExplain = null;
+    ui.state = await rpc("restart_round");
+    render();
+    pumpBots();
+  });
+
+  $("select-mode").addEventListener("change", async (e) => {
+    ui.loopToken++;
+    ui.watchPaused = false;
+    const seat = e.target.value === "watch" ? null : "south";
+    if (seat === null) ui.revealHands = true;
+    ui.state = await rpc("set_human_seat", { seat });
+    render();
+    pumpBots();
+  });
+
+  $("think-limit").addEventListener("change", async (e) => {
+    const ms = Math.max(0, Number.parseInt(e.target.value, 10) || 0);
+    ui.state = await rpc("set_think_limit_ms", { ms });
+    render();
+  });
+
+  $("bot-delay").addEventListener("input", (e) => {
+    ui.botDelayMs = Number.parseInt(e.target.value, 10) || 420;
+    $("bot-delay-label").textContent = `${ui.botDelayMs} ms`;
+  });
+
+  document.querySelectorAll(".seat-diff-select").forEach((sel) => {
+    sel.addEventListener("change", async (e) => {
+      ui.state = await rpc("set_seat_difficulty", {
+        seat: e.target.dataset.seat,
+        difficulty: e.target.value,
+      });
+      render();
+    });
+  });
+
+  $("btn-export-snap").addEventListener("click", async () => {
+    $("snapshot-json").value = await rpc("export_snapshot");
+  });
+
+  $("btn-copy-snap").addEventListener("click", async () => {
+    const box = $("snapshot-json");
+    if (!box.value.trim()) box.value = await rpc("export_snapshot");
+    try {
+      await navigator.clipboard.writeText(box.value);
+      setBanner("Snapshot JSON copied to clipboard");
+    } catch {
+      box.select();
+    }
+  });
+
+  $("btn-import-snap").addEventListener("click", async () => {
+    const raw = $("snapshot-json").value.trim();
+    if (!raw) return;
+    try {
+      ui.loopToken++;
+      ui.selectedPass.clear();
+      ui.hintCards.clear();
+      ui.lastExplain = null;
+      ui.state = await rpc("import_snapshot", { json: raw });
+      render();
+      pumpBots();
+    } catch (e) {
+      setBanner(`Import failed: ${e.message}`);
+    }
+  });
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────
+async function boot() {
+  buildBackPicker();
+  wireEvents();
+  try {
+    ui.state = await rpc("init", { difficulty: "normal" });
+    const weights = await rpc("weights_info");
+    $("weights-pre").textContent = `Normal:\n${weights.normal}\n\nHard:\n${weights.hard}`;
+    render();
+    pumpBots();
+  } catch (e) {
+    setBanner(`Failed to initialize WASM engine: ${e.message}`);
+  }
+}
+
+boot();

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MDHearts — Rust &amp; WebAssembly Hearts with 4-Tier AI</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand">
+        <span class="brand-heart" aria-hidden="true">♥</span>
+        <span>MDHearts</span>
+      </div>
+      <div class="pill-row">
+        <span class="meta-pill" id="pill-round">Round 1</span>
+        <span class="meta-pill" id="pill-pass">Pass: Left</span>
+        <span class="meta-pill" id="pill-hearts">Hearts Unbroken</span>
+        <span class="meta-pill" id="pill-seed">Seed —</span>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <select class="select" id="global-difficulty" aria-label="AI Difficulty" title="AI Difficulty for all bots">
+        <option value="easy">Easy (Legacy)</option>
+        <option value="normal" selected>Normal (Heuristic)</option>
+        <option value="hard">Hard (FutureHard)</option>
+        <option value="search">Search (Lookahead + DP)</option>
+      </select>
+      <button class="btn primary" id="btn-new-match" type="button">New Match</button>
+      <button class="btn gold" id="btn-hint" type="button" title="Ask the AI to evaluate your hand">Hint</button>
+      <button class="btn" id="btn-reveal" type="button" title="Reveal all 4 hands">Reveal</button>
+      <button class="btn active" id="btn-toggle-inspector" type="button" title="Toggle AI Inspector &amp; Lab">Inspector</button>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace">
+    <section class="table-stage" aria-label="Hearts Table">
+      <!-- North -->
+      <div class="seat-north">
+        <div class="seat-badge" id="badge-north">
+          <div class="seat-title-row">
+            <span>North</span>
+            <span class="diff-tag" id="diff-north">normal</span>
+          </div>
+          <div class="seat-score">Rd <strong id="rd-north">0</strong> · Tot <strong id="tot-north">0</strong></div>
+          <div class="seat-flags" id="flags-north"></div>
+        </div>
+        <div class="opp-fan" id="hand-north" aria-label="North hand"></div>
+      </div>
+
+      <!-- West | Center Trick | East -->
+      <div class="middle-band">
+        <div class="seat-side">
+          <div class="seat-badge" id="badge-west">
+            <div class="seat-title-row">
+              <span>West</span>
+              <span class="diff-tag" id="diff-west">normal</span>
+            </div>
+            <div class="seat-score">Rd <strong id="rd-west">0</strong> · Tot <strong id="tot-west">0</strong></div>
+            <div class="seat-flags" id="flags-west"></div>
+          </div>
+          <div class="opp-fan side-fan" id="hand-west" aria-label="West hand"></div>
+        </div>
+
+        <div class="trick-arena">
+          <div class="trick-grid" id="trick-grid" aria-label="Current trick">
+            <div class="trick-slot" data-seat="north" id="slot-north"></div>
+            <div class="trick-slot" data-seat="west" id="slot-west"></div>
+            <div class="trick-slot" data-seat="east" id="slot-east"></div>
+            <div class="trick-slot" data-seat="south" id="slot-south"></div>
+          </div>
+          <div class="status-banner" id="status-banner" role="status" aria-live="polite">
+            Loading Rust/WASM engine…
+          </div>
+        </div>
+
+        <div class="seat-side">
+          <div class="seat-badge" id="badge-east">
+            <div class="seat-title-row">
+              <span>East</span>
+              <span class="diff-tag" id="diff-east">normal</span>
+            </div>
+            <div class="seat-score">Rd <strong id="rd-east">0</strong> · Tot <strong id="tot-east">0</strong></div>
+            <div class="seat-flags" id="flags-east"></div>
+          </div>
+          <div class="opp-fan side-fan" id="hand-east" aria-label="East hand"></div>
+        </div>
+      </div>
+
+      <!-- Contextual Action Bar -->
+      <div class="action-bar" id="action-bar"></div>
+
+      <!-- South (Human or Bot in Watch Mode) -->
+      <div class="seat-south">
+        <div class="human-hand" id="hand-south" aria-label="Your hand"></div>
+        <div class="seat-badge" id="badge-south">
+          <div class="seat-title-row">
+            <span id="label-south">South (You)</span>
+            <span class="diff-tag" id="diff-south">human</span>
+          </div>
+          <div class="seat-score">Rd <strong id="rd-south">0</strong> · Tot <strong id="tot-south">0</strong></div>
+          <div class="seat-flags" id="flags-south"></div>
+        </div>
+      </div>
+
+      <!-- Round / Match Summary Modal -->
+      <div class="overlay" id="summary-overlay" hidden>
+        <div class="modal">
+          <h2 id="summary-title">Round Complete</h2>
+          <div id="summary-body"></div>
+          <div class="form-row">
+            <button class="btn" id="btn-summary-inspect" type="button">Inspect Board</button>
+            <button class="btn primary" id="btn-summary-next" type="button">Next Round</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AI Inspector & Match Lab -->
+    <aside class="inspector" id="inspector" aria-label="AI Inspector and Match Lab">
+      <nav class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="ai" role="tab" aria-selected="true" type="button">AI Brain</button>
+        <button class="tab-btn" data-tab="tracker" role="tab" aria-selected="false" type="button">Tracker</button>
+        <button class="tab-btn" data-tab="scores" role="tab" aria-selected="false" type="button">Scores</button>
+        <button class="tab-btn" data-tab="lab" role="tab" aria-selected="false" type="button">Lab</button>
+      </nav>
+
+      <!-- Tab 1: AI Brain -->
+      <div class="tab-pane active" id="tab-ai">
+        <div class="card-box">
+          <h3>
+            <span>Move Evaluator</span>
+            <button class="btn" id="btn-eval-now" type="button">Evaluate</button>
+          </h3>
+          <div class="form-row">
+            <select class="select" id="eval-seat" aria-label="Seat to evaluate">
+              <option value="south">South</option>
+              <option value="west">West</option>
+              <option value="north">North</option>
+              <option value="east">East</option>
+            </select>
+            <select class="select" id="eval-diff" aria-label="Difficulty override">
+              <option value="">Seat default</option>
+              <option value="easy">Easy</option>
+              <option value="normal">Normal</option>
+              <option value="hard">Hard</option>
+              <option value="search">Search</option>
+            </select>
+          </div>
+          <div id="explain-meta" class="stat-grid"></div>
+        </div>
+
+        <div class="card-box">
+          <h3><span>Candidate Scores</span></h3>
+          <div class="data-table-wrap" id="explain-candidates">
+            <div class="parts-line">Play a trick or click Hint / Evaluate to see candidate scores and search breakdowns.</div>
+          </div>
+        </div>
+
+        <div class="card-box" id="search-stats-box" hidden>
+          <h3><span>Hard / Search Telemetry</span></h3>
+          <div class="stat-grid" id="search-stats-grid"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Tracker & Beliefs -->
+      <div class="tab-pane" id="tab-tracker">
+        <div class="card-box">
+          <h3>
+            <span>Unseen &amp; Belief State</span>
+            <span id="tracker-unseen" class="stat-chip">52 unseen</span>
+          </h3>
+          <div class="data-table-wrap" id="tracker-table"></div>
+        </div>
+
+        <div class="card-box">
+          <h3><span>Last Completed Trick</span></h3>
+          <div id="last-trick-box" class="parts-line">No completed tricks yet this round.</div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Scoreboard -->
+      <div class="tab-pane" id="tab-scores">
+        <div class="card-box">
+          <h3><span>Match Standings (to 100)</span></h3>
+          <div class="data-table-wrap" id="scoreboard-table"></div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Match Lab & Config -->
+      <div class="tab-pane" id="tab-lab">
+        <div class="card-box">
+          <h3><span>Seed &amp; Replay</span></h3>
+          <div class="form-row">
+            <input class="input" id="input-seed" type="text" inputmode="numeric" placeholder="Seed (u64)" aria-label="Match seed" style="flex:1" />
+            <button class="btn primary" id="btn-deal-seed" type="button">Deal Seed</button>
+          </div>
+          <div class="form-row">
+            <button class="btn" id="btn-restart-round" type="button">Restart Round</button>
+            <button class="btn" id="btn-random-seed" type="button">Random Match</button>
+          </div>
+        </div>
+
+        <div class="card-box">
+          <h3><span>Mode &amp; Per-Seat AI</span></h3>
+          <div class="form-row">
+            <label for="select-mode">Control</label>
+            <select class="select" id="select-mode">
+              <option value="south" selected>Play as South</option>
+              <option value="watch">Watch 4 Bots (Spectator)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="think-limit">Think limit (ms)</label>
+            <input class="input" id="think-limit" type="number" min="0" max="10000" step="100" value="1500" style="width:90px" />
+          </div>
+          <div class="form-row">
+            <label for="bot-delay">Bot pace (ms)</label>
+            <input class="input" id="bot-delay" type="range" min="80" max="1200" step="40" value="420" />
+            <span id="bot-delay-label" class="meta-pill">420 ms</span>
+          </div>
+          <div class="seat-diff-grid">
+            <div class="seat-diff-item">
+              <label for="seat-diff-north">North</label>
+              <select class="select seat-diff-select" data-seat="north" id="seat-diff-north">
+                <option value="easy">Easy</option>
+                <option value="normal" selected>Normal</option>
+                <option value="hard">Hard</option>
+                <option value="search">Search</option>
+              </select>
+            </div>
+            <div class="seat-diff-item">
+              <label for="seat-diff-east">East</label>
+              <select class="select seat-diff-select" data-seat="east" id="seat-diff-east">
+                <option value="easy">Easy</option>
+                <option value="normal" selected>Normal</option>
+                <option value="hard">Hard</option>
+                <option value="search">Search</option>
+              </select>
+            </div>
+            <div class="seat-diff-item">
+              <label for="seat-diff-south">South</label>
+              <select class="select seat-diff-select" data-seat="south" id="seat-diff-south">
+                <option value="easy">Easy</option>
+                <option value="normal" selected>Normal</option>
+                <option value="hard">Hard</option>
+                <option value="search">Search</option>
+              </select>
+            </div>
+            <div class="seat-diff-item">
+              <label for="seat-diff-west">West</label>
+              <select class="select seat-diff-select" data-seat="west" id="seat-diff-west">
+                <option value="easy">Easy</option>
+                <option value="normal" selected>Normal</option>
+                <option value="hard">Hard</option>
+                <option value="search">Search</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-box">
+          <h3><span>Card Back</span></h3>
+          <div class="back-picker" id="back-picker"></div>
+        </div>
+
+        <div class="card-box">
+          <h3><span>Snapshot JSON (CLI Compatible)</span></h3>
+          <div class="form-row">
+            <button class="btn" id="btn-export-snap" type="button">Export</button>
+            <button class="btn" id="btn-copy-snap" type="button">Copy</button>
+            <button class="btn primary" id="btn-import-snap" type="button">Import</button>
+          </div>
+          <textarea class="textarea" id="snapshot-json" placeholder="Click Export to capture full MatchSnapshot JSON, or paste one from mdhearts --export-snapshot and click Import."></textarea>
+        </div>
+
+        <div class="card-box">
+          <h3><span>Engine Weights</span></h3>
+          <pre class="weights-pre" id="weights-pre">Loading…</pre>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+  <script defer src="/almanac-back.js"></script>
+</body>
+</html>

@@ -14,7 +14,7 @@ use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::round::{PlayOutcome, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use std::collections::HashMap;
-use std::time::Instant;
+use web_time::Instant;
 
 // ============================================================================
 // Transposition Table

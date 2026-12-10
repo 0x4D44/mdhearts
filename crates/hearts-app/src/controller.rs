@@ -13,7 +13,8 @@ use hearts_core::model::rank::Rank;
 use hearts_core::model::round::{PlayError, PlayOutcome, RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 #[cfg(windows)]
@@ -1060,6 +1061,26 @@ impl GameController {
             .reset_for_round(self.match_state.round());
         crate::telemetry::hard::reset();
         None
+    }
+
+    pub fn match_state(&self) -> &MatchState {
+        &self.match_state
+    }
+
+    pub fn unseen_tracker(&self) -> &UnseenTracker {
+        &self.unseen_tracker
+    }
+
+    pub fn is_round_ready_for_scoring(&self) -> bool {
+        self.match_state.is_round_ready_for_scoring()
+    }
+
+    pub fn hearts_broken(&self) -> bool {
+        self.match_state.round().hearts_broken()
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.match_state.seed()
     }
 }
 #[cfg(test)]

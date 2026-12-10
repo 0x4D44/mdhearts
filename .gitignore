@@ -9,3 +9,5 @@ venv/
 env/
 *.tmp
 *.log
+web/pkg/
+web/dist/

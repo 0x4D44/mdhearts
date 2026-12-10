@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use web_time::Instant;
 
 // Stage 3 scaffold: Hard planner with configurable branch limit and (future) depth/time caps.
 // For now, it orders by heuristic and considers the top N branches.
@@ -1421,9 +1421,9 @@ impl PlayPlannerHard {
                     .wrapping_add(card_val)
             } else {
                 // Use system time for non-deterministic
-                use std::time::SystemTime;
+                use web_time::{SystemTime, UNIX_EPOCH};
                 SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                    .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64
             };

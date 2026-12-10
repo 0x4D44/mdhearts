@@ -24,7 +24,7 @@ use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use web_time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotDifficulty {
@@ -151,7 +151,7 @@ impl<'a> BotContext<'a> {
     }
 }
 
-pub(crate) fn determine_style(ctx: &BotContext<'_>) -> BotStyle {
+pub fn determine_style(ctx: &BotContext<'_>) -> BotStyle {
     let snapshot = snapshot_scores(ctx.scores);
     let my_score = ctx.scores.score(ctx.seat);
     let hand = ctx.hand();

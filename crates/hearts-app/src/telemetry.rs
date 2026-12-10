@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 static HARD_SINK: OnceLock<TelemetrySink> = OnceLock::new();
 static DECISION_COUNTER: AtomicU64 = AtomicU64::new(1);

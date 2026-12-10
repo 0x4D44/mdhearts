@@ -1270,7 +1270,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                         break;
                     }
                 }
-                let t0 = std::time::Instant::now();
+                let t0 = web_time::Instant::now();
                 let _ = controller.explain_candidates_for(seat);
                 let dt = t0.elapsed();
                 samples.push(dt.as_micros());
