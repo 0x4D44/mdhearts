@@ -298,7 +298,7 @@ textarea {
   height: var(--card-mini-h);
   margin-left: -26px;
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
-  border-radius: 5px;
+  border-radius: 3px;
 }
 
 .opp-fan .card-el:first-child {
@@ -486,11 +486,10 @@ textarea {
 .card-el {
   width: var(--card-w);
   height: var(--card-h);
-  border-radius: 7px;
-  background-color: #fff;
+  border-radius: 5px;
+  background-color: transparent;
   background-repeat: no-repeat;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.45);
-  border: 1px solid rgba(0, 0, 0, 0.25);
   display: block;
 }
 
@@ -500,7 +499,7 @@ textarea {
 }
 
 .card-el.back {
-  background-size: cover;
+  background-size: 100% 100%;
   background-position: center;
 }
 
@@ -807,8 +806,13 @@ textarea {
     margin-left: -22px;
   }
 
+  .card-el {
+    border-radius: 4px;
+  }
+
   .opp-fan .card-el {
     margin-left: -20px;
+    border-radius: 2px;
   }
 
   .opp-fan.side-fan .card-el {
