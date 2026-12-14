@@ -163,11 +163,9 @@ pub fn determine_style(ctx: &BotContext<'_>) -> BotStyle {
         .map(|seat| totals[seat.index()])
         .sum();
 
-    // Persisted moon attempt (only valid if no opponent has taken penalties)
-    if others_penalties == 0 && ctx.tracker.moon_state(ctx.seat) == MoonState::Committed {
-        return BotStyle::AggressiveMoon;
-    }
-
+    // Strictly evaluate moon attempt from our own private hand + public penalties.
+    // NEVER blindly trust `tracker.moon_state(ctx.seat)` (which is public opponent inference),
+    // otherwise an accidental Q♠ capture or clean tricks can hijack a garbage hand into AggressiveMoon.
     if others_penalties == 0 && should_try_shoot_moon(ctx, my_score, &snapshot) {
         return BotStyle::AggressiveMoon;
     }
@@ -210,10 +208,39 @@ fn evaluate_moon_hand(ctx: &BotContext<'_>) -> (usize, usize, bool) {
         suit_cards.sort_by_key(|a| std::cmp::Reverse(a.value()));
         let suit_len = suit_cards.len();
 
-        let has_ace = suit_cards.contains(&Rank::Ace);
-        let has_king = suit_cards.contains(&Rank::King);
-        let has_queen = suit_cards.contains(&Rank::Queen);
-        let long_running = suit_len >= 6 && has_ace && (has_king || has_queen);
+        let live_ranks: Vec<Rank> = Rank::ORDERED
+            .iter()
+            .copied()
+            .rev()
+            .filter(|&r| {
+                let c = Card::new(r, suit);
+                hand.contains(c) || ctx.tracker.is_unseen(c)
+            })
+            .collect();
+        // Ensure descending order (Rank::ORDERED is ascending 2..=A, so .rev() is A..=2).
+        debug_assert!(live_ranks.windows(2).all(|w| w[0].value() > w[1].value()));
+        let top3_gaps = live_ranks
+            .iter()
+            .take(3)
+            .filter(|&&r| !hand.contains(Card::new(r, suit)))
+            .count();
+        let top4_gaps = live_ranks
+            .iter()
+            .take(4)
+            .filter(|&&r| !hand.contains(Card::new(r, suit)))
+            .count();
+        let top5_gaps = live_ranks
+            .iter()
+            .take(5)
+            .filter(|&&r| !hand.contains(Card::new(r, suit)))
+            .count();
+
+        // Genuine running control in a long suit:
+        // - Top 3 live cards solid (e.g. A-K-Q-x-x-x) with length >= 6, OR
+        // - At most 1 gap among top 4 live cards with length >= 7 (or at most 1 gap in top 5 with length >= 6).
+        // Prevents A-K-5-4-3-2 (missing Q, J, 10) from falsely marking 2..=5 as winners.
+        let long_running = suit_len >= 6
+            && (top3_gaps == 0 || (top4_gaps <= 1 && (top5_gaps <= 1 || suit_len >= 7)));
 
         for &rank in &suit_cards {
             let higher_out = Rank::ORDERED
@@ -300,8 +327,9 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
 }
 
 /// Returns `Some(shooter)` if an opponent is actively threatening to shoot the moon:
-/// they have taken >= 8 penalty points (or are `MoonState::Committed`) while NO other
-/// seat has taken any penalty points yet this round.
+/// they are the sole penalty taker with >= 5 pts (or >= 4 pts with >= 2 tricks won),
+/// or are publicly `MoonState::Committed`, while NO other seat has taken any penalty points.
+/// Never panics on `MoonState::Considering` with 0 penalties (e.g. Trick 1 A♣).
 pub fn opponent_moon_threat(ctx: &BotContext<'_>) -> Option<PlayerPosition> {
     let totals = ctx.round.penalty_totals();
     let mut sole_taker: Option<PlayerPosition> = None;
@@ -323,13 +351,25 @@ pub fn opponent_moon_threat(ctx: &BotContext<'_>) -> Option<PlayerPosition> {
         if seat == ctx.seat {
             return None;
         }
-        if totals[seat.index()] >= 8 || ctx.tracker.moon_state(seat) == MoonState::Committed {
+        let pts = totals[seat.index()];
+        if pts >= 5 || ctx.tracker.moon_state(seat) == MoonState::Committed {
             return Some(seat);
+        }
+        if pts >= 4 {
+            let tricks_won = ctx
+                .round
+                .trick_history()
+                .iter()
+                .filter(|t| t.winner() == Some(seat))
+                .count();
+            if tricks_won >= 2 {
+                return Some(seat);
+            }
         }
         return None;
     }
 
-    // 0 penalties taken so far: respect explicit Committed state on an opponent
+    // 0 penalties taken so far: respect explicit Committed state on an opponent, never Considering.
     PlayerPosition::LOOP
         .iter()
         .copied()
@@ -462,7 +502,9 @@ mod tests {
     }
 
     #[test]
-    fn style_forced_by_committed_moon_state() {
+    fn garbage_hand_not_forced_into_moon_by_committed_tracker_state() {
+        // Even if public tracker marks a seat Committed (e.g., accidental Q♠ capture),
+        // determine_style MUST verify the private hand and NEVER hijack a weak hand into AggressiveMoon.
         let seat = PlayerPosition::South;
         let hand = vec![
             Card::new(Rank::Two, Suit::Clubs),
@@ -491,7 +533,115 @@ mod tests {
             &tracker,
             BotDifficulty::NormalHeuristic,
         );
-        assert_eq!(determine_style(&ctx), BotStyle::AggressiveMoon);
+        assert_eq!(determine_style(&ctx), BotStyle::Cautious);
+    }
+
+    #[test]
+    fn evaluate_moon_hand_rejects_ak5432_false_positive() {
+        // A-K-5-4-3-2 of Clubs + A-K-5-4-3-2 of Hearts + 2♠ is NOT a moon hand (many losers!).
+        let seat = PlayerPosition::South;
+        let hand = vec![
+            Card::new(Rank::Ace, Suit::Clubs),
+            Card::new(Rank::King, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Four, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Clubs),
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Five, Suit::Hearts),
+            Card::new(Rank::Four, Suit::Hearts),
+            Card::new(Rank::Three, Suit::Hearts),
+            Card::new(Rank::Two, Suit::Hearts),
+            Card::new(Rank::Two, Suit::Spades),
+        ];
+        let round = build_round(seat, &hand);
+        let scores = build_scores([20, 20, 20, 20]);
+        let tracker = make_tracker(&round);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            scores,
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let (winners, losers, _) = evaluate_moon_hand(&ctx);
+        assert_eq!(winners, 4, "only A/K clubs and A/K hearts are winners");
+        assert_eq!(losers, 9, "5-4-3-2 in both suits + 2♠ are losers");
+        assert_eq!(determine_style(&ctx), BotStyle::Cautious);
+    }
+
+    #[test]
+    fn opponent_moon_threat_early_reaction_and_no_panic_on_considering() {
+        use hearts_core::model::trick::Trick;
+        // Trick 1: West wins 5 hearts (sole penalty taker >= 5) -> immediate moon threat!
+        let mut t1 = Trick::new(PlayerPosition::West);
+        t1.play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        t1.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts))
+            .unwrap();
+        t1.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts))
+            .unwrap();
+        t1.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts))
+            .unwrap();
+        let mut t2 = Trick::new(PlayerPosition::West);
+        t2.play(PlayerPosition::West, Card::new(Rank::King, Suit::Hearts))
+            .unwrap();
+        t2.play(PlayerPosition::North, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+        t2.play(PlayerPosition::East, Card::new(Rank::Six, Suit::Clubs))
+            .unwrap();
+        t2.play(PlayerPosition::South, Card::new(Rank::Seven, Suit::Clubs))
+            .unwrap();
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Eight, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Nine, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Ten, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Jack, Suit::Clubs)]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands.clone(),
+            PlayerPosition::West,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            Trick::new(PlayerPosition::West),
+            vec![t1, t2],
+            true,
+        );
+        let tracker = make_tracker(&round);
+        let scores = build_scores([10, 10, 10, 10]);
+        let ctx = BotContext::new(
+            PlayerPosition::South,
+            &round,
+            scores,
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        assert_eq!(opponent_moon_threat(&ctx), Some(PlayerPosition::West));
+
+        // 0 penalties + MoonState::Considering (e.g. clean A♣ win) must NOT trigger moon threat!
+        let round_clean = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::West,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            Trick::new(PlayerPosition::West),
+            vec![],
+            false,
+        );
+        let mut tracker_clean = make_tracker(&round_clean);
+        tracker_clean.set_moon_state(PlayerPosition::West, MoonState::Considering);
+        let ctx_clean = BotContext::new(
+            PlayerPosition::South,
+            &round_clean,
+            scores,
+            PassingDirection::Hold,
+            &tracker_clean,
+            BotDifficulty::NormalHeuristic,
+        );
+        assert_eq!(opponent_moon_threat(&ctx_clean), None);
     }
 
     #[test]

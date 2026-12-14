@@ -75,7 +75,8 @@ fn endgame_feed_cap_does_not_break_choice() {
         &[(PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs))],
         true,
     );
-    let scores = build_scores([40, 95, 45, 60]);
+    // South (our seat) leads at 40 and East is near 100 (95): bust East to win!
+    let scores = build_scores([45, 95, 40, 60]);
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
     let ctx = BotContext::new(

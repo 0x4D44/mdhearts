@@ -40,63 +40,88 @@ fn prepare_for_play(mut controller: GameController, seat: PlayerPosition) -> Gam
 
 #[test]
 fn dataset_records_adviser_bias_toggle() {
-    unsafe {
-        std::env::remove_var("MDH_HARD_ADVISER_PLAY");
-        std::env::remove_var("MDH_ADVISER_PLAY_PATH");
-        std::env::remove_var("MDH_SEARCH_MIX_HINT");
-    }
-
     let seed = 1234;
     let seat = PlayerPosition::West;
-    let controller = prepare_for_play(build_controller(seed), seat);
-    assert_eq!(controller.bot_difficulty(), BotDifficulty::FutureHard);
-    let legal = controller.legal_moves(seat);
-    assert!(!legal.is_empty(), "expected legal moves for target seat");
-    {
-        let ctx = controller.bot_context(seat);
-        assert!(
-            !PlayPlannerHard::explain_candidates_verbose_parts(&legal, &ctx).is_empty(),
-            "expected hard planner to return candidates"
-        );
-    }
-    let baseline = collect_play_sample(&controller, seat, seed).expect("baseline sample");
-    assert!(
-        baseline
-            .candidates
-            .iter()
-            .all(|candidate| candidate.adviser_bias == 0),
-        "baseline candidates should not include adviser bias when disabled"
-    );
 
+    if let Ok(mode) = std::env::var("MDH_ADVISER_TEST_CHILD") {
+        let controller = prepare_for_play(build_controller(seed), seat);
+        assert_eq!(controller.bot_difficulty(), BotDifficulty::FutureHard);
+        let legal = controller.legal_moves(seat);
+        assert!(!legal.is_empty(), "expected legal moves for target seat");
+        {
+            let ctx = controller.bot_context(seat);
+            assert!(
+                !PlayPlannerHard::explain_candidates_verbose_parts(&legal, &ctx).is_empty(),
+                "expected hard planner to return candidates"
+            );
+        }
+        let sample = collect_play_sample(&controller, seat, seed).expect("play sample");
+        if mode == "disabled" {
+            assert!(
+                sample
+                    .candidates
+                    .iter()
+                    .all(|candidate| candidate.adviser_bias == 0),
+                "baseline candidates should not include adviser bias when disabled"
+            );
+        } else {
+            let four_clubs = Card::new(Rank::Four, Suit::Clubs).to_string();
+            let five_clubs = Card::new(Rank::Five, Suit::Clubs).to_string();
+            assert!(
+                sample
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.card == four_clubs && candidate.adviser_bias == 5000),
+                "expected 4C candidate to reflect configured adviser bias"
+            );
+            assert!(
+                sample
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.card == five_clubs && candidate.adviser_bias == 2500),
+                "expected 5C candidate to reflect configured adviser bias"
+            );
+        }
+        return;
+    }
+
+    // Because `MDH_HARD_ADVISER_PLAY` is cached in a OnceLock, exercise disabled and enabled
+    // modes in clean child processes so each observes its own OnceLock initialization.
+    let exe = std::env::current_exe().expect("current test executable");
     let bias_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/adviser_play_bias.json");
-    unsafe {
-        std::env::set_var("MDH_HARD_ADVISER_PLAY", "1");
-        std::env::set_var("MDH_ADVISER_PLAY_PATH", &bias_path);
-    }
 
-    let controller = prepare_for_play(build_controller(seed), seat);
-    let biased = collect_play_sample(&controller, seat, seed).expect("biased sample");
-    let four_clubs = Card::new(Rank::Four, Suit::Clubs).to_string();
-    let five_clubs = Card::new(Rank::Five, Suit::Clubs).to_string();
+    let disabled_status = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "dataset_records_adviser_bias_toggle",
+            "--nocapture",
+        ])
+        .env("MDH_ADVISER_TEST_CHILD", "disabled")
+        .env_remove("MDH_HARD_ADVISER_PLAY")
+        .env_remove("MDH_ADVISER_PLAY_PATH")
+        .env_remove("MDH_SEARCH_MIX_HINT")
+        .status()
+        .expect("spawn disabled child");
     assert!(
-        biased
-            .candidates
-            .iter()
-            .any(|candidate| candidate.card == four_clubs && candidate.adviser_bias == 5000),
-        "expected 4C candidate to reflect configured adviser bias"
-    );
-    assert!(
-        biased
-            .candidates
-            .iter()
-            .any(|candidate| candidate.card == five_clubs && candidate.adviser_bias == 2500),
-        "expected 5C candidate to reflect configured adviser bias"
+        disabled_status.success(),
+        "disabled adviser bias child failed"
     );
 
-    unsafe {
-        std::env::remove_var("MDH_HARD_ADVISER_PLAY");
-        std::env::remove_var("MDH_ADVISER_PLAY_PATH");
-        std::env::remove_var("MDH_SEARCH_MIX_HINT");
-    }
+    let enabled_status = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "dataset_records_adviser_bias_toggle",
+            "--nocapture",
+        ])
+        .env("MDH_ADVISER_TEST_CHILD", "enabled")
+        .env("MDH_HARD_ADVISER_PLAY", "1")
+        .env("MDH_ADVISER_PLAY_PATH", &bias_path)
+        .env_remove("MDH_SEARCH_MIX_HINT")
+        .status()
+        .expect("spawn enabled child");
+    assert!(
+        enabled_status.success(),
+        "enabled adviser bias child failed"
+    );
 }

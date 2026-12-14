@@ -48,11 +48,15 @@ fn play_adviser() -> &'static PhaseAdviser {
     PLAY_ADVISER.get_or_init(load_play_adviser)
 }
 
+static PLAY_ENABLED: OnceLock<bool> = OnceLock::new();
+
 fn play_enabled() -> bool {
-    matches!(
-        std::env::var("MDH_HARD_ADVISER_PLAY"),
-        Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
-    )
+    *PLAY_ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("MDH_HARD_ADVISER_PLAY"),
+            Ok(value) if matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")
+        )
+    })
 }
 
 pub fn play_bias(card: Card, ctx: &BotContext<'_>) -> i32 {

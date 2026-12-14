@@ -74,7 +74,8 @@ fn hard_increases_margin_for_leader_feed_qs() {
         hands,
         &[(PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs))],
     );
-    let scores = build_scores([10, 95, 20, 30]); // East is scoreboard leader (max score in Hearts rules)
+    // South (our seat) leads in 1st place (10) and East is at 95 (near 100): bust East to win!
+    let scores = build_scores([20, 95, 10, 30]);
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
     let ctx_normal = BotContext::new(

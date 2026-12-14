@@ -76,7 +76,9 @@ fn endgame_feed_cap_golden_qs_to_leader() {
         &[(PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs))],
         true,
     );
-    let scores = build_scores([40, 95, 45, 60]); // East is scoreboard leader near 100
+    // South (our seat) is in 1st place (40) and East is near 100 (95):
+    // feeding Q♠ busts East >= 100 to win the match without kingmaking!
+    let scores = build_scores([45, 95, 40, 60]);
 
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);

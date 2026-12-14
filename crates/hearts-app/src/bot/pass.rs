@@ -27,6 +27,11 @@ impl PassPlanner {
         let passing_to_bust_target =
             style == BotStyle::HuntLeader && passing_target == snapshot.max_player;
         let my_score = ctx.scores.score(ctx.seat);
+        let passing_to_kingmaker_target = non_tied
+            && passing_target == snapshot.max_player
+            && passing_target != ctx.seat
+            && my_score > snapshot.min_score
+            && snapshot.max_score >= 82;
 
         let cards: Vec<Card> = hand.iter().copied().collect();
         let orig_counts = suit_tally(&cards);
@@ -37,6 +42,7 @@ impl PassPlanner {
             style,
             passing_to_leader,
             passing_to_bust_target,
+            passing_to_kingmaker_target,
             my_score,
             snapshot,
             orig_counts,
@@ -88,6 +94,7 @@ struct PassEvalContext {
     style: BotStyle,
     passing_to_leader: bool,
     passing_to_bust_target: bool,
+    passing_to_kingmaker_target: bool,
     my_score: u32,
     snapshot: ScoreSnapshot,
     orig_counts: [usize; 4],
@@ -277,7 +284,14 @@ fn score_pass_triple(
                 };
                 score += base;
                 if card.rank >= Rank::Queen {
-                    if suit_len <= 2 {
+                    if suit_len == 1 {
+                        // Bare singleton A♦/K♦/Q♦ is far worse than a doubleton.
+                        score -= if card.rank >= Rank::King {
+                            3_400
+                        } else {
+                            2_400
+                        };
+                    } else if suit_len == 2 {
                         score -= 1_600;
                     } else if suit_len >= 5 {
                         score += 900;
@@ -302,7 +316,13 @@ fn score_pass_triple(
                 };
                 score += base;
                 if card.rank >= Rank::Queen {
-                    if suit_len <= 2 {
+                    if suit_len == 1 {
+                        score -= if card.rank >= Rank::King {
+                            2_800
+                        } else {
+                            2_000
+                        };
+                    } else if suit_len == 2 {
                         score -= 1_300;
                     } else if suit_len >= 5 {
                         score += 800;
@@ -312,14 +332,11 @@ fn score_pass_triple(
         }
     }
 
-    // 2. Heart guard synergy: low hearts cushion high hearts; unguarded high hearts are lethal.
+    // 2. Heart guard danger: strictly non-positive so keeping high hearts (10♥..A♥)
+    // can NEVER earn a net positive phantom cushion bonus.
     if rem_high_hearts > 0 {
-        if rem_low_hearts == 0 {
-            score -= (rem_high_hearts as i32) * 2_400;
-        } else {
-            let cushion = rem_low_hearts.min(3) as i32;
-            score += cushion * 1_900;
-        }
+        let unguarded = rem_high_hearts.saturating_sub(rem_low_hearts);
+        score -= (unguarded as i32) * 2_400;
     }
 
     // 3. Unprotected minor-honor cluster penalty (multiple J..A with zero low escape cards).
@@ -348,7 +365,8 @@ fn score_pass_triple(
     if created_club_void {
         score += 5_200;
         if has_dump_ammo {
-            score += 1_500;
+            // Trick 1 Clubs forbids sloughing penalties, so Club void dump-ammo value is smaller.
+            score += 500;
         }
         if eval.direction == PassingDirection::Left {
             score += 500;
@@ -362,33 +380,54 @@ fn score_pass_triple(
         score += 1_200;
     }
 
-    // 5. Pass-direction nuance for 2♣ (passing 2♣ Right puts us in 4th seat on Trick 1).
+    // 5. Pass-direction nuance: passing 2♣ Left (`seat.next()`) puts us in 4th seat on Trick 1,
+    // and LHO acts after us so well-guarded minor suits are safer when passing Left.
     let two_clubs = Card::new(Rank::Two, Suit::Clubs);
-    if eval.direction == PassingDirection::Right && triple.contains(&two_clubs) {
+    if eval.direction == PassingDirection::Left && triple.contains(&two_clubs) {
         score += 600;
     }
-    // Keeping well-guarded minor honors is slightly safer when passing Right (RHO leads into us).
-    if eval.direction == PassingDirection::Right && (rem_counts[1] >= 4 || rem_counts[0] >= 4) {
+    if eval.direction == PassingDirection::Left && (rem_counts[1] >= 4 || rem_counts[0] >= 4) {
         score += 400;
     }
 
     // 6. Scoreboard & leader targeting (ONLY when scores are non-tied; never on Round 1 0-0-0-0!).
     let passed_penalties: i32 = triple.iter().map(|c| c.penalty_value() as i32).sum();
-    if passed_penalties > 0 {
+    // Exclude low ducking hearts (2♥..=6♥) and 4+-guarded Q♠ from positive penalty-dumping
+    // multipliers so scoreboard urgency doesn't throw away vital defensive assets.
+    let targeted_penalties: i32 = triple
+        .iter()
+        .map(|c| {
+            if c.is_queen_of_spades() {
+                if spade_guards >= 4 { 0 } else { 13 }
+            } else if c.suit == Suit::Hearts && c.rank >= Rank::Seven {
+                1
+            } else {
+                0
+            }
+        })
+        .sum();
+
+    if eval.passing_to_kingmaker_target && passed_penalties > 0 {
+        // Don't feed penalties to max_player near 100 when we trail min_player (kingmaking!).
+        score -= passed_penalties * 1_400;
+        if eval.snapshot.max_score + (passed_penalties as u32) >= 100 {
+            score -= 10_000;
+        }
+    } else if targeted_penalties > 0 {
         if eval.passing_to_leader {
             let lead_gap = eval
                 .my_score
                 .saturating_sub(eval.snapshot.min_score)
                 .min(40) as i32;
-            score += passed_penalties * (350 + (lead_gap / 10) * 100);
+            score += targeted_penalties * (350 + (lead_gap / 10) * 100);
         }
         if eval.passing_to_bust_target {
             // We are in 1st place and max_player is >= 85/90: push them over 100 to win!
-            score += passed_penalties * 700;
+            score += targeted_penalties * 700;
         }
         if eval.my_score >= 75 {
-            // Self-preservation near 100: extra urgency to shed points.
-            score += passed_penalties * 400;
+            // Self-preservation near 100: extra urgency to shed dangerous points.
+            score += targeted_penalties * 400;
         }
     }
 
@@ -398,46 +437,85 @@ fn score_pass_triple(
 fn score_moon_pass(
     cards: &[Card],
     pass_idx: [usize; 3],
-    triple: &[Card; 3],
+    _triple: &[Card; 3],
     eval: &PassEvalContext,
 ) -> i32 {
     let mut rem_counts = [0usize; 4];
+    let mut rem_masks = [0u16; 4];
     for (idx, &card) in cards.iter().enumerate() {
         if idx == pass_idx[0] || idx == pass_idx[1] || idx == pass_idx[2] {
             continue;
         }
-        rem_counts[suit_index(card.suit)] += 1;
+        let s_idx = suit_index(card.suit);
+        rem_counts[s_idx] += 1;
+        rem_masks[s_idx] |= 1u16 << card.rank.value();
     }
 
     let mut score: i32 = 0;
 
-    // In AggressiveMoon: keep Aces/Kings/Queens and running suit winners; pass low side-suit losers.
-    for &card in triple {
-        let rank_val = card.rank.value() as i32;
-        if card.is_queen_of_spades() {
-            score -= 18_000;
-        }
-        match card.rank {
-            Rank::Ace => score -= 14_000,
-            Rank::King => score -= 10_500,
-            Rank::Queen => score -= 7_500,
-            Rank::Jack => score -= 4_000,
-            Rank::Ten => score -= 2_000,
-            _ => {
-                // Low cards (2..=9) are ideal moon passes
-                score += (11 - rank_val) * 950;
+    // Sequence-aware moon evaluation of the remaining 10-card hand:
+    // Keep genuine running winners in top-anchored suits (e.g. A-K-Q-J-10-9-8♦)
+    // over isolated mid/high losers (e.g. J♣, 7♥).
+    for (s_idx, suit) in [Suit::Clubs, Suit::Diamonds, Suit::Hearts, Suit::Spades]
+        .into_iter()
+        .enumerate()
+    {
+        let rem_len = rem_counts[s_idx];
+        if rem_len == 0 {
+            // Creating a void in a non-heart side suit eliminates losers cleanly.
+            if suit != Suit::Hearts && eval.orig_counts[s_idx] > 0 {
+                score += 4_000;
             }
+            continue;
         }
-        if card.suit == Suit::Hearts {
-            // Keep hearts (points + trump-like control)
-            score -= 5_000 + rank_val * 200;
-        }
-    }
 
-    // Creating a void in a short non-heart side suit eliminates losers cleanly.
-    for s_idx in [0usize, 1, 3] {
-        if rem_counts[s_idx] == 0 && eval.orig_counts[s_idx] > 0 {
-            score += 4_000;
+        let mask = rem_masks[s_idx];
+        let has_rank = |r: Rank| (mask & (1u16 << r.value())) != 0;
+        let top3_gaps = [Rank::Ace, Rank::King, Rank::Queen]
+            .iter()
+            .filter(|&&r| !has_rank(r))
+            .count();
+        let top4_gaps = [Rank::Ace, Rank::King, Rank::Queen, Rank::Jack]
+            .iter()
+            .filter(|&&r| !has_rank(r))
+            .count();
+        let top5_gaps = [Rank::Ace, Rank::King, Rank::Queen, Rank::Jack, Rank::Ten]
+            .iter()
+            .filter(|&&r| !has_rank(r))
+            .count();
+        let long_running = rem_len >= 6
+            && (top3_gaps == 0 || (top4_gaps <= 1 && (top5_gaps <= 1 || rem_len >= 7)));
+
+        for rank in Rank::ORDERED {
+            if !has_rank(rank) {
+                continue;
+            }
+            let rank_val = rank.value() as i32;
+            let higher_missing = Rank::ORDERED
+                .iter()
+                .filter(|&&r| r.value() > rank.value() && !has_rank(r))
+                .count();
+            let is_winner =
+                higher_missing == 0 || (higher_missing == 1 && rem_len >= 4) || long_running;
+
+            if is_winner {
+                score += 6_500 + rank_val * 260;
+                if suit == Suit::Hearts {
+                    score += 1_500;
+                }
+            } else {
+                // Loser card in remaining hand: strongly prefer passing losers away!
+                // Slight preference to shed lower/non-heart losers over heart losers when tied.
+                score -= 5_500 + (15 - rank_val) * 220;
+                if suit == Suit::Hearts {
+                    score += 1_200;
+                }
+            }
+
+            if suit == Suit::Spades && rank == Rank::Queen {
+                // Retain Q♠ for moon runs (especially alongside A♠/K♠ or spade length).
+                score += 4_500;
+            }
         }
     }
 
@@ -884,6 +962,186 @@ mod tests {
         assert_eq!(
             club_passes, 2,
             "expected full Club void (including 2♣), got {:?}",
+            picks
+        );
+    }
+
+    #[test]
+    fn passes_ten_hearts_with_three_low_hearts_no_phantom_cushion() {
+        // Previously, keeping 10♥ alongside 2♥,3♥,4♥ earned +5,700 cushion > -4,200 penalty!
+        let seat = PlayerPosition::South;
+        let passing = PassingDirection::Left;
+        let hand = vec![
+            Card::new(Rank::Ten, Suit::Hearts),
+            Card::new(Rank::Two, Suit::Hearts),
+            Card::new(Rank::Three, Suit::Hearts),
+            Card::new(Rank::Four, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Diamonds),
+            Card::new(Rank::Nine, Suit::Diamonds),
+            Card::new(Rank::Six, Suit::Diamonds),
+            Card::new(Rank::Four, Suit::Diamonds),
+            Card::new(Rank::Eight, Suit::Clubs),
+            Card::new(Rank::Seven, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Six, Suit::Spades),
+            Card::new(Rank::Four, Suit::Spades),
+        ];
+        let round = build_round(seat, &hand, passing);
+        let scores = build_scores([0, 0, 0, 0]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            scores,
+            passing,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let picks = PassPlanner::choose(round.hand(seat), &ctx).unwrap();
+        assert!(
+            picks.contains(&Card::new(Rank::Ten, Suit::Hearts)),
+            "10♥ must be passed rather than kept for a phantom heart-cushion bonus, got {:?}",
+            picks
+        );
+    }
+
+    #[test]
+    fn prefers_passing_two_clubs_left_not_right() {
+        // 5 Clubs + 5 Diamonds + 3 low Hearts: no void/singleton distortion.
+        // Keeping 2♣ is +150; 8♣ (-50), 7♣ (0), 7♦ (0) are the top 3 passes on Right,
+        // whereas passing Left adds +600 for 2♣ (+450 net) so Left passes 2♣ and Right keeps it.
+        let seat = PlayerPosition::North;
+        let hand = vec![
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Four, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Seven, Suit::Clubs),
+            Card::new(Rank::Eight, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Diamonds),
+            Card::new(Rank::Four, Suit::Diamonds),
+            Card::new(Rank::Five, Suit::Diamonds),
+            Card::new(Rank::Six, Suit::Diamonds),
+            Card::new(Rank::Seven, Suit::Diamonds),
+            Card::new(Rank::Two, Suit::Hearts),
+            Card::new(Rank::Three, Suit::Hearts),
+            Card::new(Rank::Four, Suit::Hearts),
+        ];
+        let scores = build_scores([0, 0, 0, 0]);
+        let eval_dir = |dir| {
+            let round = build_round(seat, &hand, dir);
+            let mut tracker = UnseenTracker::new();
+            tracker.reset_for_round(&round);
+            let ctx = BotContext::new(
+                seat,
+                &round,
+                scores,
+                dir,
+                &tracker,
+                BotDifficulty::NormalHeuristic,
+            );
+            PassPlanner::choose(round.hand(seat), &ctx).unwrap()
+        };
+        let left_picks = eval_dir(PassingDirection::Left);
+        let right_picks = eval_dir(PassingDirection::Right);
+        assert!(
+            left_picks.contains(&Card::new(Rank::Two, Suit::Clubs)),
+            "passing Left should favor passing 2♣ to sit 4th on Trick 1, got {:?}",
+            left_picks
+        );
+        assert!(
+            !right_picks.contains(&Card::new(Rank::Two, Suit::Clubs)),
+            "passing Right should NOT give 2♣ a Left-pass bonus, got {:?}",
+            right_picks
+        );
+    }
+
+    #[test]
+    fn avoids_kingmaker_pass_to_max_player_near_100_when_trailing() {
+        // North leads at 10, East is at 94 (max_player), South is 2nd at 40, West at 50.
+        // South passing Right -> target is East (94)! Passing Q♠ busts East and hands win to North!
+        let seat = PlayerPosition::South;
+        let passing = PassingDirection::Right; // South.previous() == East (94)
+        let hand = vec![
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::Four, Suit::Spades),
+            Card::new(Rank::Seven, Suit::Spades),
+            Card::new(Rank::Ace, Suit::Diamonds),
+            Card::new(Rank::King, Suit::Diamonds),
+            Card::new(Rank::Queen, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Diamonds),
+            Card::new(Rank::Ace, Suit::Clubs),
+            Card::new(Rank::King, Suit::Clubs),
+            Card::new(Rank::Four, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Two, Suit::Hearts),
+            Card::new(Rank::Three, Suit::Hearts),
+        ];
+        let round = build_round(seat, &hand, passing);
+        let scores = build_scores([10, 94, 40, 50]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            scores,
+            passing,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let picks = PassPlanner::choose(round.hand(seat), &ctx).unwrap();
+        assert!(
+            !picks.contains(&Card::new(Rank::Queen, Suit::Spades)),
+            "South (40) must NOT pass Q♠ to East (94) and kingmake North (10), got {:?}",
+            picks
+        );
+    }
+
+    #[test]
+    fn sequence_aware_moon_pass_keeps_running_diamonds_over_isolated_losers() {
+        let seat = PlayerPosition::South;
+        let passing = PassingDirection::Left;
+        let hand = vec![
+            Card::new(Rank::Ace, Suit::Diamonds),
+            Card::new(Rank::King, Suit::Diamonds),
+            Card::new(Rank::Queen, Suit::Diamonds),
+            Card::new(Rank::Jack, Suit::Diamonds),
+            Card::new(Rank::Ten, Suit::Diamonds),
+            Card::new(Rank::Nine, Suit::Diamonds),
+            Card::new(Rank::Eight, Suit::Diamonds),
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Seven, Suit::Hearts), // isolated heart loser
+            Card::new(Rank::Jack, Suit::Clubs),   // isolated club loser
+            Card::new(Rank::Four, Suit::Spades),  // isolated spade loser
+        ];
+        let round = build_round(seat, &hand, passing);
+        let scores = build_scores([10, 30, 50, 25]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            scores,
+            passing,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let picks = PassPlanner::choose(round.hand(seat), &ctx).unwrap();
+        assert!(
+            picks.contains(&Card::new(Rank::Jack, Suit::Clubs)),
+            "should pass isolated J♣ loser, got {:?}",
+            picks
+        );
+        assert!(
+            picks.contains(&Card::new(Rank::Seven, Suit::Hearts)),
+            "should pass isolated 7♥ loser over running 8♦/9♦ winners, got {:?}",
+            picks
+        );
+        assert!(
+            picks.contains(&Card::new(Rank::Four, Suit::Spades)),
+            "should pass isolated 4♠ loser, got {:?}",
             picks
         );
     }

@@ -13,6 +13,7 @@ use hearts_core::model::rank::Rank;
 use hearts_core::model::round::{PlayError, PlayOutcome, RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
+use std::sync::OnceLock;
 use std::time::Duration;
 use web_time::Instant;
 #[cfg(windows)]
@@ -181,10 +182,12 @@ pub enum AutoplayOutcome {
 
 pub struct GameController {
     match_state: MatchState,
+    round_start_scores: [u32; 4],
     last_trick: Option<TrickSummary>,
     bot_difficulty: BotDifficulty,
     unseen_tracker: UnseenTracker,
     think_config: ThinkConfig,
+    trick_started_hearts_broken: bool,
 }
 
 impl GameController {
@@ -213,13 +216,16 @@ impl GameController {
         };
         let mut unseen_tracker = UnseenTracker::new();
         unseen_tracker.reset_for_round(match_state.round());
-        crate::telemetry::hard::reset();
+        let round_start_scores = *match_state.scores().standings();
+        let trick_started_hearts_broken = match_state.round().hearts_broken();
         let this = Self {
             match_state,
+            round_start_scores,
             last_trick: None,
             bot_difficulty: BotDifficulty::from_env(),
             unseen_tracker,
             think_config: ThinkConfig::from_env(),
+            trick_started_hearts_broken,
         };
         Self::dbg(&format!(
             "mdhearts: AI weights {} | hard {} | moon {}",
@@ -233,13 +239,78 @@ impl GameController {
     pub fn new_from_match_state(match_state: hearts_core::game::match_state::MatchState) -> Self {
         let mut unseen_tracker = UnseenTracker::new();
         unseen_tracker.reset_for_round(match_state.round());
-        crate::telemetry::hard::reset();
+
+        // Replay any already-submitted pass selections during the Passing phase.
+        if let RoundPhase::Passing(ps) = match_state.round().phase() {
+            let dir = match_state.passing_direction();
+            for seat in PlayerPosition::LOOP {
+                if let Some(cards) = ps.submissions()[seat.index()] {
+                    unseen_tracker.note_pass_selection(seat, dir.target(seat), cards);
+                }
+            }
+        }
+
+        // Reconstruct `last_trick` from completed trick history.
+        let last_trick = match_state.round().trick_history().last().and_then(|t| {
+            t.winner().map(|winner| TrickSummary {
+                winner,
+                plays: t.plays().iter().map(|p| (p.position, p.card)).collect(),
+            })
+        });
+
+        // Reconstruct public `MoonState` by replaying completed trick history.
+        let mut replay_totals = [0u8; 4];
+        let mut replay_tricks_won = [0u8; 4];
+        let mut replay_high_wins = [0u8; 4];
+        let mut replay_cards_played = 0usize;
+        for trick in match_state.round().trick_history() {
+            replay_cards_played += trick.plays().len();
+            if let Some(winner) = trick.winner() {
+                let penalties = trick.penalty_total();
+                replay_totals[winner.index()] =
+                    replay_totals[winner.index()].saturating_add(penalties);
+                replay_tricks_won[winner.index()] =
+                    replay_tricks_won[winner.index()].saturating_add(1);
+                if trick
+                    .plays()
+                    .iter()
+                    .any(|p| p.position == winner && p.card.rank >= Rank::Ten)
+                {
+                    replay_high_wins[winner.index()] =
+                        replay_high_wins[winner.index()].saturating_add(1);
+                }
+                Self::update_moon_states_step(
+                    &mut unseen_tracker,
+                    match_state.scores(),
+                    replay_totals,
+                    replay_tricks_won,
+                    replay_high_wins,
+                    replay_cards_played,
+                    winner,
+                    penalties,
+                );
+            }
+        }
+
+        let round_start_scores = *match_state.scores().standings();
+        let trick_started_hearts_broken = if match_state.round().current_trick().plays().is_empty()
+        {
+            match_state.round().hearts_broken()
+        } else {
+            match_state
+                .round()
+                .trick_history()
+                .iter()
+                .any(|t| t.plays().iter().any(|p| p.card.penalty_value() > 0))
+        };
         let this = Self {
             match_state,
-            last_trick: None,
+            round_start_scores,
+            last_trick,
             bot_difficulty: BotDifficulty::from_env(),
             unseen_tracker,
             think_config: ThinkConfig::from_env(),
+            trick_started_hearts_broken,
         };
         Self::dbg(&format!(
             "mdhearts: AI weights {} | hard {} | moon {}",
@@ -382,16 +453,22 @@ impl GameController {
     }
 
     pub fn play(&mut self, seat: PlayerPosition, card: Card) -> Result<PlayOutcome, PlayError> {
-        // Snapshot trick before applying the play so we can reconstruct on completion
-        let pre_plays: Vec<(PlayerPosition, Card)> = {
+        // Snapshot trick before applying the play so we can reconstruct on completion.
+        let (pre_plays, was_hearts_broken_before_play): (Vec<(PlayerPosition, Card)>, bool) = {
             let round = self.match_state.round();
-            round
-                .current_trick()
-                .plays()
-                .iter()
-                .map(|p| (p.position, p.card))
-                .collect()
+            (
+                round
+                    .current_trick()
+                    .plays()
+                    .iter()
+                    .map(|p| (p.position, p.card))
+                    .collect(),
+                round.hearts_broken(),
+            )
         };
+        if pre_plays.is_empty() {
+            self.trick_started_hearts_broken = was_hearts_broken_before_play;
+        }
         let out = {
             let round = self.match_state.round_mut();
             round.play_card(seat, card)
@@ -401,6 +478,15 @@ impl GameController {
             let value = out?;
             // Track card reveal
             self.unseen_tracker.note_card_played(seat, card);
+            // If leading Hearts while hearts were unbroken, leader holds ONLY Hearts (3 voids!).
+            if pre_plays.is_empty()
+                && card.suit == Suit::Hearts
+                && !self.trick_started_hearts_broken
+            {
+                for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
+                    self.unseen_tracker.note_void(seat, suit);
+                }
+            }
             // If this was a follow where suit was not followed, we can deduce a void.
             if let Some(lead_suit) = pre_plays.first().map(|p| p.1.suit)
                 && card.suit != lead_suit
@@ -414,10 +500,16 @@ impl GameController {
             let mut plays = pre_plays;
             plays.push((seat, card));
             let hearts_broken = self.match_state.round().hearts_broken();
-            self.unseen_tracker
-                .note_trick_completion(&plays, winner, penalties, hearts_broken);
+            self.unseen_tracker.note_trick_completion_with_pre_broken(
+                &plays,
+                winner,
+                penalties,
+                hearts_broken,
+                self.trick_started_hearts_broken,
+            );
+            self.trick_started_hearts_broken = hearts_broken;
             self.last_trick = Some(TrickSummary { winner, plays });
-            // Update moon state heuristics for the winner and others.
+            // Update public moon state inference for all seats.
             self.update_moon_states_after_trick(winner, penalties);
         }
 
@@ -428,13 +520,10 @@ impl GameController {
     }
 
     fn update_moon_states_after_trick(&mut self, winner: PlayerPosition, penalties: u8) {
-        // Strictly public moon inference: based ONLY on public trick history,
-        // penalty totals, tricks won, and high cards publicly played — never `round.hand(...)`.
         let round = self.match_state.round();
         let scores = self.match_state.scores();
         let cards_played = 52usize.saturating_sub(self.unseen_tracker.unseen_count());
         let totals = round.penalty_totals();
-        let cfg = moon_cfg();
 
         let mut tricks_won = [0u8; 4];
         let mut high_wins = [0u8; 4];
@@ -451,8 +540,35 @@ impl GameController {
             }
         }
 
+        Self::update_moon_states_step(
+            &mut self.unseen_tracker,
+            scores,
+            totals,
+            tricks_won,
+            high_wins,
+            cards_played,
+            winner,
+            penalties,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_moon_states_step(
+        unseen_tracker: &mut UnseenTracker,
+        scores: &ScoreBoard,
+        totals: [u8; 4],
+        tricks_won: [u8; 4],
+        high_wins: [u8; 4],
+        cards_played: usize,
+        winner: PlayerPosition,
+        penalties: u8,
+    ) {
+        // Strictly public moon inference: based ONLY on public trick history,
+        // penalty totals, tricks won, and high cards publicly played — never `round.hand(...)`.
+        let cfg = moon_cfg();
+
         for seat in PlayerPosition::LOOP.iter().copied() {
-            let state = self.unseen_tracker.moon_state(seat);
+            let state = unseen_tracker.moon_state(seat);
             let my_total = totals[seat.index()];
             let others_penalties: u32 = PlayerPosition::LOOP
                 .iter()
@@ -461,95 +577,73 @@ impl GameController {
                 .map(|p| totals[p.index()] as u32)
                 .sum();
 
-            // Any penalty taken by another seat makes shooting the moon impossible.
+            // 1. Any penalty taken by another seat makes shooting the moon impossible.
             if others_penalties > 0 {
                 if state != MoonState::Inactive {
                     Self::dbg(&format!(
                         "mdhearts: moon ABORT for {:?} (others_penalties={}, my_total={})",
                         seat, others_penalties, my_total
                     ));
-                    self.unseen_tracker
-                        .set_moon_state(seat, MoonState::Inactive);
+                    unseen_tracker.set_moon_state(seat, MoonState::Inactive);
                 }
                 continue;
             }
 
-            // Strongest public signal: sole accumulator of penalty points this round.
+            // 2. Abort checks (must run BEFORE promotion so late stalls / lost clean control clear!).
+            let near_end = cards_played >= cfg.abort_near_end_cards_played_min && my_total < 13;
+            let lost_control_recent = cfg.abort_on_lost_control_clean
+                && winner != seat
+                && penalties == 0
+                && my_total == 0;
+            if near_end || lost_control_recent {
+                if state != MoonState::Inactive {
+                    Self::dbg(&format!(
+                        "mdhearts: moon ABORT for {:?} (near_end={}, lost_control={}, my_total={})",
+                        seat, near_end, lost_control_recent, my_total
+                    ));
+                    unseen_tracker.set_moon_state(seat, MoonState::Inactive);
+                }
+                continue;
+            }
+
+            let won = tricks_won[seat.index()];
+            let high = high_wins[seat.index()];
+
+            // 3. Strong public evidence of an active moon threat:
+            //    - sole_penalties >= 8 -> Committed
+            //    - sole_penalties >= 5 (or >= 4 with >= 3 tricks won) -> Considering
+            //    - clean control ONLY after won >= 4 && high >= 3 && cards_played <= 28 -> Considering
+            //      (NEVER Committed at 0 penalties!)
             if my_total >= 8 {
                 if state != MoonState::Committed {
                     Self::dbg(&format!(
                         "mdhearts: moon {:?} -> Committed (seat={:?}, sole_penalties={})",
                         state, seat, my_total
                     ));
-                    self.unseen_tracker
-                        .set_moon_state(seat, MoonState::Committed);
+                    unseen_tracker.set_moon_state(seat, MoonState::Committed);
                 }
-                continue;
-            }
-            if my_total >= 4 && seat == winner && penalties > 0 {
-                let next = if state == MoonState::Considering || state == MoonState::Committed {
-                    MoonState::Committed
-                } else {
-                    MoonState::Considering
-                };
-                if next != state {
+            } else if my_total >= 5 || (my_total >= 4 && won >= 3) {
+                if state == MoonState::Inactive {
                     Self::dbg(&format!(
-                        "mdhearts: moon {:?} -> {:?} (seat={:?}, sole_penalties={})",
-                        state, next, seat, my_total
+                        "mdhearts: moon Inactive -> Considering (seat={:?}, sole_penalties={}, won={})",
+                        seat, my_total, won
                     ));
-                    self.unseen_tracker.set_moon_state(seat, next);
+                    unseen_tracker.set_moon_state(seat, MoonState::Considering);
                 }
-                continue;
-            }
-
-            // Early control signal based solely on publicly won tricks and high cards played.
-            if (state == MoonState::Inactive || state == MoonState::Considering)
+            } else if my_total == 0
                 && seat == winner
                 && penalties == 0
                 && cards_played <= cfg.commit_cards_played_max
                 && scores.score(seat) < cfg.commit_max_score
+                && won >= cfg.commit_min_tricks_won
+                && high >= 3
+                && state == MoonState::Inactive
             {
-                let won = tricks_won[seat.index()];
-                let high = high_wins[seat.index()];
-                if won >= cfg.commit_min_tricks_won && high >= 2 {
-                    let next = if state == MoonState::Considering {
-                        MoonState::Committed
-                    } else {
-                        MoonState::Considering
-                    };
-                    Self::dbg(&format!(
-                        "mdhearts: moon {:?} -> {:?} (seat={:?}, tricks_won={}, high_wins={})",
-                        state, next, seat, won, high
-                    ));
-                    self.unseen_tracker.set_moon_state(seat, next);
-                } else if state == MoonState::Inactive && won >= 1 && high >= 1 {
-                    Self::dbg(&format!(
-                        "mdhearts: moon {:?} -> Considering (seat={:?}, tricks_won={}, high_wins={})",
-                        state, seat, won, high
-                    ));
-                    self.unseen_tracker
-                        .set_moon_state(seat, MoonState::Considering);
-                }
-            }
-
-            // Abort conditions for committed moon based strictly on public game state.
-            if state == MoonState::Committed {
-                let near_end = cards_played >= cfg.abort_near_end_cards_played_min && my_total < 13;
-                let lost_control_recent = cfg.abort_on_lost_control_clean
-                    && winner != seat
-                    && penalties == 0
-                    && my_total == 0;
-                if others_penalties >= cfg.abort_others_hearts_min
-                    || near_end
-                    || lost_control_recent
-                {
-                    Self::dbg(&format!(
-                        "mdhearts: moon ABORT for {:?} (others_penalties={}, near_end={}, lost_control={}, my_total={})",
-                        seat, others_penalties, near_end, lost_control_recent, my_total
-                    ));
-                    self.unseen_tracker
-                        .set_moon_state(seat, MoonState::Inactive);
-                }
+                Self::dbg(&format!(
+                    "mdhearts: moon Inactive -> Considering (seat={:?}, tricks_won={}, high_wins={})",
+                    seat, won, high
+                ));
+                unseen_tracker.set_moon_state(seat, MoonState::Considering);
             }
         }
     }
@@ -623,6 +717,8 @@ impl GameController {
     ) {
         *self.match_state.round_mut() = round;
         self.match_state.scores_mut().set_totals(scores);
+        self.round_start_scores = scores;
+        self.trick_started_hearts_broken = self.match_state.round().hearts_broken();
         self.unseen_tracker
             .reset_for_round(self.match_state.round());
     }
@@ -766,11 +862,7 @@ struct MoonConfig {
     commit_cards_played_max: usize,
     commit_max_score: u32,
     commit_min_tricks_won: u8,
-    commit_min_hearts: usize,
-    commit_min_control_hearts: usize,
-    abort_others_hearts_min: u32,
     abort_near_end_cards_played_min: usize,
-    abort_min_hearts_left: usize,
     abort_on_lost_control_clean: bool,
 }
 
@@ -793,32 +885,25 @@ fn parse_env_bool(key: &str) -> Option<bool> {
 }
 
 fn moon_cfg() -> MoonConfig {
-    MoonConfig {
-        commit_cards_played_max: parse_env_usize("MDH_MOON_COMMIT_MAX_CARDS").unwrap_or(20),
+    static CACHED: OnceLock<MoonConfig> = OnceLock::new();
+    *CACHED.get_or_init(|| MoonConfig {
+        commit_cards_played_max: parse_env_usize("MDH_MOON_COMMIT_MAX_CARDS").unwrap_or(28),
         commit_max_score: parse_env_u32("MDH_MOON_COMMIT_MAX_SCORE").unwrap_or(70),
-        commit_min_tricks_won: parse_env_u8("MDH_MOON_COMMIT_MIN_TRICKS").unwrap_or(2),
-        commit_min_hearts: parse_env_usize("MDH_MOON_COMMIT_MIN_HEARTS").unwrap_or(5),
-        commit_min_control_hearts: parse_env_usize("MDH_MOON_COMMIT_MIN_CONTROL").unwrap_or(3),
-        abort_others_hearts_min: parse_env_u32("MDH_MOON_ABORT_OTHERS_HEARTS").unwrap_or(3),
+        commit_min_tricks_won: parse_env_u8("MDH_MOON_COMMIT_MIN_TRICKS").unwrap_or(4),
         abort_near_end_cards_played_min: parse_env_usize("MDH_MOON_ABORT_NEAREND_CARDS")
             .unwrap_or(36),
-        abort_min_hearts_left: parse_env_usize("MDH_MOON_ABORT_MIN_HEARTS_LEFT").unwrap_or(3),
         abort_on_lost_control_clean: parse_env_bool("MDH_MOON_ABORT_LOST_CONTROL").unwrap_or(true),
-    }
+    })
 }
 
 fn debug_moon_config_string() -> String {
     let c = moon_cfg();
     format!(
-        "commit_max_cards={} commit_max_score={} commit_min_tricks={} commit_min_hearts={} commit_min_control={} abort_others_hearts={} abort_nearend_cards={} abort_min_hearts_left={} abort_lost_control={}",
+        "commit_max_cards={} commit_max_score={} commit_min_tricks={} abort_nearend_cards={} abort_lost_control={}",
         c.commit_cards_played_max,
         c.commit_max_score,
         c.commit_min_tricks_won,
-        c.commit_min_hearts,
-        c.commit_min_control_hearts,
-        c.abort_others_hearts_min,
         c.abort_near_end_cards_played_min,
-        c.abort_min_hearts_left,
         c.abort_on_lost_control_clean,
     )
 }
@@ -897,15 +982,6 @@ impl GameController {
             match self.bot_difficulty {
                 BotDifficulty::EasyLegacy => legal.first().copied(),
                 BotDifficulty::SearchLookahead | BotDifficulty::FutureHard => {
-                    let commit = {
-                        let ctx_probe = self.bot_context(seat);
-                        crate::bot::determine_style(&ctx_probe)
-                            == crate::bot::BotStyle::AggressiveMoon
-                    };
-                    if commit {
-                        self.unseen_tracker
-                            .set_moon_state(seat, MoonState::Committed);
-                    }
                     let ctx = self.bot_context(seat);
                     let result = crate::bot::PlayPlannerHard::choose_with_limit(
                         &legal,
@@ -916,15 +992,6 @@ impl GameController {
                     result
                 }
                 _ => {
-                    let commit = {
-                        let ctx_probe = self.bot_context(seat);
-                        crate::bot::determine_style(&ctx_probe)
-                            == crate::bot::BotStyle::AggressiveMoon
-                    };
-                    if commit {
-                        self.unseen_tracker
-                            .set_moon_state(seat, MoonState::Committed);
-                    }
                     let ctx = self.bot_context(seat);
                     let result =
                         PlayPlanner::choose_with_limit(&legal, &ctx, decision_limit.as_ref());
@@ -1058,8 +1125,12 @@ impl GameController {
         &mut self,
         except: PlayerPosition,
     ) -> Result<(), hearts_core::model::passing::PassingError> {
+        let already_submitted: [bool; 4] = match self.match_state.round().phase() {
+            RoundPhase::Passing(ps) => std::array::from_fn(|i| ps.submissions()[i].is_some()),
+            _ => [false; 4],
+        };
         for seat in PlayerPosition::LOOP.iter().copied() {
-            if seat == except {
+            if seat == except || already_submitted[seat.index()] {
                 continue;
             }
             if let Some(cards) = self.simple_pass_for(seat) {
@@ -1074,11 +1145,19 @@ impl GameController {
         let round_num = self.match_state.round_number();
         let passing = self.match_state.passing_direction();
         let starting = self.match_state.round().starting_player();
-        let saved_scores = *self.match_state.scores().standings();
+        // If restarting after match-over, restore pre-round scores so `match_over()` clears
+        // and the final round is genuinely replayable.
+        let saved_scores = if self.match_state.match_winner().is_some() {
+            self.round_start_scores
+        } else {
+            *self.match_state.scores().standings()
+        };
         self.match_state =
             MatchState::with_seed_round_direction(seed, round_num, passing, starting);
         self.match_state.scores_mut().set_totals(saved_scores);
+        self.round_start_scores = saved_scores;
         self.last_trick = None;
+        self.trick_started_hearts_broken = self.match_state.round().hearts_broken();
         self.unseen_tracker
             .reset_for_round(self.match_state.round());
         crate::telemetry::hard::reset();
@@ -1096,9 +1175,10 @@ impl GameController {
         if let Some(winner) = self.match_state.finish_round_and_start_next() {
             return Some(winner);
         }
+        self.round_start_scores = *self.match_state.scores().standings();
+        self.trick_started_hearts_broken = self.match_state.round().hearts_broken();
         self.unseen_tracker
             .reset_for_round(self.match_state.round());
-        crate::telemetry::hard::reset();
         None
     }
 
@@ -1441,7 +1521,7 @@ mod tests {
         };
         controller.set_round_and_scores_for_test(round, [10, 20, 10, 15]);
 
-        // Trick 1 (clubs): South AC, then West 5C, North 7C, East 6C -> South wins clean
+        // Trick 1 (clubs): South AC wins clean -> only 1 clean trick, must stay Inactive!
         let mut t1 = vec![
             (PlayerPosition::South, Card::new(Rank::Ace, Suit::Clubs)),
             (PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs)),
@@ -1461,11 +1541,12 @@ mod tests {
         }
 
         assert_eq!(
-            controller.moon_state_for_test(PlayerPosition::South) as u8,
-            crate::bot::MoonState::Considering as u8
+            controller.moon_state_for_test(PlayerPosition::South),
+            crate::bot::MoonState::Inactive,
+            "1 clean trick must NOT mark South Considering or Committed"
         );
 
-        // Trick 2: South KC, West 6C, North 3D (void), East 8C -> South still wins clean
+        // Trick 2: South KC wins clean -> 2 clean tricks must STILL stay Inactive (never Committed!).
         let mut t2 = vec![
             (PlayerPosition::South, Card::new(Rank::King, Suit::Clubs)),
             (PlayerPosition::West, Card::new(Rank::Six, Suit::Clubs)),
@@ -1488,11 +1569,12 @@ mod tests {
         }
 
         assert_eq!(
-            controller.moon_state_for_test(PlayerPosition::South) as u8,
-            crate::bot::MoonState::Committed as u8
+            controller.moon_state_for_test(PlayerPosition::South),
+            crate::bot::MoonState::Inactive,
+            "2 clean tricks on Trick 2 must NEVER mark South Committed"
         );
 
-        // Trick 3 (diamonds): South 2D, West 4D, North 3D, East AD -> East wins clean => abort
+        // Trick 3 (diamonds): East wins clean -> South remains Inactive.
         let mut t3 = vec![
             (PlayerPosition::South, Card::new(Rank::Two, Suit::Diamonds)),
             (PlayerPosition::West, Card::new(Rank::Four, Suit::Diamonds)),
@@ -1512,8 +1594,162 @@ mod tests {
         }
 
         assert_eq!(
-            controller.moon_state_for_test(PlayerPosition::South) as u8,
-            crate::bot::MoonState::Inactive as u8
+            controller.moon_state_for_test(PlayerPosition::South),
+            crate::bot::MoonState::Inactive
+        );
+    }
+
+    #[test]
+    fn autoplay_does_not_leak_private_moon_hand_into_public_tracker() {
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::round::{RoundPhase, RoundState};
+        use hearts_core::model::trick::Trick;
+
+        let mut controller = GameController::new_with_seed(Some(42), PlayerPosition::North);
+        controller.configure_for_test();
+
+        // Give West a monster moon hand (determine_style == AggressiveMoon), 0 penalties played.
+        let west_hand = vec![
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Hearts),
+            Card::new(Rank::Ten, Suit::Hearts),
+            Card::new(Rank::Nine, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Hearts),
+            Card::new(Rank::Ace, Suit::Spades),
+            Card::new(Rank::King, Suit::Spades),
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::Ace, Suit::Diamonds),
+            Card::new(Rank::King, Suit::Diamonds),
+        ];
+        let mut hands = [Hand::new(), Hand::new(), Hand::new(), Hand::new()];
+        hands[PlayerPosition::West.index()] = Hand::with_cards(west_hand);
+        hands[PlayerPosition::North.index()] = Hand::with_cards(vec![
+            Card::new(Rank::Two, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Spades),
+        ]);
+        hands[PlayerPosition::East.index()] = Hand::with_cards(vec![
+            Card::new(Rank::Three, Suit::Diamonds),
+            Card::new(Rank::Four, Suit::Spades),
+        ]);
+        hands[PlayerPosition::South.index()] = Hand::with_cards(vec![
+            Card::new(Rank::Four, Suit::Diamonds),
+            Card::new(Rank::Five, Suit::Spades),
+        ]);
+
+        let mut seed = Trick::new(PlayerPosition::North);
+        seed.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        seed.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+        seed.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+            .unwrap();
+        seed.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::West,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            Trick::new(PlayerPosition::West),
+            vec![seed],
+            false,
+        );
+        controller.set_round_and_scores_for_test(round, [10, 10, 10, 10]);
+
+        // Verify West's private style IS AggressiveMoon, then let West autoplay one card.
+        let ctx_west = controller.bot_context(PlayerPosition::West);
+        assert_eq!(
+            crate::bot::determine_style(&ctx_west),
+            crate::bot::BotStyle::AggressiveMoon
+        );
+        let played = controller.autoplay_one(PlayerPosition::South);
+        assert!(played.is_some());
+        // Public tracker MUST NOT leak West's private moon commitment!
+        assert_eq!(
+            controller.moon_state_for_test(PlayerPosition::West),
+            crate::bot::MoonState::Inactive,
+            "autoplay must NEVER leak private hand moon intent into public tracker"
+        );
+    }
+
+    #[test]
+    fn restart_round_after_match_over_clears_match_over() {
+        let mut controller = GameController::new_with_seed(Some(777), PlayerPosition::North);
+        controller.set_bot_difficulty(BotDifficulty::EasyLegacy);
+        if controller.in_passing_phase() {
+            let pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
+            controller.submit_pass(PlayerPosition::South, pass).unwrap();
+            controller
+                .submit_auto_passes_for_others(PlayerPosition::South)
+                .unwrap();
+            controller.resolve_passes().unwrap();
+        }
+        let round = controller.match_state().round().clone();
+        controller.set_round_and_scores_for_test(round, [85, 90, 95, 40]);
+
+        while !controller.is_round_ready_for_scoring() {
+            let seat = controller.expected_to_play();
+            assert!(controller.autoplay_one(seat.next()).is_some());
+        }
+        assert!(controller.finish_round_if_ready().is_some());
+        assert!(controller.match_over());
+
+        controller.restart_round();
+        assert!(
+            !controller.match_over(),
+            "restart_round after match-over must restore pre-round scores and clear match_over"
+        );
+        assert_eq!(controller.standings(), [85, 90, 95, 40]);
+    }
+
+    #[test]
+    fn new_from_match_state_reconstructs_last_trick_and_skips_submitted_passes() {
+        let mut controller = GameController::new_with_seed(Some(4242), PlayerPosition::North);
+        controller.set_bot_difficulty(BotDifficulty::EasyLegacy);
+        assert!(controller.in_passing_phase());
+
+        // Submit North's pass, then restore into a fresh GameController via new_from_match_state.
+        let north_pass = controller.simple_pass_for(PlayerPosition::North).unwrap();
+        controller
+            .submit_pass(PlayerPosition::North, north_pass)
+            .unwrap();
+        let restored_pass = GameController::new_from_match_state(controller.match_state().clone());
+        let target = restored_pass
+            .passing_direction()
+            .target(PlayerPosition::North);
+        assert_eq!(
+            restored_pass
+                .unseen_tracker()
+                .known_passed_cards_to(PlayerPosition::North, target)
+                .len(),
+            3
+        );
+        // submit_auto_passes_for_others must skip North (already submitted) without error!
+        let mut restored_pass = restored_pass;
+        let south_pass = restored_pass
+            .simple_pass_for(PlayerPosition::South)
+            .unwrap();
+        restored_pass
+            .submit_pass(PlayerPosition::South, south_pass)
+            .unwrap();
+        restored_pass
+            .submit_auto_passes_for_others(PlayerPosition::South)
+            .unwrap();
+        restored_pass.resolve_passes().unwrap();
+
+        // Play 1 complete trick, then restore and verify `last_trick` is reconstructed.
+        for _ in 0..4 {
+            let seat = restored_pass.expected_to_play();
+            assert!(restored_pass.autoplay_one(seat.next()).is_some());
+        }
+        let restored_play =
+            GameController::new_from_match_state(restored_pass.match_state().clone());
+        assert!(
+            restored_play.last_trick().is_some(),
+            "new_from_match_state must reconstruct last_trick from trick_history"
         );
     }
 
@@ -1581,120 +1817,4 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(controller.standings(), scores_after);
     }
-
-    // Note: Avoid env-mutation tests here; they can race under parallel test execution.
-    // The following test was removed in favor of manual checks via CLI with MDH_DEBUG_LOGS.
-    /*
-    #[test]
-    fn moon_abort_toggle_respected() {
-        // Disable abort on lost clean control; prevent other abort criteria
-        let prev_lost = std::env::var("MDH_MOON_ABORT_LOST_CONTROL").ok();
-        let prev_others = std::env::var("MDH_MOON_ABORT_OTHERS_HEARTS").ok();
-        let prev_near = std::env::var("MDH_MOON_ABORT_NEAREND_CARDS").ok();
-        let prev_left = std::env::var("MDH_MOON_ABORT_MIN_HEARTS_LEFT").ok();
-        unsafe {
-            std::env::set_var("MDH_MOON_ABORT_LOST_CONTROL", "0");
-            std::env::set_var("MDH_MOON_ABORT_OTHERS_HEARTS", "100");
-            std::env::set_var("MDH_MOON_ABORT_NEAREND_CARDS", "100");
-            std::env::set_var("MDH_MOON_ABORT_MIN_HEARTS_LEFT", "0");
-        }
-
-        let mut controller = GameController::new_with_seed(Some(12345), PlayerPosition::South);
-        controller.configure_for_test();
-
-        // Reuse the same scripted setup as in moon_commit_then_abort_flow
-        let south = vec![
-            Card::new(Rank::Ace, Suit::Hearts),
-            Card::new(Rank::King, Suit::Hearts),
-            Card::new(Rank::Queen, Suit::Hearts),
-            Card::new(Rank::Jack, Suit::Hearts),
-            Card::new(Rank::Ten, Suit::Hearts),
-            Card::new(Rank::Ace, Suit::Clubs),
-            Card::new(Rank::King, Suit::Clubs),
-            Card::new(Rank::Two, Suit::Diamonds),
-        ];
-        let east = vec![
-            Card::new(Rank::Eight, Suit::Clubs),
-            Card::new(Rank::Six, Suit::Clubs),
-            Card::new(Rank::Ace, Suit::Diamonds),
-        ];
-        let north = vec![
-            Card::new(Rank::Seven, Suit::Clubs),
-            Card::new(Rank::Three, Suit::Diamonds),
-            Card::new(Rank::Six, Suit::Diamonds),
-        ];
-        let west = vec![
-            Card::new(Rank::Six, Suit::Clubs),
-            Card::new(Rank::Five, Suit::Clubs),
-            Card::new(Rank::Four, Suit::Diamonds),
-        ];
-        let round = {
-            use hearts_core::model::hand::Hand;
-            use hearts_core::model::round::{RoundPhase, RoundState};
-            use hearts_core::model::trick::Trick;
-            let mut hands = [Hand::new(), Hand::new(), Hand::new(), Hand::new()];
-            hands[PlayerPosition::South.index()] = Hand::with_cards(south);
-            hands[PlayerPosition::East.index()] = Hand::with_cards(east);
-            hands[PlayerPosition::North.index()] = Hand::with_cards(north);
-            hands[PlayerPosition::West.index()] = Hand::with_cards(west);
-            let mut seed = Trick::new(PlayerPosition::South);
-            seed.play(PlayerPosition::South, Card::new(Rank::Two, Suit::Clubs)).unwrap();
-            seed.play(PlayerPosition::West, Card::new(Rank::Three, Suit::Clubs)).unwrap();
-            seed.play(PlayerPosition::North, Card::new(Rank::Four, Suit::Clubs)).unwrap();
-            seed.play(PlayerPosition::East, Card::new(Rank::Five, Suit::Clubs)).unwrap();
-            RoundState::from_hands_with_state(
-                hands,
-                PlayerPosition::South,
-                PassingDirection::Hold,
-                RoundPhase::Playing,
-                Trick::new(PlayerPosition::South),
-                vec![seed],
-                false,
-            )
-        };
-        controller.set_round_and_scores_for_test(round, [10, 20, 10, 15]);
-
-        // Trick 1
-        for (s, c) in [
-            (PlayerPosition::South, Card::new(Rank::Ace, Suit::Clubs)),
-            (PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs)),
-            (PlayerPosition::North, Card::new(Rank::Seven, Suit::Clubs)),
-            (PlayerPosition::East, Card::new(Rank::Six, Suit::Clubs)),
-        ] {
-            controller.play(s, c).unwrap();
-        }
-        // Trick 2
-        for (s, c) in [
-            (PlayerPosition::South, Card::new(Rank::King, Suit::Clubs)),
-            (PlayerPosition::West, Card::new(Rank::Six, Suit::Clubs)),
-            (PlayerPosition::North, Card::new(Rank::Three, Suit::Diamonds)),
-            (PlayerPosition::East, Card::new(Rank::Eight, Suit::Clubs)),
-        ] {
-            controller.play(s, c).unwrap();
-        }
-        // Trick 3 (lost clean control)
-        for (s, c) in [
-            (PlayerPosition::South, Card::new(Rank::Two, Suit::Diamonds)),
-            (PlayerPosition::West, Card::new(Rank::Four, Suit::Diamonds)),
-            (PlayerPosition::North, Card::new(Rank::Six, Suit::Diamonds)),
-            (PlayerPosition::East, Card::new(Rank::Ace, Suit::Diamonds)),
-        ] {
-            controller.play(s, c).unwrap();
-        }
-
-        assert_eq!(
-            controller.moon_state_for_test(PlayerPosition::South) as u8,
-            crate::bot::MoonState::Committed as u8,
-            "should remain committed when abort-on-lost-control disabled"
-        );
-
-        // Restore env
-        unsafe {
-            match prev_lost { Some(v) => std::env::set_var("MDH_MOON_ABORT_LOST_CONTROL", v), None => std::env::remove_var("MDH_MOON_ABORT_LOST_CONTROL") }
-            match prev_others { Some(v) => std::env::set_var("MDH_MOON_ABORT_OTHERS_HEARTS", v), None => std::env::remove_var("MDH_MOON_ABORT_OTHERS_HEARTS") }
-            match prev_near { Some(v) => std::env::set_var("MDH_MOON_ABORT_NEAREND_CARDS", v), None => std::env::remove_var("MDH_MOON_ABORT_NEAREND_CARDS") }
-            match prev_left { Some(v) => std::env::set_var("MDH_MOON_ABORT_MIN_HEARTS_LEFT", v), None => std::env::remove_var("MDH_MOON_ABORT_MIN_HEARTS_LEFT") }
-        }
-    }
-    */
 }
