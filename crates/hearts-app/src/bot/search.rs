@@ -362,6 +362,7 @@ impl PlayPlannerHard {
         ctx: &BotContext<'_>,
         limit: Option<&DecisionLimit<'_>>,
     ) -> Option<Card> {
+        clear_last_stats();
         if legal.is_empty() {
             return None;
         }
@@ -369,10 +370,14 @@ impl PlayPlannerHard {
             return None;
         }
 
-        // Unified Bitmask PIMC Search & Exact Endgame Solver (default path)
-        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
-            record_pimc_stats(ctx, &res);
-            return Some(res.best_move);
+        // Unified Bitmask PIMC Search & Exact Endgame Solver (default path).
+        // When deep search is enabled, NEVER fall through to legacy peeking code on timeout/cancel.
+        if super::search_deep::deep_search_enabled() {
+            if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
+                record_pimc_stats(ctx, &res);
+                return Some(res.best_move);
+            }
+            return None;
         }
 
         crate::telemetry::hard::record_pre_decision(ctx.seat, ctx.tracker, ctx.difficulty);
@@ -671,16 +676,20 @@ impl PlayPlannerHard {
         ctx: &BotContext<'_>,
         limit: Option<&DecisionLimit<'_>>,
     ) -> Vec<(Card, i32)> {
+        clear_last_stats();
         if limit.is_some_and(|l| l.expired()) {
             return Vec::new();
         }
-        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
-            record_pimc_stats(ctx, &res);
-            let mut out = res.candidate_scores;
-            if let Some(cap) = pimc_branch_cap() {
-                out.truncate(cap);
+        if super::search_deep::deep_search_enabled() {
+            if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
+                record_pimc_stats(ctx, &res);
+                let mut out = res.candidate_scores;
+                if let Some(cap) = pimc_branch_cap() {
+                    out.truncate(cap);
+                }
+                return out;
             }
-            return out;
+            return Vec::new();
         }
 
         let cfg = Self::config();
@@ -797,18 +806,24 @@ impl PlayPlannerHard {
         legal: &[Card],
         ctx: &BotContext<'_>,
     ) -> Vec<(Card, i32, i32, i32)> {
-        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, None) {
-            record_pimc_stats(ctx, &res);
-            let best_total = res.candidate_scores.first().map(|&(_, t)| t).unwrap_or(0);
-            let mut out: Vec<(Card, i32, i32, i32)> = res
-                .candidate_scores
-                .iter()
-                .map(|&(card, total)| (card, best_total, total.saturating_sub(best_total), total))
-                .collect();
-            if let Some(cap) = pimc_branch_cap() {
-                out.truncate(cap);
+        clear_last_stats();
+        if super::search_deep::deep_search_enabled() {
+            if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, None) {
+                record_pimc_stats(ctx, &res);
+                let best_total = res.candidate_scores.first().map(|&(_, t)| t).unwrap_or(0);
+                let mut out: Vec<(Card, i32, i32, i32)> = res
+                    .candidate_scores
+                    .iter()
+                    .map(|&(card, total)| {
+                        (card, best_total, total.saturating_sub(best_total), total)
+                    })
+                    .collect();
+                if let Some(cap) = pimc_branch_cap() {
+                    out.truncate(cap);
+                }
+                return out;
             }
-            return out;
+            return Vec::new();
         }
 
         let cfg = Self::config();
@@ -905,25 +920,29 @@ impl PlayPlannerHard {
         ctx: &BotContext<'_>,
         limit: Option<&DecisionLimit<'_>>,
     ) -> Vec<(Card, i32, ContParts, i32)> {
+        clear_last_stats();
         if limit.is_some_and(|l| l.expired()) {
             return Vec::new();
         }
-        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
-            record_pimc_stats(ctx, &res);
-            let best_total = res.candidate_scores.first().map(|&(_, t)| t).unwrap_or(0);
-            let mut out = Vec::with_capacity(res.candidate_scores.len());
-            for &(card, total) in &res.candidate_scores {
-                let delta = total.saturating_sub(best_total);
-                let parts = ContParts {
-                    next_probe: delta,
-                    ..ContParts::default()
-                };
-                out.push((card, best_total, parts, total));
+        if super::search_deep::deep_search_enabled() {
+            if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
+                record_pimc_stats(ctx, &res);
+                let best_total = res.candidate_scores.first().map(|&(_, t)| t).unwrap_or(0);
+                let mut out = Vec::with_capacity(res.candidate_scores.len());
+                for &(card, total) in &res.candidate_scores {
+                    let delta = total.saturating_sub(best_total);
+                    let parts = ContParts {
+                        next_probe: delta,
+                        ..ContParts::default()
+                    };
+                    out.push((card, best_total, parts, total));
+                }
+                if let Some(cap) = pimc_branch_cap() {
+                    out.truncate(cap);
+                }
+                return out;
             }
-            if let Some(cap) = pimc_branch_cap() {
-                out.truncate(cap);
-            }
-            return out;
+            return Vec::new();
         }
 
         let cfg = Self::config();
@@ -1724,6 +1743,12 @@ fn pimc_branch_cap() -> Option<usize> {
 
 thread_local! {
     static LAST_STATS: RefCell<Option<Stats>> = const { RefCell::new(None) };
+}
+
+fn clear_last_stats() {
+    LAST_STATS.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
 
 fn set_last_stats(s: Stats) {
@@ -2729,22 +2754,24 @@ fn effective_limits(ctx: &BotContext<'_>) -> (Tier, u8, Limits) {
 }
 
 fn compute_leverage(ctx: &BotContext<'_>) -> (Tier, u8) {
-    // Simple first pass per HLD: scoreboard pressure, near-100 risk, and penalties on table.
+    // Scoreboard pressure, near-100 match-ending risk, gap behind scoreboard leader (`min_player`),
+    // and penalties on table.
     let snap = super::snapshot_scores(ctx.scores);
     let my = ctx.scores.score(ctx.seat) as i32;
-    let lead_score = snap.max_score as i32;
+    let max_score = snap.max_score as i32;
+    let min_score = snap.min_score as i32;
     let mut s: i32 = 0;
-    // Proximity to 100
-    s += if lead_score >= 90 {
+    // Proximity to 100 (anyone near 100 means match can end this round)
+    s += if max_score >= 90 {
         40
-    } else if lead_score >= 80 {
+    } else if max_score >= 80 {
         25
     } else {
         10
     };
-    // We are not leader and trail by gap
-    if snap.max_player != ctx.seat {
-        let gap = (lead_score - my).max(0);
+    // We are not the scoreboard leader (lowest score) and trail by gap
+    if snap.min_player != ctx.seat {
+        let gap = (my - min_score).max(0);
         if gap >= 15 {
             s += 25;
         } else if gap >= 8 {
@@ -2753,14 +2780,14 @@ fn compute_leverage(ctx: &BotContext<'_>) -> (Tier, u8) {
             s += 8;
         }
     }
-    // Penalties on table and targeting leader provisional winner
+    // Penalties on table and targeting leader (`min_player`) provisional winner
     let cur = ctx.round.current_trick();
     let pen = cur.penalty_total() as i32;
     if pen > 0 {
         s += 10;
     }
     if let Some(pw) = provisional_winner(ctx.round) {
-        if pw == snap.max_player {
+        if snap.has_strict_leader && pw == snap.min_player && pw != ctx.seat {
             s += 10;
         }
         if pw == ctx.seat {
