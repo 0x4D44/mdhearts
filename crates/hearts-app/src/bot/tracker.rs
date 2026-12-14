@@ -140,18 +140,32 @@ impl BeliefState {
         self.recompute_entropy();
     }
 
-    pub fn scale_card_prob(&mut self, card: Card, factor: f32) {
+    /// Multiply a single card's probability without renormalizing or recomputing entropy.
+    /// Pair with `renormalize_and_recompute_entropy()` after a batch of updates.
+    pub fn scale_card_prob_raw(&mut self, card: Card, factor: f32) -> bool {
         let (suit_idx, rank_idx) = card_indices(card);
         let cur = self.card_probs[suit_idx][rank_idx];
         if cur <= 0.0 {
-            return;
+            return false;
         }
         let next = (cur * factor).max(1e-6);
         let delta = next - cur;
         self.card_probs[suit_idx][rank_idx] = next;
-        let new_mass = (self.total_mass + delta).max(0.0);
-        if new_mass > 0.0 {
-            let scale = 1.0 / new_mass;
+        self.total_mass = (self.total_mass + delta).max(0.0);
+        true
+    }
+
+    pub fn renormalize_and_recompute_entropy(&mut self) {
+        let mut sum = 0.0f32;
+        for suit_probs in &self.card_probs {
+            for &prob in suit_probs {
+                if prob > 0.0 {
+                    sum += prob;
+                }
+            }
+        }
+        if sum > 0.0 {
+            let scale = 1.0 / sum;
             for suit_probs in &mut self.card_probs {
                 for prob in suit_probs.iter_mut() {
                     if *prob > 0.0 {
@@ -160,8 +174,16 @@ impl BeliefState {
                 }
             }
             self.total_mass = 1.0;
+        } else {
+            self.total_mass = 0.0;
         }
         self.recompute_entropy();
+    }
+
+    pub fn scale_card_prob(&mut self, card: Card, factor: f32) {
+        if self.scale_card_prob_raw(card, factor) {
+            self.renormalize_and_recompute_entropy();
+        }
     }
 
     pub fn set_moon_likelihood(&mut self, value: f32) {
@@ -269,11 +291,16 @@ pub struct BeliefCacheKey {
     trick_index: u8,
     leader: PlayerPosition,
     fingerprint: u64,
+    revision: u64,
 }
 
 #[allow(dead_code)]
 impl BeliefCacheKey {
     pub fn from_round(round: &RoundState) -> Self {
+        Self::from_round_with_revision(round, 0)
+    }
+
+    pub fn from_round_with_revision(round: &RoundState, revision: u64) -> Self {
         let mut hasher = DefaultHasher::new();
         for trick in round.trick_history() {
             for play in trick.plays() {
@@ -289,6 +316,7 @@ impl BeliefCacheKey {
             trick_index: round.trick_history().len().min(u8::MAX as usize) as u8,
             leader: round.current_trick().leader(),
             fingerprint: hasher.finish(),
+            revision,
         }
     }
 }
@@ -364,6 +392,11 @@ fn card_indices(card: Card) -> (usize, usize) {
     let suit_idx = card.suit as usize;
     let rank_idx = (card.rank.value() - 2) as usize;
     (suit_idx, rank_idx)
+}
+
+#[inline]
+fn card_bit_index(card: Card) -> usize {
+    (card.suit as usize) * RANK_COUNT + (card.rank.value() - 2) as usize
 }
 
 fn entropy_of_matrix(matrix: &[[f32; RANK_COUNT]; SUIT_COUNT]) -> f32 {
@@ -464,6 +497,7 @@ pub struct UnseenTracker {
     received_pass_suit_counts: [[[u8; SUIT_COUNT]; 4]; 4],
     received_pass_without_qs: [[bool; 4]; 4],
     beliefs: [BeliefState; 4],
+    revision: u64,
     belief_cache: Arc<RwLock<BeliefCache>>,
     belief_cache_hits: AtomicUsize,
     belief_cache_misses: AtomicUsize,
@@ -471,6 +505,7 @@ pub struct UnseenTracker {
 
 impl Clone for UnseenTracker {
     fn clone(&self) -> Self {
+        let capacity = belief_cache_capacity_from_env();
         Self {
             unseen: self.unseen.clone(),
             voids: self.voids,
@@ -483,9 +518,12 @@ impl Clone for UnseenTracker {
             received_pass_suit_counts: self.received_pass_suit_counts,
             received_pass_without_qs: self.received_pass_without_qs,
             beliefs: self.beliefs.clone(),
-            belief_cache: Arc::clone(&self.belief_cache),
-            belief_cache_hits: AtomicUsize::new(self.belief_cache_hits.load(Ordering::Relaxed)),
-            belief_cache_misses: AtomicUsize::new(self.belief_cache_misses.load(Ordering::Relaxed)),
+            revision: self.revision,
+            // Clones always receive an isolated cache so search/speculative clones
+            // never pollute the parent tracker's belief cache.
+            belief_cache: Arc::new(RwLock::new(BeliefCache::new(capacity))),
+            belief_cache_hits: AtomicUsize::new(0),
+            belief_cache_misses: AtomicUsize::new(0),
         }
     }
 }
@@ -514,6 +552,7 @@ impl UnseenTracker {
             received_pass_suit_counts: [[[0; SUIT_COUNT]; 4]; 4],
             received_pass_without_qs: [[false; 4]; 4],
             beliefs,
+            revision: 0,
             belief_cache: Arc::new(RwLock::new(BeliefCache::new(cache_capacity))),
             belief_cache_hits: AtomicUsize::new(0),
             belief_cache_misses: AtomicUsize::new(0),
@@ -524,12 +563,7 @@ impl UnseenTracker {
 
     #[allow(dead_code)]
     pub fn clone_with_fresh_cache(&self) -> Self {
-        let mut cloned = self.clone();
-        let capacity = belief_cache_capacity_from_env();
-        cloned.belief_cache = Arc::new(RwLock::new(BeliefCache::new(capacity)));
-        cloned.belief_cache_hits.store(0, Ordering::Relaxed);
-        cloned.belief_cache_misses.store(0, Ordering::Relaxed);
-        cloned
+        self.clone()
     }
 
     fn rebuild_beliefs_uniform(&mut self) {
@@ -591,6 +625,7 @@ impl UnseenTracker {
         self.belief_cache_hits.store(0, Ordering::Relaxed);
         self.belief_cache_misses.store(0, Ordering::Relaxed);
         self.rebuild_beliefs_uniform();
+        self.revision = self.revision.wrapping_add(1);
         self.belief_cache.write().clear();
 
         // Only infer pre-lead unbroken-heart 3-suit voids during replay when trick_history
@@ -686,6 +721,7 @@ impl UnseenTracker {
         tracked.dedup();
         self.passed_to[from.index()][to.index()] = tracked.clone();
         self.received_from[to.index()][from.index()] = tracked;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Soft Bayesian likelihood weight for `seat` holding `card`, from `observer`'s perspective.
@@ -713,13 +749,23 @@ impl UnseenTracker {
         w.clamp(0.01, 4.0)
     }
 
-    fn scale_soft_weight(&mut self, seat: PlayerPosition, card: Card, factor: f32) {
+    fn scale_soft_weight_raw(&mut self, seat: PlayerPosition, card: Card, factor: f32) -> bool {
         let (s_idx, r_idx) = card_indices(card);
         let cur = self.soft_weights[seat.index()][s_idx][r_idx];
         self.soft_weights[seat.index()][s_idx][r_idx] = (cur * factor).clamp(0.02, 4.0);
         if !self.is_void(seat, card.suit) {
-            self.beliefs[seat.index()].scale_card_prob(card, factor);
+            self.beliefs[seat.index()].scale_card_prob_raw(card, factor)
+        } else {
+            false
         }
+    }
+
+    #[allow(dead_code)]
+    fn scale_soft_weight(&mut self, seat: PlayerPosition, card: Card, factor: f32) {
+        if self.scale_soft_weight_raw(seat, card, factor) {
+            self.beliefs[seat.index()].renormalize_and_recompute_entropy();
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Returns still-unplayed cards that `from` passed to `to`.
@@ -763,6 +809,7 @@ impl UnseenTracker {
                 list.retain(|&c| c != card);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_unseen(&self, card: Card) -> bool {
@@ -781,6 +828,7 @@ impl UnseenTracker {
     pub fn note_void(&mut self, seat: PlayerPosition, suit: Suit) {
         self.voids[seat.index()][Self::suit_index(suit)] = true;
         self.beliefs[seat.index()].remove_suit(suit);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_void(&self, seat: PlayerPosition, suit: Suit) -> bool {
@@ -847,9 +895,14 @@ impl UnseenTracker {
                 }
             }
 
-            // Soft Bayesian play inference (public signals only):
+            // Soft Bayesian play inference (public signals only), batched so each
+            // affected seat renormalizes and recomputes entropy at most once per trick.
             let qs = Card::new(Rank::Queen, Suit::Spades);
+            let ace_spades = Card::new(Rank::Ace, Suit::Spades);
+            let king_spades = Card::new(Rank::King, Suit::Spades);
             let is_first_trick = lead_card == Card::new(Rank::Two, Suit::Clubs);
+            let mut dirty_beliefs = [false; 4];
+            let mut any_soft_update = false;
 
             // 1. Leading a low spade (2♠..=J♠) while Q♠ was unseen at lead ->
             //    strong flush signal: leader is unlikely to hold Q♠, K♠, or A♠.
@@ -857,42 +910,66 @@ impl UnseenTracker {
                 && lead_card.rank <= Rank::Jack
                 && (self.is_unseen(qs) || plays[1..].iter().any(|&(_, c)| c == qs))
             {
-                self.scale_soft_weight(lead_seat, qs, 0.15);
-                self.scale_soft_weight(lead_seat, Card::new(Rank::King, Suit::Spades), 0.35);
-                self.scale_soft_weight(lead_seat, Card::new(Rank::Ace, Suit::Spades), 0.35);
+                let idx = lead_seat.index();
+                dirty_beliefs[idx] |= self.scale_soft_weight_raw(lead_seat, qs, 0.15);
+                dirty_beliefs[idx] |= self.scale_soft_weight_raw(lead_seat, king_spades, 0.35);
+                dirty_beliefs[idx] |= self.scale_soft_weight_raw(lead_seat, ace_spades, 0.35);
+                any_soft_update = true;
             }
 
             // 2. Sloughing a non-penalty card when free to dump and not defending a moon ->
-            //    unlikely to hold Q♠ or high hearts (J♥..=A♥).
+            //    unlikely to hold Q♠; and if not shedding A♠/K♠ (which outrank high hearts
+            //    when Q♠ is unseen), also unlikely to hold high hearts (J♥..=A♥).
             if !is_first_trick && !moon_defense_active {
                 for &(seat, card) in plays.iter().skip(1) {
                     if card.suit != lead_suit && card.penalty_value() == 0 {
-                        self.scale_soft_weight(seat, qs, 0.12);
-                        for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
-                            self.scale_soft_weight(seat, Card::new(rank, Suit::Hearts), 0.40);
+                        let idx = seat.index();
+                        dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, 0.12);
+                        if card != ace_spades && card != king_spades {
+                            for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
+                                dirty_beliefs[idx] |= self.scale_soft_weight_raw(
+                                    seat,
+                                    Card::new(rank, Suit::Hearts),
+                                    0.40,
+                                );
+                            }
                         }
+                        any_soft_update = true;
                     }
                 }
             }
 
             // 3. 4th-seat clean-trick winner playing rank `r` ->
             //    strong players shed their highest card cleanly in 4th seat, so down-weight > r.
+            //    Skip Q♠ (a player never voluntarily drops Q♠ onto themselves to win cleanly)
+            //    and skip during moon defense or when the winner is on a moon run.
             if plays.len() == 4
                 && penalties == 0
                 && plays[3].0 == winner
                 && plays[3].1.suit == lead_suit
+                && !moon_defense_active
+                && self.moon[winner.index()] == MoonState::Inactive
             {
                 let win_rank = plays[3].1.rank.value();
+                let idx = winner.index();
                 for rank in Rank::ORDERED {
                     if rank.value() > win_rank {
-                        self.scale_soft_weight(winner, Card::new(rank, lead_suit), 0.25);
+                        if lead_suit == Suit::Spades && rank == Rank::Queen {
+                            continue;
+                        }
+                        dirty_beliefs[idx] |=
+                            self.scale_soft_weight_raw(winner, Card::new(rank, lead_suit), 0.25);
+                        any_soft_update = true;
                     }
                 }
             }
 
             // 4. 2nd/3rd-seat player overtaking current winner on a non-first-trick clean trick ->
             //    likely lacked a lower ducking card (< prev_win) in lead_suit.
-            if !is_first_trick {
+            //    Skip during moon defense (defenders strip tempo intentionally) and skip
+            //    early minor-suit honor sheds (Q/K/A on round 1 with >= 7 unseen in suit).
+            if !is_first_trick && !moon_defense_active {
+                let unseen_in_lead = self.unseen.iter().filter(|c| c.suit == lead_suit).count();
                 let mut prev_win = lead_card.rank.value();
                 let mut clean_so_far = lead_card.penalty_value() == 0;
                 for &(seat, card) in plays.iter().skip(1).take(2) {
@@ -900,10 +977,19 @@ impl UnseenTracker {
                         clean_so_far = false;
                     }
                     if card.suit == lead_suit {
-                        if clean_so_far && card.rank.value() > prev_win {
+                        let early_minor_honor_shed = card.rank >= Rank::Queen
+                            && matches!(lead_suit, Suit::Clubs | Suit::Diamonds)
+                            && unseen_in_lead >= 7;
+                        if clean_so_far && card.rank.value() > prev_win && !early_minor_honor_shed {
+                            let idx = seat.index();
                             for rank in Rank::ORDERED {
                                 if rank.value() < prev_win {
-                                    self.scale_soft_weight(seat, Card::new(rank, lead_suit), 0.35);
+                                    dirty_beliefs[idx] |= self.scale_soft_weight_raw(
+                                        seat,
+                                        Card::new(rank, lead_suit),
+                                        0.35,
+                                    );
+                                    any_soft_update = true;
                                 }
                             }
                         }
@@ -913,6 +999,15 @@ impl UnseenTracker {
                     }
                 }
             }
+
+            for (idx, dirty) in dirty_beliefs.iter().enumerate() {
+                if *dirty {
+                    self.beliefs[idx].renormalize_and_recompute_entropy();
+                }
+            }
+            if any_soft_update {
+                self.revision = self.revision.wrapping_add(1);
+            }
         }
 
         self.penalties_taken[winner.index()] =
@@ -921,6 +1016,7 @@ impl UnseenTracker {
     }
     pub fn set_moon_state(&mut self, seat: PlayerPosition, state: MoonState) {
         self.moon[seat.index()] = state;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     #[allow(dead_code)]
@@ -938,7 +1034,7 @@ impl UnseenTracker {
     }
 
     pub fn snapshot_beliefs_for_round(&self, round: &RoundState) -> [BeliefState; 4] {
-        let key = BeliefCacheKey::from_round(round);
+        let key = BeliefCacheKey::from_round_with_revision(round, self.revision);
         if let Some(snapshot) = self.belief_cache.read().get(&key) {
             self.belief_cache_hits.fetch_add(1, Ordering::Relaxed);
             return snapshot.states.clone();
@@ -1154,11 +1250,13 @@ impl UnseenTracker {
                 // Attempt swap-repair (1-step and 2-step augmenting paths across the 3 opponents)
                 if self.try_swap_repair(
                     rng,
+                    our_seat,
                     &mut hands,
                     &locked_counts,
                     &cards_per_player,
                     &opponents,
                     card,
+                    use_belief_weights,
                 ) {
                     dealt_count += 1;
                     continue;
@@ -1207,6 +1305,7 @@ impl UnseenTracker {
                 &mut best_hands,
                 &locked_counts,
                 &opponents,
+                cards_needed,
                 use_belief_weights,
             );
         }
@@ -1274,6 +1373,100 @@ impl UnseenTracker {
         let cards_needed = total_capacity.saturating_sub(locked_total);
 
         let use_belief_weights = belief_weighted_sampling_enabled();
+
+        // Precompute `weights[opp_slot][card_bit_index]` once per decision, including
+        // incremental Rule 1/2 Bayesian signals from the current in-progress trick so
+        // 3rd/4th seat immediately sees low-spade flushes and non-penalty sloughs.
+        let mut seat_to_opp_slot = [u8::MAX; 4];
+        for (slot, &seat) in opponents.iter().enumerate() {
+            seat_to_opp_slot[seat.index()] = slot as u8;
+        }
+        let mut weights = [[0.0f32; 52]; 3];
+        for (slot, &seat) in opponents.iter().enumerate() {
+            for suit in Suit::ALL {
+                if self.is_void(seat, suit) {
+                    continue;
+                }
+                for rank in Rank::ORDERED {
+                    let card = Card::new(rank, suit);
+                    let w = if use_belief_weights {
+                        self.card_weight(our_seat, seat, card)
+                    } else {
+                        1.0
+                    };
+                    weights[slot][card_bit_index(card)] = w;
+                }
+            }
+        }
+
+        if use_belief_weights {
+            let cur_plays = round.current_trick().plays();
+            if let Some(lead_play) = cur_plays.first() {
+                let lead_seat = lead_play.position;
+                let lead_card = lead_play.card;
+                let lead_suit = lead_card.suit;
+                let qs = Card::new(Rank::Queen, Suit::Spades);
+                let ace_spades = Card::new(Rank::Ace, Suit::Spades);
+                let king_spades = Card::new(Rank::King, Suit::Spades);
+                let is_first_trick = lead_card == Card::new(Rank::Two, Suit::Clubs);
+
+                let moon_defense_active = {
+                    let mut takers = 0usize;
+                    let mut max_pts = 0u8;
+                    for &p in &self.penalties_taken {
+                        if p > 0 {
+                            takers += 1;
+                            max_pts = max_pts.max(p);
+                        }
+                    }
+                    (takers == 1 && max_pts >= 5) || self.moon.contains(&MoonState::Committed)
+                };
+
+                let scale_slot_card =
+                    |weights: &mut [[f32; 52]; 3], slot: usize, card: Card, factor: f32| {
+                        let cidx = card_bit_index(card);
+                        if weights[slot][cidx] > 0.0 {
+                            weights[slot][cidx] = (weights[slot][cidx] * factor).clamp(0.01, 4.0);
+                        }
+                    };
+
+                // Incremental Rule 1: low-spade flush in current trick.
+                if lead_suit == Suit::Spades
+                    && lead_card.rank <= Rank::Jack
+                    && (self.is_unseen(qs) || cur_plays[1..].iter().any(|p| p.card == qs))
+                {
+                    let slot = seat_to_opp_slot[lead_seat.index()];
+                    if slot < 3 {
+                        scale_slot_card(&mut weights, slot as usize, qs, 0.15);
+                        scale_slot_card(&mut weights, slot as usize, king_spades, 0.35);
+                        scale_slot_card(&mut weights, slot as usize, ace_spades, 0.35);
+                    }
+                }
+
+                // Incremental Rule 2: non-penalty slough in current trick.
+                if !is_first_trick && !moon_defense_active {
+                    for play in cur_plays.iter().skip(1) {
+                        if play.card.suit != lead_suit && play.card.penalty_value() == 0 {
+                            let slot = seat_to_opp_slot[play.position.index()];
+                            if slot < 3 {
+                                scale_slot_card(&mut weights, slot as usize, qs, 0.12);
+                                if play.card != ace_spades && play.card != king_spades {
+                                    for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
+                                        scale_slot_card(
+                                            &mut weights,
+                                            slot as usize,
+                                            Card::new(rank, Suit::Hearts),
+                                            0.40,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let card_meta: Vec<(Card, usize, f32)> = remaining_pool
             .iter()
             .copied()
@@ -1286,7 +1479,19 @@ impl UnseenTracker {
                     })
                     .count();
                 let cert = if use_belief_weights {
-                    self.card_certainty(card, our_seat)
+                    let cidx = card_bit_index(card);
+                    let w0 = weights[0][cidx];
+                    let w1 = weights[1][cidx];
+                    let w2 = weights[2][cidx];
+                    let sum = w0 + w1 + w2;
+                    let void_count =
+                        usize::from(w0 == 0.0) + usize::from(w1 == 0.0) + usize::from(w2 == 0.0);
+                    let max_prob = if sum > 0.0 {
+                        w0.max(w1).max(w2) / sum
+                    } else {
+                        0.0
+                    };
+                    (max_prob - (1.0 / 3.0)).max(0.0) + void_count as f32 * 0.5
                 } else {
                     0.0
                 };
@@ -1301,6 +1506,8 @@ impl UnseenTracker {
             our_mask,
             cards_per_player,
             opponents,
+            seat_to_opp_slot,
+            weights,
             locked,
             locked_counts,
             cards_needed,
@@ -1358,20 +1565,53 @@ impl UnseenTracker {
 
     /// Try to place `card` into a non-void opponent by shifting 1 or 2 unlocked cards
     /// along an augmenting path to an opponent with remaining capacity.
-    /// Opponent and card scan orders are randomized via `rng` to eliminate seat-0 bias.
+    /// Opponent and card scan orders are randomized via `rng` to eliminate seat-0 bias,
+    /// and among movable cards the highest-weight card for the target seat is selected.
+    #[allow(clippy::too_many_arguments)]
     fn try_swap_repair(
         &self,
         rng: &mut impl Rng,
+        our_seat: PlayerPosition,
         hands: &mut [Vec<Card>; 4],
         locked_counts: &[usize; 4],
         caps: &[usize; 4],
         opponents: &[PlayerPosition; 3],
         card: Card,
+        use_belief_weights: bool,
     ) -> bool {
         let mut opp_a = *opponents;
         opp_a.shuffle(rng);
         let mut opp_b = *opponents;
         opp_b.shuffle(rng);
+
+        let best_movable_pos = |rng: &mut dyn FnMut(usize) -> usize,
+                                src: &[Card],
+                                locked_len: usize,
+                                dst: PlayerPosition|
+         -> Option<usize> {
+            let unlocked = src.len().saturating_sub(locked_len);
+            if unlocked == 0 {
+                return None;
+            }
+            let start = rng(unlocked);
+            let mut best: Option<(usize, f32)> = None;
+            for off in 0..unlocked {
+                let p = locked_len + (start + off) % unlocked;
+                let c = src[p];
+                if self.is_void(dst, c.suit) {
+                    continue;
+                }
+                let w = if use_belief_weights {
+                    self.card_weight(our_seat, dst, c)
+                } else {
+                    1.0
+                };
+                if best.is_none_or(|(_, bw)| w > bw) {
+                    best = Some((p, w));
+                }
+            }
+            best.map(|(p, _)| p)
+        };
 
         // 1-step swap: place `card` into `a`, move unlocked `c2` from `a` to `b` (with capacity)
         for &a in &opp_a {
@@ -1384,10 +1624,12 @@ impl UnseenTracker {
                 if b == a || hands[b.index()].len() >= caps[b.index()] {
                     continue;
                 }
-                let start = rng.gen_range(0..unlocked_a);
-                let found = (0..unlocked_a)
-                    .map(|off| locked_counts[a_idx] + (start + off) % unlocked_a)
-                    .find(|&p| !self.is_void(b, hands[a_idx][p].suit));
+                let found = best_movable_pos(
+                    &mut |n| rng.gen_range(0..n),
+                    &hands[a_idx],
+                    locked_counts[a_idx],
+                    b,
+                );
                 if let Some(pos) = found {
                     let moved = hands[a_idx].swap_remove(pos);
                     hands[b.index()].push(moved);
@@ -1418,14 +1660,18 @@ impl UnseenTracker {
                 if unlocked_mid == 0 {
                     continue;
                 }
-                let start_a = rng.gen_range(0..unlocked_a);
-                let pos1 = (0..unlocked_a)
-                    .map(|off| locked_counts[a_idx] + (start_a + off) % unlocked_a)
-                    .find(|&p| !self.is_void(mid, hands[a_idx][p].suit));
-                let start_m = rng.gen_range(0..unlocked_mid);
-                let pos2 = (0..unlocked_mid)
-                    .map(|off| locked_counts[mid_idx] + (start_m + off) % unlocked_mid)
-                    .find(|&p| !self.is_void(b, hands[mid_idx][p].suit));
+                let pos1 = best_movable_pos(
+                    &mut |n| rng.gen_range(0..n),
+                    &hands[a_idx],
+                    locked_counts[a_idx],
+                    mid,
+                );
+                let pos2 = best_movable_pos(
+                    &mut |n| rng.gen_range(0..n),
+                    &hands[mid_idx],
+                    locked_counts[mid_idx],
+                    b,
+                );
                 if let (Some(p1), Some(p2)) = (pos1, pos2) {
                     let c2 = hands[mid_idx].swap_remove(p2);
                     let c1 = hands[a_idx].swap_remove(p1);
@@ -1443,6 +1689,7 @@ impl UnseenTracker {
     /// Run fast void-preserving Metropolis 2-card swaps over unlocked opponent cards to remove
     /// sequential MRV dealing bias and match the soft Bayesian posterior while preserving exact
     /// hand sizes, voids, and locked passed cards.
+    #[allow(clippy::too_many_arguments)]
     fn metropolis_refine_hands(
         &self,
         rng: &mut impl Rng,
@@ -1450,10 +1697,11 @@ impl UnseenTracker {
         hands: &mut [Vec<Card>; 4],
         locked_counts: &[usize; 4],
         opponents: &[PlayerPosition; 3],
+        cards_needed: usize,
         use_belief_weights: bool,
     ) {
-        const METROPOLIS_SWAPS: usize = 6;
-        for _ in 0..METROPOLIS_SWAPS {
+        let swaps = cards_needed.clamp(12, 24);
+        for _ in 0..swaps {
             let i = rng.gen_range(0..3);
             let j = (i + 1 + rng.gen_range(0..2)) % 3;
             let a = opponents[i];
@@ -1537,6 +1785,8 @@ pub(crate) struct WorldSampler<'a> {
     our_mask: u64,
     cards_per_player: [usize; 4],
     opponents: [PlayerPosition; 3],
+    seat_to_opp_slot: [u8; 4],
+    weights: [[f32; 52]; 3],
     locked: [Vec<Card>; 4],
     locked_counts: [usize; 4],
     cards_needed: usize,
@@ -1550,6 +1800,228 @@ pub(crate) struct WorldSampler<'a> {
 }
 
 impl<'a> WorldSampler<'a> {
+    fn pick_weighted_seat_fast(
+        &self,
+        rng: &mut impl Rng,
+        eligible: &[PlayerPosition],
+        card: Card,
+    ) -> PlayerPosition {
+        if eligible.len() == 1 {
+            return eligible[0];
+        }
+        let cidx = card_bit_index(card);
+        let mut weights = [0.0f32; 4];
+        let mut total_weight = 0.0f32;
+        for (i, &seat) in eligible.iter().enumerate() {
+            let rem_cap = self.cards_per_player[seat.index()]
+                .saturating_sub(self.hands[seat.index()].len())
+                .max(1) as f32;
+            let soft = if !self.use_belief_weights {
+                1.0
+            } else {
+                let slot = self.seat_to_opp_slot[seat.index()];
+                let raw = if slot < 3 {
+                    self.weights[slot as usize][cidx]
+                } else {
+                    0.0
+                };
+                raw.max(0.001)
+            };
+            let w = rem_cap * soft;
+            weights[i] = w;
+            total_weight += w;
+        }
+        let roll = rng.r#gen::<f32>() * total_weight;
+        let mut cumulative = 0.0f32;
+        for (i, &seat) in eligible.iter().enumerate() {
+            cumulative += weights[i];
+            if roll <= cumulative {
+                return seat;
+            }
+        }
+        eligible[eligible.len() - 1]
+    }
+
+    fn try_swap_repair_fast(&mut self, rng: &mut impl Rng, card: Card) -> bool {
+        let mut opp_a = self.opponents;
+        opp_a.shuffle(rng);
+        let mut opp_b = self.opponents;
+        opp_b.shuffle(rng);
+
+        let best_movable = |rng: &mut dyn FnMut(usize) -> usize,
+                            src: &[Card],
+                            locked_len: usize,
+                            dst: PlayerPosition,
+                            dst_slot: usize|
+         -> Option<usize> {
+            let unlocked = src.len().saturating_sub(locked_len);
+            if unlocked == 0 {
+                return None;
+            }
+            let start = rng(unlocked);
+            let mut best: Option<(usize, f32)> = None;
+            for off in 0..unlocked {
+                let p = locked_len + (start + off) % unlocked;
+                let c = src[p];
+                if self.tracker.is_void(dst, c.suit) {
+                    continue;
+                }
+                let w = if self.use_belief_weights {
+                    self.weights[dst_slot][card_bit_index(c)]
+                } else {
+                    1.0
+                };
+                if best.is_none_or(|(_, bw)| w > bw) {
+                    best = Some((p, w));
+                }
+            }
+            best.map(|(p, _)| p)
+        };
+
+        // 1-step swap: place `card` into `a`, move highest-weight unlocked `c2` from `a` to `b`
+        for &a in &opp_a {
+            let a_idx = a.index();
+            let unlocked_a = self.hands[a_idx]
+                .len()
+                .saturating_sub(self.locked_counts[a_idx]);
+            if self.tracker.is_void(a, card.suit)
+                || self.cards_per_player[a_idx] == 0
+                || unlocked_a == 0
+            {
+                continue;
+            }
+            for &b in &opp_b {
+                if b == a || self.hands[b.index()].len() >= self.cards_per_player[b.index()] {
+                    continue;
+                }
+                let b_slot = self.seat_to_opp_slot[b.index()] as usize;
+                let found = best_movable(
+                    &mut |n| rng.gen_range(0..n),
+                    &self.hands[a_idx],
+                    self.locked_counts[a_idx],
+                    b,
+                    b_slot,
+                );
+                if let Some(pos) = found {
+                    let moved = self.hands[a_idx].swap_remove(pos);
+                    self.hands[b.index()].push(moved);
+                    self.hands[a_idx].push(card);
+                    return true;
+                }
+            }
+        }
+
+        // 2-step swap: `card` -> `a`, unlocked `c1` (`a` -> `mid`), unlocked `c2` (`mid` -> `b`)
+        for &a in &opp_a {
+            let a_idx = a.index();
+            let unlocked_a = self.hands[a_idx]
+                .len()
+                .saturating_sub(self.locked_counts[a_idx]);
+            if self.tracker.is_void(a, card.suit)
+                || self.cards_per_player[a_idx] == 0
+                || unlocked_a == 0
+            {
+                continue;
+            }
+            for &b in &opp_b {
+                if b == a || self.hands[b.index()].len() >= self.cards_per_player[b.index()] {
+                    continue;
+                }
+                let mid = self
+                    .opponents
+                    .iter()
+                    .copied()
+                    .find(|&s| s != a && s != b)
+                    .unwrap();
+                let mid_idx = mid.index();
+                let unlocked_mid = self.hands[mid_idx]
+                    .len()
+                    .saturating_sub(self.locked_counts[mid_idx]);
+                if unlocked_mid == 0 {
+                    continue;
+                }
+                let mid_slot = self.seat_to_opp_slot[mid_idx] as usize;
+                let b_slot = self.seat_to_opp_slot[b.index()] as usize;
+                let pos1 = best_movable(
+                    &mut |n| rng.gen_range(0..n),
+                    &self.hands[a_idx],
+                    self.locked_counts[a_idx],
+                    mid,
+                    mid_slot,
+                );
+                let pos2 = best_movable(
+                    &mut |n| rng.gen_range(0..n),
+                    &self.hands[mid_idx],
+                    self.locked_counts[mid_idx],
+                    b,
+                    b_slot,
+                );
+                if let (Some(p1), Some(p2)) = (pos1, pos2) {
+                    let c2 = self.hands[mid_idx].swap_remove(p2);
+                    let c1 = self.hands[a_idx].swap_remove(p1);
+                    self.hands[b.index()].push(c2);
+                    self.hands[mid_idx].push(c1);
+                    self.hands[a_idx].push(card);
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    fn metropolis_refine_fast(&mut self, rng: &mut impl Rng) {
+        let swaps = self.cards_needed.clamp(12, 24);
+        for _ in 0..swaps {
+            let i = rng.gen_range(0..3);
+            let j = (i + 1 + rng.gen_range(0..2)) % 3;
+            let a = self.opponents[i];
+            let b = self.opponents[j];
+            let a_idx = a.index();
+            let b_idx = b.index();
+            let unlocked_a = self.best_hands[a_idx]
+                .len()
+                .saturating_sub(self.locked_counts[a_idx]);
+            let unlocked_b = self.best_hands[b_idx]
+                .len()
+                .saturating_sub(self.locked_counts[b_idx]);
+            if unlocked_a == 0 || unlocked_b == 0 {
+                continue;
+            }
+            let pa = self.locked_counts[a_idx] + rng.gen_range(0..unlocked_a);
+            let pb = self.locked_counts[b_idx] + rng.gen_range(0..unlocked_b);
+            let ca = self.best_hands[a_idx][pa];
+            let cb = self.best_hands[b_idx][pb];
+            if self.tracker.is_void(b, ca.suit) || self.tracker.is_void(a, cb.suit) {
+                continue;
+            }
+            let accept = if !self.use_belief_weights {
+                true
+            } else {
+                let ca_idx = card_bit_index(ca);
+                let cb_idx = card_bit_index(cb);
+                let w_cur = self.weights[i][ca_idx] * self.weights[j][cb_idx];
+                let w_new = self.weights[j][ca_idx] * self.weights[i][cb_idx];
+                w_new >= w_cur || rng.r#gen::<f32>() * w_cur < w_new
+            };
+            if accept {
+                self.best_hands[a_idx][pa] = cb;
+                self.best_hands[b_idx][pb] = ca;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn precomputed_weight(&self, seat: PlayerPosition, card: Card) -> f32 {
+        let slot = self.seat_to_opp_slot[seat.index()];
+        if slot < 3 {
+            self.weights[slot as usize][card_bit_index(card)]
+        } else {
+            0.0
+        }
+    }
+
     /// Sample one void-respecting, pass-locked world and return `[u64; 4]` bitmasks directly
     /// (with `our_seat`'s real hand already populated).
     pub(crate) fn sample_masks(&mut self, rng: &mut impl Rng) -> [u64; 4] {
@@ -1612,10 +2084,11 @@ impl<'a> WorldSampler<'a> {
                     .then_with(|| rank_pos[a].cmp(&rank_pos[b]))
             });
 
-            for &idx in &self.order {
+            for order_pos in 0..self.order.len() {
                 if dealt_count >= self.cards_needed {
                     break;
                 }
+                let idx = self.order[order_pos];
                 let card = self.card_meta[idx].0;
 
                 let mut elig_buf = [PlayerPosition::North; 3];
@@ -1630,28 +2103,13 @@ impl<'a> WorldSampler<'a> {
                 }
 
                 if elig_len > 0 {
-                    let chosen = self.tracker.pick_weighted_seat(
-                        rng,
-                        self.our_seat,
-                        &elig_buf[..elig_len],
-                        &self.hands,
-                        &self.cards_per_player,
-                        card,
-                        self.use_belief_weights,
-                    );
+                    let chosen = self.pick_weighted_seat_fast(rng, &elig_buf[..elig_len], card);
                     self.hands[chosen.index()].push(card);
                     dealt_count += 1;
                     continue;
                 }
 
-                if self.tracker.try_swap_repair(
-                    rng,
-                    &mut self.hands,
-                    &self.locked_counts,
-                    &self.cards_per_player,
-                    &self.opponents,
-                    card,
-                ) {
+                if self.try_swap_repair_fast(rng, card) {
                     dealt_count += 1;
                     continue;
                 }
@@ -1665,15 +2123,7 @@ impl<'a> WorldSampler<'a> {
                 }
 
                 if elig_len > 0 {
-                    let chosen = self.tracker.pick_weighted_seat(
-                        rng,
-                        self.our_seat,
-                        &elig_buf[..elig_len],
-                        &self.hands,
-                        &self.cards_per_player,
-                        card,
-                        self.use_belief_weights,
-                    );
+                    let chosen = self.pick_weighted_seat_fast(rng, &elig_buf[..elig_len], card);
                     self.hands[chosen.index()].push(card);
                     dealt_count += 1;
                     if self.tracker.is_void(chosen, card.suit) {
@@ -1695,14 +2145,7 @@ impl<'a> WorldSampler<'a> {
         }
 
         if best_violations == 0 {
-            self.tracker.metropolis_refine_hands(
-                rng,
-                self.our_seat,
-                &mut self.best_hands,
-                &self.locked_counts,
-                &self.opponents,
-                self.use_belief_weights,
-            );
+            self.metropolis_refine_fast(rng);
         }
 
         let mut masks = [0u64; 4];
@@ -2348,5 +2791,74 @@ mod tests {
             tracker.card_weight(PlayerPosition::North, PlayerPosition::South, ah) < 0.45,
             "non-penalty slough must slash slougher's high-heart weight"
         );
+    }
+
+    #[test]
+    fn world_sampler_applies_incremental_current_trick_flush_and_slough_signals() {
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::trick::Trick;
+
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        let ah = Card::new(Rank::Ace, Suit::Hearts);
+
+        // Current trick: North leads J♠ (low-spade flush!), East sloughs 7♦ (non-penalty slough!).
+        // South (3rd seat) constructs WorldSampler BEFORE trick completion!
+        let mut prev = Trick::new(PlayerPosition::North);
+        prev.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+
+        let mut current = Trick::new(PlayerPosition::North);
+        current
+            .play(PlayerPosition::North, Card::new(Rank::Jack, Suit::Spades))
+            .unwrap();
+        current
+            .play(PlayerPosition::East, Card::new(Rank::Seven, Suit::Diamonds))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Six, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Clubs)]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Ace, Suit::Spades),
+                Card::new(Rank::Two, Suit::Spades),
+            ]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Queen, Suit::Spades),
+                Card::new(Rank::Ace, Suit::Hearts),
+            ]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            current,
+            vec![prev],
+            false,
+        );
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let sampler = tracker.world_sampler(PlayerPosition::South, &round);
+
+        // North led J♠ -> Q♠ weight immediately slashed to ~0.15!
+        assert!(
+            sampler.precomputed_weight(PlayerPosition::North, qs) < 0.20,
+            "current-trick low-spade flush must slash leader Q♠ weight in WorldSampler"
+        );
+        // East sloughed 7♦ on Spades -> East is void in Spades (Q♠ weight 0.0) and A♥ weight slashed to ~0.40!
+        assert_eq!(sampler.precomputed_weight(PlayerPosition::East, qs), 0.0);
+        assert!(
+            sampler.precomputed_weight(PlayerPosition::East, ah) < 0.45,
+            "current-trick non-penalty slough must slash A♥ weight in WorldSampler"
+        );
+        // West has not played yet -> full weight 1.0 on Q♠ and A♥.
+        assert!((sampler.precomputed_weight(PlayerPosition::West, qs) - 1.0).abs() < 1e-5);
     }
 }

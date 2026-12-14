@@ -132,6 +132,7 @@ fn queen_of_spades() -> Card {
 /// NEVER inspects `ctx.round.hand(other)` for any opponent.
 struct PublicTrickInfo {
     snapshot: ScoreSnapshot,
+    max_projected_player: PlayerPosition,
     moon_threat: Option<PlayerPosition>,
     lead_suit: Option<Suit>,
     table_penalties: u8,
@@ -159,6 +160,16 @@ struct PublicTrickInfo {
 impl PublicTrickInfo {
     fn build(ctx: &BotContext<'_>) -> Self {
         let snapshot = snapshot_scores(ctx.scores);
+        let round_penalties = ctx.round.penalty_totals();
+        let mut max_projected = 0u32;
+        let mut max_projected_player = snapshot.max_player;
+        for seat in PlayerPosition::LOOP {
+            let proj = ctx.scores.score(seat) + round_penalties[seat.index()] as u32;
+            if proj > max_projected {
+                max_projected = proj;
+                max_projected_player = seat;
+            }
+        }
         let moon_threat = opponent_moon_threat(ctx);
         let trick = ctx.round.current_trick();
         let lead_suit = trick.lead_suit();
@@ -246,6 +257,7 @@ impl PublicTrickInfo {
 
         Self {
             snapshot,
+            max_projected_player,
             moon_threat,
             lead_suit,
             table_penalties,
@@ -339,7 +351,11 @@ fn prob_win_trick(
         return 100;
     }
     if unseen_in_suit == 0 || higher_unseen >= unseen_in_suit {
-        return 8;
+        return if non_void_after >= total_non_void_opponents {
+            0
+        } else {
+            4
+        };
     }
     let avg_len = (unseen_in_suit as f64 / total_non_void_opponents.max(1) as f64).clamp(1.0, 5.0);
     let eff_len = (1.0 + (avg_len - 1.0) * 0.35).clamp(1.0, 2.0);
@@ -353,10 +369,19 @@ fn prob_win_trick(
 }
 
 /// Returns true if our hand (excluding `played`) still contains at least one safe exit lead
-/// where an opponent still holds a higher card in that suit.
+/// that is legally playable next trick and reasonably likely to duck.
 fn has_safe_exit_after(ctx: &BotContext<'_>, info: &PublicTrickInfo, played: Card) -> bool {
+    let remaining_all_hearts = ctx
+        .hand()
+        .iter()
+        .filter(|&&c| c != played)
+        .all(|c| c.suit == Suit::Hearts);
+
     for &c in ctx.hand().iter() {
         if c == played || c.is_queen_of_spades() {
+            continue;
+        }
+        if c.suit == Suit::Hearts && !ctx.round.hearts_broken() && !remaining_all_hearts {
             continue;
         }
         if c.suit == Suit::Spades
@@ -365,13 +390,101 @@ fn has_safe_exit_after(ctx: &BotContext<'_>, info: &PublicTrickInfo, played: Car
         {
             continue;
         }
-        if info.higher_unseen(c.suit, c.rank.value()) > 0
-            && info.non_void_opponents_total(ctx, c.suit) > 0
-        {
+        let higher = info.higher_unseen(c.suit, c.rank.value());
+        let non_void = info.non_void_opponents_total(ctx, c.suit);
+        if higher == 0 || non_void == 0 {
+            continue;
+        }
+        let unseen = info.unseen_by_suit[suit_index(c.suit)];
+        let p_win = prob_win_trick(higher, unseen, non_void, non_void);
+        if p_win <= 45 || (c.suit == Suit::Hearts && higher >= 2) {
             return true;
         }
     }
     false
+}
+
+/// Returns true if giving `points` (on top of `table_penalties`) to `winner` pushes `winner`
+/// from `< 100` to `>= 100` while another seat has a strictly lower projected score than us
+/// (kingmaking that other seat).
+fn is_kingmaker_bust(
+    winner: PlayerPosition,
+    points: i32,
+    ctx: &BotContext<'_>,
+    table_penalties: u8,
+) -> bool {
+    if points <= 0 {
+        return false;
+    }
+    let round_penalties = ctx.round.penalty_totals();
+    let winner_before =
+        ctx.scores.score(winner) + round_penalties[winner.index()] as u32 + table_penalties as u32;
+    let winner_after = winner_before + points as u32;
+    if !(winner_before < 100 && winner_after >= 100) {
+        return false;
+    }
+    let my_projected = ctx.scores.score(ctx.seat) + round_penalties[ctx.seat.index()] as u32;
+    let best_other_projected = PlayerPosition::LOOP
+        .iter()
+        .copied()
+        .filter(|&s| s != ctx.seat)
+        .map(|s| {
+            ctx.scores.score(s)
+                + round_penalties[s.index()] as u32
+                + if s == winner {
+                    table_penalties as u32 + points as u32
+                } else {
+                    0
+                }
+        })
+        .min()
+        .unwrap_or(u32::MAX);
+    my_projected > best_other_projected
+}
+
+/// Bayesian probability (0..=100) that `Q♠` sits on a seat acting after us, scaled using
+/// `UnseenTracker::card_weight` (plus current-trick low-spade flush awareness) when `Q♠` is
+/// unseen and its holder is not known from passing.
+fn qs_behind_risk_pct(ctx: &BotContext<'_>, info: &PublicTrickInfo, non_void_after: usize) -> i32 {
+    if let Some(holder) = info.qs_known_holder {
+        return if info.is_seat_after_us(holder) {
+            100
+        } else {
+            0
+        };
+    }
+    if non_void_after == 0 {
+        return 0;
+    }
+    let qs = queen_of_spades();
+    let cur_plays = ctx.round.current_trick().plays();
+    let flush_leader = cur_plays.first().and_then(|p| {
+        if p.card.suit == Suit::Spades && p.card.rank <= Rank::Jack {
+            Some(p.position)
+        } else {
+            None
+        }
+    });
+    let mut w_behind = 0.0f32;
+    let mut w_total = 0.0f32;
+    for seat in PlayerPosition::LOOP {
+        if seat == ctx.seat {
+            continue;
+        }
+        let mut w = ctx.tracker.card_weight(ctx.seat, seat, qs);
+        if flush_leader == Some(seat) && w > 0.0 {
+            w = (w * 0.15).max(0.01);
+        }
+        w_total += w;
+        if info.is_seat_after_us(seat) {
+            w_behind += w;
+        }
+    }
+    if w_total <= 0.0 {
+        100
+    } else {
+        ((w_behind / w_total) * 100.0).round().clamp(0.0, 100.0) as i32
+    }
 }
 
 /// Value of feeding `points` penalty points to an opponent `winner != ctx.seat`.
@@ -416,7 +529,7 @@ fn feed_value(
             })
             .min()
             .unwrap_or(u32::MAX);
-        if my_score > info.snapshot.min_score || my_projected > best_other_projected {
+        if my_projected > best_other_projected {
             // Kingmaker avoidance: don't bust `winner` >= 100 when someone else beats us!
             return -(22_000 + points * 1_500);
         }
@@ -425,8 +538,8 @@ fn feed_value(
     let mut val = points * w.base_shed_perpen.max(800);
 
     if style == BotStyle::HuntLeader {
-        // We are in 1st place and max_player is near 100: push max_player over 100 to win!
-        if winner == info.snapshot.max_player {
+        // We are in 1st place and an opponent is near 100: push them over 100 to win!
+        if winner == info.max_projected_player || winner_before >= 85 {
             val += points * w.hunt_feed_perpen.max(1_000);
             if winner_before < 100 && winner_after >= 100 {
                 // Immediate match-winning bust!
@@ -448,7 +561,7 @@ fn feed_value(
         }
     }
 
-    if my_score >= 85 {
+    if my_projected >= 85 {
         val += points * w.near100_shed_perpen.max(300);
     }
 
@@ -489,13 +602,14 @@ fn capture_value(
     }
 
     let w = weights();
-    let my_score = ctx.scores.score(ctx.seat);
+    let my_projected =
+        ctx.scores.score(ctx.seat) + ctx.round.penalty_totals()[ctx.seat.index()] as u32;
     let mut val = -(w.base_capture_penalty.min(3_000) + points * w.base_capture_perpen.max(1_600));
 
-    if my_score >= 85 {
+    if my_projected >= 85 {
         val -= w.near100_self_capture_base + points * 800;
     }
-    if my_score + (points as u32) >= 100 {
+    if my_projected + (points as u32) >= 100 {
         val -= 8_000;
     }
     if style == BotStyle::HuntLeader {
@@ -574,13 +688,19 @@ fn score_slough(
     let feeding_moon_shooter = info.is_feeding_moon_shooter(ctx, lead);
 
     // 1. Target feed adjustment (for non-shooter-feed penalties; moon-defense shooter refusal
-    //    is applied flat below so low `prov_certainty_pct` can never dilute it).
+    //    and kingmaker bust refusal are applied flat below so low `prov_certainty_pct` can
+    //    never dilute them below Q♠'s +22,000 danger).
     if !feeding_moon_shooter
         && let Some(pw) = info.prov_winner
         && card_pen > 0
     {
-        let fv = feed_value(pw, card_pen, ctx, style, info);
-        score += (fv * prov_certainty_pct) / 100;
+        if info.moon_threat.is_none() && is_kingmaker_bust(pw, card_pen, ctx, info.table_penalties)
+        {
+            score -= 22_000 + card_pen * 1_500;
+        } else {
+            let fv = feed_value(pw, card_pen, ctx, style, info);
+            score += (fv * prov_certainty_pct) / 100;
+        }
     }
 
     // 2. Moon defense stopper protection: keep our highest heart when stopping a shooter.
@@ -637,12 +757,26 @@ fn score_slough(
                 Rank::Ace => 13_400,
             };
             score += heart_base;
+            let higher_h = info.higher_unseen(Suit::Hearts, card.rank.value());
+            let lower_h = info.lower_unseen(Suit::Hearts, card.rank.value());
+            if higher_h == 0 && lower_h > 0 {
+                // Live master heart: guaranteed to capture a trick if led/followed!
+                score += 2_600;
+            } else if higher_h == 1 && lower_h >= 2 {
+                score += 700;
+            }
+            if lower_h == 0 && card.rank <= Rank::Nine {
+                // Guaranteed live ducking heart: preserve it over risky mid/high cards.
+                score -= 900;
+            }
             if card.rank <= Rank::Five && info.my_max_heart_rank >= Rank::Ten.value() {
                 score -= 1_200;
             }
         }
     } else {
-        // Dangerous minor honors (and spades after Q♠ is gone): A > K > Q > J > 10 > low.
+        // Dangerous minor honors (and spades after Q♠ is gone): A > K > Q > J > 10 > low,
+        // blended with live rank (higher_unseen / lower_unseen) so live masters like 9♦
+        // when 10♦..A♦ are gone are shed before duckable honors.
         let honor_val = match card.rank {
             Rank::Ace => 4_800,
             Rank::King => 3_900,
@@ -652,6 +786,14 @@ fn score_slough(
             _ => rank_val * 90,
         };
         score += honor_val;
+
+        let higher_s = info.higher_unseen(card.suit, card.rank.value());
+        let lower_s = info.lower_unseen(card.suit, card.rank.value());
+        if higher_s == 0 && lower_s > 0 {
+            score += 2_600;
+        } else if higher_s == 1 && lower_s >= 2 {
+            score += 700;
+        }
 
         // Extra urgency to dump an unguarded high card when our lowest card in suit isn't a true exit.
         if card.rank >= Rank::Ten
@@ -729,8 +871,28 @@ fn score_follow(
                 65
             };
             if immediate_penalties > 0 {
-                let fv = feed_value(pw, immediate_penalties, ctx, style, info);
-                score += (fv * certainty) / 100;
+                if let Some(shooter) = info.moon_threat
+                    && pw != shooter
+                    && info.is_seat_after_us(shooter)
+                    && !ctx.tracker.is_void(shooter, lead)
+                    && info.higher_unseen(lead, info.prov_rank) > 0
+                {
+                    // Shooter acts after us and can overtake `pw`'s provisional card!
+                    // Blend the risk of feeding the shooter vs a fellow defender winning.
+                    let higher_than_prov = info.higher_unseen(lead, info.prov_rank);
+                    let non_void_total = info.non_void_opponents_total(ctx, lead).max(1) as f64;
+                    let p_shooter_wins = ((1.0
+                        - (1.0 - 1.0 / non_void_total).powi(higher_than_prov as i32))
+                        * 100.0)
+                        .round()
+                        .clamp(10.0, 100.0) as i32;
+                    let fv_shooter = feed_value(shooter, immediate_penalties, ctx, style, info);
+                    let fv_pw = feed_value(pw, immediate_penalties, ctx, style, info);
+                    score += (p_shooter_wins * fv_shooter + (100 - p_shooter_wins) * fv_pw) / 100;
+                } else {
+                    let fv = feed_value(pw, immediate_penalties, ctx, style, info);
+                    score += (fv * certainty) / 100;
+                }
             } else if style == BotStyle::AggressiveMoon {
                 // Losing a trick while mooning costs control.
                 score -= 2_000;
@@ -752,6 +914,29 @@ fn score_follow(
             // Clean 4th-seat win: win with our HIGHEST card (A♦ over 8♦, A♠ over 8♠ when Q♠ isn't on table)
             // to safely eliminate future losers!
             score += rank_val * weights().clean_trick_rank_multiplier;
+
+            // Bonus for cleanly shedding dangerous A♠/K♠ in 4th seat while Q♠ is still unseen,
+            // so we never duck a low guard and strand A♠/K♠.
+            if lead == Suit::Spades
+                && info.qs_unseen_outside_hand
+                && matches!(card.rank, Rank::Ace | Rank::King)
+            {
+                if info.my_spade_guards <= 2 {
+                    score += 5_500;
+                } else if info.my_spade_guards == 3 {
+                    score += 2_500;
+                }
+            } else if matches!(lead, Suit::Clubs | Suit::Diamonds)
+                && matches!(card.rank, Rank::Ace | Rank::King)
+                && info.my_suit_counts[suit_index(lead)] <= 2
+                && has_safe_exit_after(ctx, info, card)
+            {
+                // Cleanly shed bare/doubleton A♦/K♦/A♣/K♣ when we have a safe exit afterward.
+                score += 1_200;
+            } else if ctx.round.is_first_trick() && card.rank >= Rank::Queen {
+                // Trick 1 is penalty-free: shed dangerous high Clubs cleanly.
+                score += 1_200;
+            }
 
             if let Some(shooter) = info.moon_threat {
                 // Overtaking a shooter's clean side-suit lead strips their lead and denies tempo!
@@ -802,23 +987,36 @@ fn score_follow(
 
     let p_win = prob_win_trick(higher_unseen, unseen_suit, non_void_after, total_non_void);
 
+    let qs_behind_pct =
+        if lead == Suit::Spades && info.qs_unseen_outside_hand && card.rank > Rank::Queen {
+            qs_behind_risk_pct(ctx, info, non_void_after)
+        } else {
+            0
+        };
+
     // Estimate expected additional penalties dumped by seats acting after us.
     let expected_extra_pen: i32 = if ctx.round.is_first_trick() {
         0
     } else if lead == Suit::Hearts {
-        non_void_after as i32
+        let mut extra = non_void_after as i32;
+        if void_after > 0 {
+            let qs_void_behind = info
+                .qs_known_holder
+                .is_some_and(|h| info.is_seat_after_us(h) && ctx.tracker.is_void(h, Suit::Hearts));
+            if qs_void_behind {
+                extra += 13;
+            } else if info.qs_unseen_outside_hand {
+                extra += (void_after as i32) * 5;
+            }
+        }
+        extra
     } else {
         let mut extra = 0i32;
 
-        // Playing A♠/K♠ in 2nd/3rd seat while Q♠ is unseen behind us is lethal!
-        if lead == Suit::Spades && info.qs_unseen_outside_hand && card.rank > Rank::Queen {
-            let qs_behind = match info.qs_known_holder {
-                Some(holder) => info.is_seat_after_us(holder),
-                None => non_void_after > 0,
-            };
-            if qs_behind {
-                extra += 11;
-            }
+        // Playing A♠/K♠ in 2nd/3rd seat while Q♠ is unseen behind us is lethal;
+        // scale risk by Bayesian Q♠ probability on seats behind us.
+        if qs_behind_pct > 0 {
+            extra += (11 * qs_behind_pct + 50) / 100;
         }
 
         // Known-void opponents acting behind us will slough!
@@ -894,20 +1092,18 @@ fn score_follow(
     // Standard Cautious / HuntLeader 2nd/3rd seat overtaking:
     let mut score = (p_win * capture_value(expected_total_pen, ctx, style, info)) / 100;
 
-    // Explicit extra penalty for throwing A♠/K♠ into unseen Q♠ behind us.
-    if lead == Suit::Spades && info.qs_unseen_outside_hand && card.rank > Rank::Queen {
-        let qs_behind = match info.qs_known_holder {
-            Some(holder) => info.is_seat_after_us(holder),
-            None => non_void_after > 0,
-        };
-        if qs_behind {
-            score -= 10_000;
-        }
+    // Explicit extra penalty for throwing A♠/K♠ into unseen Q♠ behind us,
+    // scaled by Bayesian Q♠ likelihood on seats acting after us.
+    if qs_behind_pct > 0 {
+        score -= (10_000 * qs_behind_pct) / 100;
     }
 
     if ctx.round.is_first_trick() {
-        // Trick 1 is penalty-free: shedding high clubs (A♣/K♣) cleanly is strong!
+        // Trick 1 is penalty-free: shedding high clubs (A♣/K♣/Q♣) cleanly beats ducking mid clubs!
         score += rank_val * 180;
+        if card.rank >= Rank::Queen {
+            score += 1_200;
+        }
     } else if expected_total_pen == 0 {
         // Clean mid-trick play: avoid casually taking the lead with a middle card when
         // opponents act behind us, especially if void danger looms.
@@ -941,8 +1137,24 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
     let non_void_opps = 3usize.saturating_sub(void_opps);
     let p_win = prob_win_trick(higher_unseen, unseen_suit, non_void_opps, non_void_opps);
 
-    // 1. AggressiveMoon leading: run master side suits before tipping off defenders with hearts!
+    // 1. AggressiveMoon leading: run master side suits before tipping off defenders with hearts,
+    //    or duck a single unavoidable clean side-suit loser early before defenders void out!
     if style == BotStyle::AggressiveMoon {
+        if !ctx.round.hearts_broken()
+            && info.cards_left > 3
+            && card.suit != Suit::Hearts
+            && !card.is_queen_of_spades()
+            && higher_unseen > 0
+            && !(higher_unseen == 1 && suit_count >= 4)
+            && !(suit_count >= 6 && info.my_max_rank_by_suit[s_idx] >= Rank::King.value())
+            && void_opps == 0
+            && unseen_suit >= 3
+        {
+            let (_, losers, _) = super::evaluate_moon_hand(ctx);
+            if losers == 1 {
+                return 24_000 - rank_val * 80;
+            }
+        }
         let mut score: i32 = 0;
         if higher_unseen == 0 {
             score += 12_000 + rank_val * 250;
@@ -971,6 +1183,11 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
             return -25_000;
         }
         if card.suit == Suit::Hearts {
+            if ctx.tracker.is_void(shooter, Suit::Hearts) {
+                // Shooter is known void in Hearts: leading ANY Heart guarantees a defender
+                // takes penalties and breaks the moon! Prefer a low Heart to stay safe.
+                return 14_000 + (15 - rank_val) * 100;
+            }
             if higher_unseen == 0 {
                 // Guaranteed to capture a heart trick ourselves and break the moon!
                 return 14_000 + rank_val * 100;
@@ -1119,14 +1336,21 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
     }
 
     // Endgame exit-card preservation (`cards_left <= 5`): avoid burning our only true exit card
-    // (`lower_unseen == 0`) when we still have stranded high honors to escape later.
+    // (`lower_unseen == 0`) when we still have stranded high honors or live masters (in this suit
+    // or any other suit) to escape later.
     if info.cards_left <= 5
         && info.lower_unseen(card.suit, card.rank.value()) == 0
         && info.my_low_card_count == 1
-        && suit_count >= 2
-        && info.my_max_rank_by_suit[s_idx] >= Rank::Jack.value()
     {
-        score -= 900;
+        let has_stranded_danger = ctx.hand().iter().any(|&other| {
+            other != card
+                && (other.rank >= Rank::Jack
+                    || (info.higher_unseen(other.suit, other.rank.value()) == 0
+                        && info.lower_unseen(other.suit, other.rank.value()) > 0))
+        });
+        if has_stranded_danger {
+            score -= 900;
+        }
     }
 
     score
@@ -2526,6 +2750,179 @@ mod tests {
         assert!(
             (65..=85).contains(&p_qd),
             "expected Q♦ p_win in 65..=85, got {p_qd}"
+        );
+    }
+
+    #[test]
+    fn prob_win_trick_is_monotonic_at_full_higher_unseen() {
+        assert_eq!(prob_win_trick(4, 4, 2, 2), 0);
+        assert_eq!(prob_win_trick(4, 4, 1, 2), 4);
+        let mut prev = 100;
+        for higher in 0..=6 {
+            let p = prob_win_trick(higher, 6, 2, 2);
+            assert!(
+                p <= prev,
+                "prob_win_trick must be monotonic: higher={higher} gave {p} > prev {prev}"
+            );
+            prev = p;
+        }
+    }
+
+    #[test]
+    fn has_safe_exit_after_skips_unbroken_hearts_and_high_win_prob_honors() {
+        let seat = PlayerPosition::South;
+        // South holds A♦, K♦ (only A♦ played), 2♥ (hearts unbroken!), 4♣ (all other clubs played).
+        let round = build_round(
+            seat,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                ],
+            ],
+            &[],
+            false, // hearts NOT broken!
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let info = PublicTrickInfo::build(&ctx);
+        // After playing Q♣, remaining hand is [K♦, 2♥].
+        // 2♥ cannot be led (hearts unbroken and K♦ is non-Heart), and K♦ has p_win > 45!
+        assert!(
+            !has_safe_exit_after(&ctx, &info, Card::new(Rank::Queen, Suit::Clubs)),
+            "unbroken 2♥ and high-p_win K♦ must not count as safe exits"
+        );
+    }
+
+    #[test]
+    fn endgame_preserves_singleton_exit_when_stranded_master_in_other_suit() {
+        // 4 cards left: [2♣ (sole true exit!), 7♦ (duckable), A♦ (stranded master), 9♥].
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            seat,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Clubs),
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Clubs),
+                    Card::new(Rank::Queen, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Queen, Suit::Clubs),
+                    Card::new(Rank::Jack, Suit::Diamonds),
+                    Card::new(Rank::Ten, Suit::Diamonds),
+                ],
+            ],
+            &[],
+            true,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        // Mark 2♦..4♦ revealed so 7♦ is NOT a true exit (5♦, 6♦ still unseen), only 2♣ is!
+        for r in [Rank::Two, Rank::Three, Rank::Four] {
+            tracker.note_card_revealed(Card::new(r, Suit::Diamonds));
+        }
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let info = PublicTrickInfo::build(&ctx);
+        assert_eq!(info.my_low_card_count, 1);
+        let s_2c = score_candidate(
+            Card::new(Rank::Two, Suit::Clubs),
+            &ctx,
+            BotStyle::Cautious,
+            &info,
+        );
+        // Build identical hand WITHOUT stranded A♦ (replace A♦ with 8♦ so no Jack+ / live master)
+        let round_no_master = build_round(
+            seat,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Clubs),
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Clubs),
+                    Card::new(Rank::Queen, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Queen, Suit::Clubs),
+                    Card::new(Rank::Jack, Suit::Diamonds),
+                    Card::new(Rank::Ten, Suit::Diamonds),
+                ],
+            ],
+            &[],
+            true,
+        );
+        let mut tracker2 = UnseenTracker::new();
+        tracker2.reset_for_round(&round_no_master);
+        for r in [Rank::Two, Rank::Three, Rank::Four] {
+            tracker2.note_card_revealed(Card::new(r, Suit::Diamonds));
+        }
+        let ctx2 = make_ctx(
+            seat,
+            &round_no_master,
+            &scores,
+            &tracker2,
+            BotDifficulty::NormalHeuristic,
+        );
+        let info2 = PublicTrickInfo::build(&ctx2);
+        let s_2c_no_master = score_candidate(
+            Card::new(Rank::Two, Suit::Clubs),
+            &ctx2,
+            BotStyle::Cautious,
+            &info2,
+        );
+        assert!(
+            s_2c <= s_2c_no_master - 900,
+            "singleton 2♣ exit must be penalized by -900 when stranded A♦ sits in another suit (got {s_2c} vs {s_2c_no_master})"
         );
     }
 }
