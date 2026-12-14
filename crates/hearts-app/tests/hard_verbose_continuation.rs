@@ -101,7 +101,13 @@ fn hard_verbose_contains_continuation_terms() {
     assert!(legal.contains(&Card::new(Rank::Queen, Suit::Spades)));
     assert!(legal.contains(&Card::new(Rank::Five, Suit::Diamonds)));
 
+    unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+    }
     let verbose = PlayPlannerHard::explain_candidates_verbose(&legal, &ctx);
+    unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+    }
     // Find entries for QS and 5D
     let mut qs = None;
     let mut d5 = None;

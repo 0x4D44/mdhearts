@@ -99,6 +99,8 @@ fn hard_widetier_flip_constructed() {
     ];
 
     unsafe {
+        // Legacy shallow Wide-tier continuation test
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
         // Deterministic and within-step budget
         std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
         std::env::set_var("MDH_HARD_TEST_STEPS", "140");
@@ -163,6 +165,7 @@ fn hard_widetier_flip_constructed() {
     );
 
     unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
         std::env::remove_var("MDH_HARD_DETERMINISTIC");
         std::env::remove_var("MDH_HARD_TEST_STEPS");
         std::env::remove_var("MDH_HARD_PHASEB_TOPK");

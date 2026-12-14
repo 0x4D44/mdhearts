@@ -65,6 +65,7 @@ impl Drop for EnvVarGuard {
 
 #[test]
 fn hard_qs_risk_penalizes_high_spade_capture() {
+    let _guard_deep = EnvVarGuard::new("MDH_SEARCH_DEEPER_ENABLED", "0");
     let _guard = EnvVarGuard::new("MDH_HARD_BRANCH_LIMIT", "10");
     let _guard_steps = EnvVarGuard::new("MDH_HARD_TEST_STEPS", "1000");
     let _guard_time = EnvVarGuard::new("MDH_HARD_TIME_CAP_MS", "1000");

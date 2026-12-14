@@ -107,8 +107,19 @@ fn hard_increases_margin_for_leader_feed_qs() {
     assert!(legal.contains(&Card::new(Rank::Queen, Suit::Spades)));
     assert!(legal.contains(&Card::new(Rank::Five, Suit::Diamonds)));
 
+    // Verify default PIMC engine also picks Q♠ to feed the leader
+    let default_choice = PlayPlannerHard::choose(&legal, &ctx_hard).unwrap();
+    assert_eq!(default_choice, Card::new(Rank::Queen, Suit::Spades));
+
+    // Legacy shallow continuation margin comparison (same base PlayPlanner scale)
+    unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+    }
     let normal_expl = PlayPlanner::explain_candidates(&legal, &ctx_normal);
     let hard_expl = PlayPlannerHard::explain_candidates(&legal, &ctx_hard);
+    unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+    }
 
     let score_of = |list: &Vec<(Card, i32)>, card: Card| -> i32 {
         list.iter()

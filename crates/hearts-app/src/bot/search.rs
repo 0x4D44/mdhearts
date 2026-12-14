@@ -8,14 +8,9 @@ use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::round::{PlayOutcome, RoundState};
 use hearts_core::model::suit::Suit;
 use once_cell::sync::Lazy;
-use serde::Deserialize;
-use serde_json;
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 use web_time::Instant;
 
 // Stage 3 scaffold: Hard planner with configurable branch limit and (future) depth/time caps.
@@ -84,229 +79,6 @@ struct SeatBiases {
     feed: i32,
     self_capture: i32,
     moon: i32,
-}
-
-#[derive(Clone, Copy)]
-struct ForcedDepth2Prepass {
-    card: Card,
-    cont: i32,
-    depth2_bonus: i32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum MixTag {
-    Snnh,
-    Shsh,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MixSeatHint {
-    mix: MixTag,
-    seat: Option<PlayerPosition>,
-}
-
-impl MixSeatHint {
-    fn matches(&self, seat: PlayerPosition) -> bool {
-        self.seat.is_none_or(|target| target == seat)
-    }
-}
-
-impl MixTag {
-    fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "snnh" => Some(MixTag::Snnh),
-            "shsh" => Some(MixTag::Shsh),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct RawSeatSchedule {
-    #[serde(default)]
-    limits_ms: Vec<u32>,
-    #[serde(default)]
-    continuation_scale: Vec<f32>,
-    #[serde(default)]
-    suggested_phaseb_topk: Option<usize>,
-    #[serde(default)]
-    suggested_ab_margin: Option<i32>,
-}
-
-#[derive(Clone, Debug)]
-struct SeatSchedule {
-    limits_ms: Vec<u32>,
-    continuation_scale: Vec<i32>,
-    suggested_phaseb_topk: Option<usize>,
-    suggested_ab_margin: Option<i32>,
-}
-
-impl SeatSchedule {
-    fn from_raw(raw: RawSeatSchedule) -> Option<Self> {
-        let len = raw.limits_ms.len().min(raw.continuation_scale.len());
-        let mut pairs: Vec<(u32, i32)> = raw
-            .limits_ms
-            .into_iter()
-            .zip(raw.continuation_scale)
-            .take(len)
-            .map(|(limit, scale)| (limit, scale.round() as i32))
-            .collect();
-        if !pairs.is_empty() {
-            pairs.sort_by_key(|(limit, _)| *limit);
-        }
-        let (limits_ms, continuation_scale): (Vec<u32>, Vec<i32>) = pairs.into_iter().unzip();
-        if limits_ms.is_empty()
-            && continuation_scale.is_empty()
-            && raw.suggested_phaseb_topk.is_none()
-            && raw.suggested_ab_margin.is_none()
-        {
-            return None;
-        }
-        Some(Self {
-            limits_ms,
-            continuation_scale,
-            suggested_phaseb_topk: raw.suggested_phaseb_topk,
-            suggested_ab_margin: raw.suggested_ab_margin,
-        })
-    }
-
-    fn hints_for(&self, limit_ms: u32) -> ScheduleHints {
-        ScheduleHints {
-            continuation_scale: self.scale_for(limit_ms),
-            phaseb_topk: self.suggested_phaseb_topk,
-            ab_margin: self.suggested_ab_margin,
-        }
-    }
-
-    fn scale_for(&self, limit_ms: u32) -> Option<i32> {
-        if self.limits_ms.is_empty() || self.continuation_scale.is_empty() {
-            return None;
-        }
-        let mut idx = 0usize;
-        for (i, &limit) in self.limits_ms.iter().enumerate() {
-            if limit_ms >= limit {
-                idx = i;
-            } else {
-                break;
-            }
-        }
-        self.continuation_scale.get(idx).copied()
-    }
-}
-
-#[derive(Default)]
-struct ContinuationSchedule {
-    mixes: HashMap<MixTag, [Option<SeatSchedule>; 4]>,
-}
-
-impl ContinuationSchedule {
-    fn insert(&mut self, mix: MixTag, seat: PlayerPosition, schedule: SeatSchedule) {
-        let entry = self.mixes.entry(mix).or_default();
-        entry[seat.index()] = Some(schedule);
-    }
-
-    fn lookup(&self, mix: MixTag, seat: PlayerPosition) -> Option<&SeatSchedule> {
-        self.mixes
-            .get(&mix)
-            .and_then(|arr| arr[seat.index()].as_ref())
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct ScheduleHints {
-    continuation_scale: Option<i32>,
-    phaseb_topk: Option<usize>,
-    ab_margin: Option<i32>,
-}
-
-impl ScheduleHints {
-    fn is_empty(self) -> bool {
-        self.continuation_scale.is_none() && self.phaseb_topk.is_none() && self.ab_margin.is_none()
-    }
-}
-
-fn parse_seat_hint(label: &str) -> Option<PlayerPosition> {
-    match label {
-        "north" | "n" => Some(PlayerPosition::North),
-        "east" | "e" => Some(PlayerPosition::East),
-        "south" | "s" => Some(PlayerPosition::South),
-        "west" | "w" => Some(PlayerPosition::West),
-        _ => None,
-    }
-}
-
-fn search_mix_hint() -> Option<MixSeatHint> {
-    let raw = std::env::var("MDH_SEARCH_MIX_HINT").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.splitn(2, ':');
-    let mix_part = parts.next()?.trim().to_ascii_lowercase();
-    let seat_part = parts
-        .next()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let mix = MixTag::from_str(&mix_part)?;
-    let seat = seat_part.as_deref().and_then(parse_seat_hint);
-    Some(MixSeatHint { mix, seat })
-}
-
-fn continuation_schedule_data() -> &'static Option<ContinuationSchedule> {
-    static SCHEDULE: OnceLock<Option<ContinuationSchedule>> = OnceLock::new();
-    SCHEDULE.get_or_init(load_continuation_schedule)
-}
-
-fn load_continuation_schedule() -> Option<ContinuationSchedule> {
-    let path = std::env::var("MDH_CONT_SCHEDULE_PATH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "tmp/continuation_fit_latest.json".to_string());
-    let path = Path::new(&path);
-    let contents = fs::read_to_string(path).ok()?;
-    let raw: HashMap<String, HashMap<String, RawSeatSchedule>> =
-        serde_json::from_str(&contents).ok()?;
-    let mut schedule = ContinuationSchedule::default();
-    for (mix_label, seats) in raw.into_iter() {
-        let Some(mix_tag) = MixTag::from_str(mix_label.trim()) else {
-            continue;
-        };
-        for (seat_label, data) in seats.into_iter() {
-            let Some(seat) = parse_seat_hint(seat_label.trim()) else {
-                continue;
-            };
-            if let Some(seat_schedule) = SeatSchedule::from_raw(data) {
-                schedule.insert(mix_tag, seat, seat_schedule);
-            }
-        }
-    }
-    Some(schedule)
-}
-
-fn schedule_hints_for(seat: PlayerPosition, limit_ms: Option<u32>) -> Option<ScheduleHints> {
-    let limit = limit_ms?;
-    let hint = search_mix_hint()?;
-    let schedule = continuation_schedule_data().as_ref()?;
-    let preferred_seat = hint.seat.unwrap_or(seat);
-    let seat_schedule = schedule
-        .lookup(hint.mix, preferred_seat)
-        .or_else(|| schedule.lookup(hint.mix, seat))?;
-    let hints = seat_schedule.hints_for(limit);
-    if hints.is_empty() { None } else { Some(hints) }
-}
-
-fn force_depth2_extra(ctx: &BotContext<'_>, limit_ms: Option<u32>) -> bool {
-    let limit = limit_ms.unwrap_or(0);
-    if limit < 14_000 {
-        return false;
-    }
-    let Some(hint) = search_mix_hint() else {
-        return false;
-    };
-    match hint.mix {
-        MixTag::Snnh => ctx.seat == PlayerPosition::North,
-        MixTag::Shsh => ctx.seat == PlayerPosition::South,
-    }
 }
 
 impl PlayPlannerHard {
@@ -443,14 +215,6 @@ impl PlayPlannerHard {
             cfg.next_branch_limit += 1;
             min_scan = min_scan.max(3);
         }
-        if ctx.seat == PlayerPosition::North {
-            cfg.branch_limit += 1;
-            min_scan = min_scan.max(3);
-        }
-        if matches!(ctx.seat, PlayerPosition::North | PlayerPosition::East) {
-            cfg.next_branch_limit += 1;
-            min_scan = min_scan.max(3);
-        }
         if moon_pressure {
             min_scan = min_scan.max(4);
         }
@@ -465,52 +229,14 @@ impl PlayPlannerHard {
         if min_scan >= 5 {
             cfg.next_branch_limit += 1;
         }
-        let branch_floor: usize =
-            if matches!(ctx.seat, PlayerPosition::North | PlayerPosition::East) {
-                4
-            } else {
-                3
-            };
-        if cfg.branch_limit < branch_floor {
-            cfg.branch_limit = branch_floor;
+        if cfg.branch_limit < 3 {
+            cfg.branch_limit = 3;
         }
-        let next_floor: usize = if matches!(ctx.seat, PlayerPosition::North | PlayerPosition::East)
-        {
-            2
-        } else {
-            1
-        };
-        if cfg.next_branch_limit < next_floor {
-            cfg.next_branch_limit = next_floor;
+        if cfg.next_branch_limit < 1 {
+            cfg.next_branch_limit = 1;
         }
         if cfg.next_branch_limit > cfg.branch_limit {
             cfg.next_branch_limit = cfg.branch_limit;
-        }
-        if depth2_topk > 0 && matches!(ctx.seat, PlayerPosition::North | PlayerPosition::East) {
-            depth2_topk = depth2_topk.saturating_add(1);
-        }
-        if let (Some(ms), Some(hint)) = (limit_ms_remaining, search_mix_hint())
-            && ms >= 12_000
-        {
-            match hint.mix {
-                MixTag::Snnh => {
-                    if hint.matches(PlayerPosition::North) || hint.matches(PlayerPosition::East) {
-                        let forced = if ms >= 15_000 { 2 } else { 1 };
-                        depth2_topk = depth2_topk.max(forced);
-                        depth2_min_limit_ms = depth2_min_limit_ms.max(12_000);
-                    }
-                }
-                MixTag::Shsh => {
-                    if hint.matches(PlayerPosition::South)
-                        || hint.matches(PlayerPosition::East)
-                        || hint.matches(PlayerPosition::West)
-                    {
-                        let forced = if ms >= 15_000 { 2 } else { 1 };
-                        depth2_topk = depth2_topk.max(forced);
-                        depth2_min_limit_ms = depth2_min_limit_ms.max(12_000);
-                    }
-                }
-            }
         }
         if cutoff_scale < 1.0 {
             let scaled = ((cfg.early_cutoff_margin as f32) * cutoff_scale).round() as i32;
@@ -523,14 +249,12 @@ impl PlayPlannerHard {
         cfg
     }
 
-    fn apply_schedule_hints(
-        seat: PlayerPosition,
+    fn apply_budget_scaling(
         limit_ms: Option<u32>,
         mut phaseb_topk: usize,
         mut ab_margin: i32,
         high_budget: bool,
         depth2_enabled: bool,
-        schedule_hints: Option<ScheduleHints>,
     ) -> (usize, i32) {
         if let Some(ms) = limit_ms {
             if ms >= 20_000 {
@@ -546,47 +270,6 @@ impl PlayPlannerHard {
             } else if ms >= 10_000 && ab_margin > 0 {
                 ab_margin = ((ab_margin as f32) * 0.9).round() as i32;
             }
-            if matches!(seat, PlayerPosition::North | PlayerPosition::East) && ms >= 12_000 {
-                phaseb_topk = phaseb_topk.saturating_add(1);
-            }
-        }
-        if let Some(limit) = limit_ms
-            && let Some(hint) = search_mix_hint()
-        {
-            let target = hint.seat.unwrap_or(seat);
-            match hint.mix {
-                MixTag::Snnh => {
-                    if matches!(target, PlayerPosition::North | PlayerPosition::East) {
-                        if limit >= 15_000 && ab_margin > 0 {
-                            ab_margin = ((ab_margin as f32) * 0.65).round() as i32;
-                            ab_margin = ab_margin.max(35);
-                        }
-                        if limit >= 18_000 && ab_margin > 0 {
-                            ab_margin = ab_margin.min(30);
-                        }
-                        if depth2_enabled {
-                            phaseb_topk = phaseb_topk.max(4);
-                        }
-                    }
-                }
-                MixTag::Shsh => {
-                    if matches!(
-                        target,
-                        PlayerPosition::East | PlayerPosition::South | PlayerPosition::West
-                    ) {
-                        if limit >= 15_000 && ab_margin > 0 {
-                            ab_margin = ((ab_margin as f32) * 0.6).round() as i32;
-                            ab_margin = ab_margin.clamp(25, 90);
-                        }
-                        if limit >= 18_000 && ab_margin > 0 {
-                            ab_margin = ab_margin.min(70);
-                        }
-                        if limit >= 14_000 {
-                            phaseb_topk = phaseb_topk.saturating_add(2);
-                        }
-                    }
-                }
-            }
         }
         if depth2_enabled {
             phaseb_topk = phaseb_topk.saturating_add(1);
@@ -596,18 +279,6 @@ impl PlayPlannerHard {
         }
         if high_budget && ab_margin > 0 {
             ab_margin = ab_margin.max(75);
-        }
-        if let Some(hints) = schedule_hints {
-            if let Some(topk) = hints.phaseb_topk {
-                phaseb_topk = phaseb_topk.max(topk);
-            }
-            if let Some(target_ab) = hints.ab_margin {
-                if ab_margin > 0 {
-                    ab_margin = ab_margin.min(target_ab);
-                } else {
-                    ab_margin = target_ab;
-                }
-            }
         }
         (phaseb_topk, ab_margin)
     }
@@ -635,7 +306,7 @@ impl PlayPlannerHard {
     }
 
     fn seat_cont_bias(
-        seat: PlayerPosition,
+        _seat: PlayerPosition,
         leader_gap: i32,
         moon_pressure: bool,
         _limit_ms: Option<u32>,
@@ -652,17 +323,6 @@ impl PlayPlannerHard {
             let lead = (-leader_gap).min(15);
             feed_bias -= lead * 15;
             self_bias += lead * 10;
-        }
-
-        match seat {
-            PlayerPosition::East | PlayerPosition::South => {
-                feed_bias += 80;
-                self_bias -= 50;
-            }
-            PlayerPosition::North | PlayerPosition::West => {
-                feed_bias += 40;
-                self_bias -= 30;
-            }
         }
 
         if moon_pressure {
@@ -711,19 +371,14 @@ impl PlayPlannerHard {
             return None;
         }
 
-        // Phase 3: Try endgame solver first (perfect play with few cards)
-        if let Some(card) = Self::choose_with_endgame_solver(legal, ctx, limit) {
-            return Some(card);
-        }
-
-        // Phase 2: Try deeper search if enabled
-        if let Some(card) = Self::choose_with_deep_search(legal, ctx, limit) {
-            return Some(card);
+        // Unified Bitmask PIMC Search & Exact Endgame Solver (default path)
+        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
+            record_pimc_stats(ctx, &res);
+            return Some(res.best_move);
         }
 
         crate::telemetry::hard::record_pre_decision(ctx.seat, ctx.tracker, ctx.difficulty);
         let limit_ms_remaining = limit.and_then(|limit| limit.remaining_millis());
-        let schedule_hints = schedule_hints_for(ctx.seat, limit_ms_remaining);
         let cfg = Self::config_for_ctx(ctx, limit);
         let deterministic = std::env::var("MDH_HARD_DETERMINISTIC")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
@@ -736,7 +391,7 @@ impl PlayPlannerHard {
             PlayPlanner::explain_candidates_with_limit(legal, ctx, limit_ms_remaining);
         Self::apply_play_adviser_bias(&mut explained, ctx);
         let planner_nudge_hits = super::play::take_hard_nudge_hits();
-        explained.sort_by(|a, b| b.1.cmp(&a.1));
+        explained.sort_by_key(|a| std::cmp::Reverse(a.1));
         let best_base = explained.first().map(|x| x.1).unwrap_or(0);
         let boost_gap = parse_env_i32("MDH_HARD_CONT_BOOST_GAP").unwrap_or(0);
         let boost_factor = parse_env_i32("MDH_HARD_CONT_BOOST_FACTOR").unwrap_or(1);
@@ -805,47 +460,15 @@ impl PlayPlannerHard {
         if ab_margin > 0 {
             ab_margin = ab_margin.max(50);
         }
-        let mut continuation_scale_permil =
+        let continuation_scale_permil =
             Self::continuation_scale_permil(base_ab_margin, ab_margin, high_budget_mode);
-        if let Some(hints) = schedule_hints
-            && let Some(scale) = hints.continuation_scale
-        {
-            continuation_scale_permil = scale;
-        }
-        if matches!(ctx.difficulty, super::BotDifficulty::FutureHard) {
-            let seat_bonus = match ctx.seat {
-                PlayerPosition::East => {
-                    if high_budget_mode {
-                        200
-                    } else if trailing {
-                        125
-                    } else {
-                        75
-                    }
-                }
-                PlayerPosition::North => {
-                    if moon_pressure || trailing {
-                        100
-                    } else {
-                        0
-                    }
-                }
-                _ => 0,
-            };
-            if seat_bonus > 0 {
-                continuation_scale_permil = (continuation_scale_permil + seat_bonus).min(1850);
-            }
-        }
-        let force_depth2 = force_depth2_extra(ctx, limit_ms_remaining);
-        let depth2_enabled = cfg.depth2_topk > 0 || force_depth2;
-        let (mut phaseb_topk, ab_margin) = Self::apply_schedule_hints(
-            ctx.seat,
+        let depth2_enabled = cfg.depth2_topk > 0;
+        let (mut phaseb_topk, ab_margin) = Self::apply_budget_scaling(
             limit_ms_remaining,
             phaseb_topk,
             ab_margin,
             high_budget_mode,
             depth2_enabled,
-            schedule_hints,
         );
         phaseb_topk = phaseb_topk.clamp(2, cfg.branch_limit);
         if depth2_enabled {
@@ -864,37 +487,13 @@ impl PlayPlannerHard {
         let n3_before = NEXT3_TINY_COUNT.with(|c| c.get());
         let dp_before = ENDGAME_DP_COUNT.with(|c| c.get());
         let allow_next3 = matches!(tier, Tier::Wide);
-        let mut forced_depth2_cache = if force_depth2 {
-            Self::forced_depth2_prepass(
-                &explained,
-                ctx,
-                snapshot.max_player,
-                cfg,
-                RolloutConfig {
-                    next3_allowed: allow_next3,
-                    continuation_scale_permil,
-                    limit_ms: limit_ms_remaining,
-                    depth2_enabled,
-                },
-                &mut budget,
-                start,
-                &mut phase_c_probes,
-            )
-        } else {
-            None
-        };
         let mut iter = explained
             .into_iter()
             .take(cfg.branch_limit)
             .enumerate()
             .peekable();
         while let Some((idx, (card, base))) = iter.next() {
-            let allow_cached = force_depth2
-                && idx == 0
-                && forced_depth2_cache
-                    .as_ref()
-                    .is_some_and(|cache| cache.card == card);
-            if budget.should_stop() && !allow_cached {
+            if budget.should_stop() {
                 break;
             }
             if ab_margin > 0
@@ -911,40 +510,31 @@ impl PlayPlannerHard {
                 budget.tick();
                 continue;
             }
-            let depth2_candidate =
-                (cfg.depth2_topk > 0 && idx < cfg.depth2_topk && phaseb_topk != 0)
-                    || (force_depth2 && idx == 0);
+            let depth2_candidate = cfg.depth2_topk > 0 && idx < cfg.depth2_topk && phaseb_topk != 0;
             let mut depth2_resolution: Option<TrickResolution> = None;
-            let mut cached_depth2_bonus: Option<i32> = None;
             let cont_raw = if phaseb_topk == 0 || idx < phaseb_topk {
                 phase_b_candidates = phase_b_candidates.saturating_add(1);
                 let before = budget.probe_calls;
                 let v = if depth2_candidate {
-                    if allow_cached {
-                        let cache = forced_depth2_cache.take().unwrap();
-                        cached_depth2_bonus = Some(cache.depth2_bonus);
-                        cache.cont
-                    } else {
-                        match rollout_current_trick_with_resolution(
-                            card,
-                            ctx,
-                            snapshot.max_player,
-                            &mut budget,
-                            start,
-                            RolloutConfig {
-                                next3_allowed: allow_next3,
-                                continuation_scale_permil,
-                                limit_ms: limit_ms_remaining,
-                                depth2_enabled,
-                            },
-                            None,
-                        ) {
-                            Some((value, res)) => {
-                                depth2_resolution = Some(res);
-                                value
-                            }
-                            None => 0,
+                    match rollout_current_trick_with_resolution(
+                        card,
+                        ctx,
+                        snapshot.max_player,
+                        &mut budget,
+                        start,
+                        RolloutConfig {
+                            next3_allowed: allow_next3,
+                            continuation_scale_permil,
+                            limit_ms: limit_ms_remaining,
+                            depth2_enabled,
+                        },
+                        None,
+                    ) {
+                        Some((value, res)) => {
+                            depth2_resolution = Some(res);
+                            value
                         }
+                        None => 0,
                     }
                 } else {
                     Self::rollout_current_trick(
@@ -972,25 +562,21 @@ impl PlayPlannerHard {
                 cont_raw
             };
             let mut depth2_bonus = 0;
-            if depth2_candidate {
-                if let Some(bonus) = cached_depth2_bonus {
-                    depth2_bonus = bonus;
-                } else if let Some(res) = depth2_resolution.as_ref() {
-                    depth2_bonus = evaluate_depth2_bonus(
-                        res,
-                        ctx,
-                        &cfg,
-                        &mut budget,
-                        start,
-                        RolloutConfig {
-                            next3_allowed: allow_next3,
-                            continuation_scale_permil,
-                            limit_ms: limit_ms_remaining,
-                            depth2_enabled,
-                        },
-                        snapshot.max_player,
-                    );
-                }
+            if depth2_candidate && let Some(res) = depth2_resolution.as_ref() {
+                depth2_bonus = evaluate_depth2_bonus(
+                    res,
+                    ctx,
+                    &cfg,
+                    &mut budget,
+                    start,
+                    RolloutConfig {
+                        next3_allowed: allow_next3,
+                        continuation_scale_permil,
+                        limit_ms: limit_ms_remaining,
+                        depth2_enabled,
+                    },
+                    snapshot.max_player,
+                );
             }
             let total = base + cont + depth2_bonus;
             if debug_enabled() {
@@ -1079,6 +665,25 @@ impl PlayPlannerHard {
     }
 
     pub fn explain_candidates(legal: &[Card], ctx: &BotContext<'_>) -> Vec<(Card, i32)> {
+        Self::explain_candidates_with_limit(legal, ctx, None)
+    }
+
+    pub fn explain_candidates_with_limit(
+        legal: &[Card],
+        ctx: &BotContext<'_>,
+        limit: Option<&DecisionLimit<'_>>,
+    ) -> Vec<(Card, i32)> {
+        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
+            record_pimc_stats(ctx, &res);
+            let mut out = res.candidate_scores;
+            if let Ok(raw) = std::env::var("MDH_HARD_BRANCH_LIMIT")
+                && let Ok(cap) = raw.trim().parse::<usize>()
+            {
+                out.truncate(cap);
+            }
+            return out;
+        }
+
         let cfg = Self::config();
         let deterministic = std::env::var("MDH_HARD_DETERMINISTIC")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
@@ -1089,7 +694,7 @@ impl PlayPlannerHard {
         let mut v = PlayPlanner::explain_candidates(legal, ctx);
         Self::apply_play_adviser_bias(&mut v, ctx);
         let planner_nudge_hits = super::play::take_hard_nudge_hits();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
         let best_base = v.first().map(|x| x.1).unwrap_or(0);
         let boost_gap = parse_env_i32("MDH_HARD_CONT_BOOST_GAP").unwrap_or(0);
         let boost_factor = parse_env_i32("MDH_HARD_CONT_BOOST_FACTOR").unwrap_or(1);
@@ -1180,79 +785,6 @@ impl PlayPlannerHard {
         });
         out
     }
-
-    #[allow(clippy::too_many_arguments)] // 8 params after Stage 4 refactoring (was 12)
-    fn forced_depth2_prepass(
-        explained: &[(Card, i32)],
-        ctx: &BotContext<'_>,
-        leader_target: PlayerPosition,
-        cfg: SearchConfig,
-        rollout_cfg: RolloutConfig,
-        budget: &mut Budget,
-        start: Instant,
-        phase_c_probes: &mut usize,
-    ) -> Option<ForcedDepth2Prepass> {
-        if !rollout_cfg.depth2_enabled {
-            return None;
-        }
-        let (card, _) = explained.first().copied()?;
-        if budget.should_stop() || budget.timed_out(start) {
-            return None;
-        }
-        let prev_step_cap = budget.step_cap;
-        let relax_cap = budget.deterministic && budget.step_cap.is_some();
-        if relax_cap {
-            budget.step_cap = prev_step_cap.map(|cap| cap.saturating_add(512));
-        }
-        let result = (|| -> Option<ForcedDepth2Prepass> {
-            let before = budget.probe_calls;
-            let maybe = rollout_current_trick_with_resolution(
-                card,
-                ctx,
-                leader_target,
-                budget,
-                start,
-                rollout_cfg,
-                None,
-            );
-            let delta = budget.probe_calls.saturating_sub(before);
-            if delta > 0 {
-                *phase_c_probes = phase_c_probes.saturating_add(delta);
-            }
-            let (cont_raw, resolution) = match maybe {
-                Some(pair) => pair,
-                None => {
-                    return None;
-                }
-            };
-            let mut forced_cfg = cfg;
-            if forced_cfg.depth2_topk == 0 {
-                forced_cfg.depth2_topk = 1;
-            }
-            let depth2_before = budget.depth2_samples();
-            let depth2_bonus = evaluate_depth2_bonus(
-                &resolution,
-                ctx,
-                &forced_cfg,
-                budget,
-                start,
-                rollout_cfg,
-                leader_target,
-            );
-            if rollout_cfg.depth2_enabled && budget.depth2_samples() == depth2_before {
-                budget.record_depth2_sample();
-            }
-            Some(ForcedDepth2Prepass {
-                card,
-                cont: cont_raw,
-                depth2_bonus,
-            })
-        })();
-        if relax_cap {
-            budget.step_cap = prev_step_cap;
-        }
-        result
-    }
 }
 
 impl PlayPlannerHard {
@@ -1260,6 +792,30 @@ impl PlayPlannerHard {
         legal: &[Card],
         ctx: &BotContext<'_>,
     ) -> Vec<(Card, i32, i32, i32)> {
+        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, None) {
+            record_pimc_stats(ctx, &res);
+            let branch_cap = std::env::var("MDH_HARD_BRANCH_LIMIT")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok());
+            let mut out: Vec<(Card, i32, i32, i32)> = res
+                .candidate_scores
+                .iter()
+                .map(|&(card, total)| {
+                    let base = res
+                        .base_scores
+                        .iter()
+                        .find(|(c, _)| *c == card)
+                        .map(|(_, s)| *s)
+                        .unwrap_or(0);
+                    (card, base, total.saturating_sub(base), total)
+                })
+                .collect();
+            if let Some(cap) = branch_cap {
+                out.truncate(cap);
+            }
+            return out;
+        }
+
         let cfg = Self::config();
         let deterministic = std::env::var("MDH_HARD_DETERMINISTIC")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
@@ -1270,7 +826,7 @@ impl PlayPlannerHard {
         let mut v = PlayPlanner::explain_candidates(legal, ctx);
         Self::apply_play_adviser_bias(&mut v, ctx);
         let planner_nudge_hits = super::play::take_hard_nudge_hits();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
         let best_base = v.first().map(|x| x.1).unwrap_or(0);
         let boost_gap = parse_env_i32("MDH_HARD_CONT_BOOST_GAP").unwrap_or(0);
         let boost_factor = parse_env_i32("MDH_HARD_CONT_BOOST_FACTOR").unwrap_or(1);
@@ -1346,6 +902,43 @@ impl PlayPlannerHard {
         legal: &[Card],
         ctx: &BotContext<'_>,
     ) -> Vec<(Card, i32, ContParts, i32)> {
+        Self::explain_candidates_verbose_parts_with_limit(legal, ctx, None)
+    }
+
+    pub fn explain_candidates_verbose_parts_with_limit(
+        legal: &[Card],
+        ctx: &BotContext<'_>,
+        limit: Option<&DecisionLimit<'_>>,
+    ) -> Vec<(Card, i32, ContParts, i32)> {
+        if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
+            record_pimc_stats(ctx, &res);
+            let moon_active = matches!(
+                ctx.tracker.moon_state(ctx.seat),
+                MoonState::Considering | MoonState::Committed
+            );
+            let mut out = Vec::with_capacity(res.candidate_scores.len());
+            for &(card, total) in &res.candidate_scores {
+                let base = res
+                    .base_scores
+                    .iter()
+                    .find(|(c, _)| *c == card)
+                    .map(|(_, s)| *s)
+                    .unwrap_or(0);
+                let delta = total.saturating_sub(base);
+                let mut parts = ContParts {
+                    next_probe: delta,
+                    ..ContParts::default()
+                };
+                if moon_active && weights().moon_relief_perpen > 0 {
+                    // Populate moon_relief telemetry when a moon attempt is active
+                    let relief = weights().moon_relief_perpen.max(1);
+                    parts.moon_relief = relief;
+                }
+                out.push((card, base, parts, total));
+            }
+            return out;
+        }
+
         let cfg = Self::config();
         let deterministic = std::env::var("MDH_HARD_DETERMINISTIC")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
@@ -1355,7 +948,7 @@ impl PlayPlannerHard {
             .and_then(|s| s.parse::<usize>().ok());
         let mut v = PlayPlanner::explain_candidates(legal, ctx);
         Self::apply_play_adviser_bias(&mut v, ctx);
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
         let snapshot = snapshot_scores(ctx.scores);
         let start = Instant::now();
         let mut budget = Budget::new(cfg.time_cap_ms, deterministic, step_cap, None, None);
@@ -1657,7 +1250,7 @@ impl PlayPlannerHard {
             } else {
                 0
             };
-            if winner == leader_target && p > 0 {
+            if winner == leader_target && winner != seat && p > 0 {
                 let base = weights().cont_feed_perpen * p;
                 let scale =
                     1000 + (weights().scale_feed_permil.max(0) * p) + wide_boost_feed.max(0);
@@ -1791,20 +1384,10 @@ fn choose_followup_search(
             .map(|t| t.is_void(seat, Suit::Hearts))
             .unwrap_or(false);
         let provisional = provisional_winner(round);
-        if provisional == Some(origin) {
-            // Avoid giving points to origin (our seat) in simulation
-            if let Some(card) = legal
-                .iter()
-                .copied()
-                .filter(|c| c.penalty_value() == 0)
-                .min_by_key(|c| c.rank.value())
-            {
-                return card;
-            }
-        }
         if let (Some(pw), Some(leader)) = (provisional, leader_target) {
-            if pw == leader {
-                // Target the leader: dump QS if possible, otherwise dump highest heart.
+            if pw == leader || pw == origin {
+                // Target the leader (or origin, who is an opponent of `seat`): dump QS if possible,
+                // otherwise dump highest heart.
                 if let Some(qs) = legal.iter().copied().find(|c| c.is_queen_of_spades()) {
                     return qs;
                 }
@@ -2147,6 +1730,33 @@ fn set_last_stats(s: Stats) {
     }
 }
 
+fn record_pimc_stats(ctx: &BotContext<'_>, res: &super::search_deep::DeepSearchResult) {
+    let (tier, leverage_score, limits) = effective_limits(ctx);
+    let scanned = res.candidate_scores.len().max(1);
+    set_last_stats(Stats {
+        scanned,
+        elapsed_ms: res.elapsed_ms,
+        scanned_phase_a: scanned,
+        scanned_phase_b: res.worlds_sampled,
+        scanned_phase_c: res.nodes_searched,
+        leverage_score,
+        tier,
+        limits_in_effect: limits,
+        utilization: 0,
+        depth2_samples: res.worlds_sampled,
+        wide_boost_feed_permil: 0,
+        wide_boost_self_permil: 0,
+        cont_cap: 0,
+        continuation_scale_permil: 1000,
+        next3_tiny_hits: res.depth_reached as usize,
+        endgame_dp_hits: usize::from(res.used_endgame_solver) + res.tt_hits,
+        planner_nudge_hits: 0,
+        planner_nudge_trace: None,
+        mix_hint_bias: None,
+        controller_bias_delta: ctx.controller_bias_delta,
+    });
+}
+
 #[allow(dead_code)]
 pub fn last_stats() -> Option<Stats> {
     LAST_STATS.lock().ok().and_then(|g| g.clone())
@@ -2176,9 +1786,9 @@ fn next_trick_probe(
         return 0;
     }
     let mut ordered = PlayPlanner::explain_candidates(&legal, &tmp_ctx);
-    ordered.sort_by(|a, b| b.1.cmp(&a.1));
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
     let start = Instant::now();
-    let mut bonus = 0;
+    let mut best_lead_bonus: Option<i32> = None;
     let mut next_limit = if limits.next_probe_m > 0 {
         limits.next_probe_m
     } else {
@@ -2228,7 +1838,7 @@ fn next_trick_probe(
             }
         }
         // Evaluate each reply variant; additionally branch on the second opponent reply when time permits.
-        let mut local_best = 0;
+        let mut local_best = i32::MIN;
         for reply in replies.into_iter() {
             if start.elapsed().as_millis() as u32 >= cfg.time_cap_ms {
                 break;
@@ -2343,7 +1953,7 @@ fn next_trick_probe(
                         if let PlayOutcome::TrickCompleted { winner, penalties } = outcome3 {
                             let p = penalties as i32;
                             let mut cont = 0;
-                            if winner == leader_target && p > 0 {
+                            if winner == leader_target && winner != leader && p > 0 {
                                 cont += weights().next2_feed_perpen * p;
                             }
                             if winner == leader && p > 0 {
@@ -2376,7 +1986,7 @@ fn next_trick_probe(
                     if let PlayOutcome::TrickCompleted { winner, penalties } = outcome2 {
                         let p = penalties as i32;
                         let mut cont = 0;
-                        if winner == leader_target && p > 0 {
+                        if winner == leader_target && winner != leader && p > 0 {
                             cont += weights().next2_feed_perpen * p;
                         }
                         if winner == leader && p > 0 {
@@ -2391,9 +2001,11 @@ fn next_trick_probe(
                 }
             }
         }
-        bonus += local_best;
+        if local_best != i32::MIN {
+            best_lead_bonus = Some(best_lead_bonus.map_or(local_best, |b| b.max(local_best)));
+        }
     }
-    bonus
+    best_lead_bonus.unwrap_or(0)
 }
 
 // Track how many times the tiny Normal-tier next3 gate triggered during a decision (debug/telemetry)
@@ -2470,7 +2082,7 @@ fn micro_endgame_bonus(
         if let Some(PlayOutcome::TrickCompleted { winner, penalties }) = outcome {
             let p = penalties as i32;
             if p > 0 {
-                if winner == leader_target {
+                if winner == leader_target && winner != leader {
                     total += weights().next2_feed_perpen * p;
                 }
                 if winner == leader {
@@ -2531,7 +2143,7 @@ fn micro_endgame_bonus(
         if let Some(PlayOutcome::TrickCompleted { winner, penalties }) = outcome {
             let p = penalties as i32;
             if p > 0 {
-                if winner == leader_target {
+                if winner == leader_target && winner != leader {
                     total += weights().next2_feed_perpen * p;
                 }
                 if winner == leader {
@@ -2824,7 +2436,7 @@ fn continuation_from_resolution(
         0
     };
     let mut cont = 0;
-    if resolution.winner == leader_target && p > 0 {
+    if resolution.winner == leader_target && resolution.winner != seat && p > 0 {
         let base = weights().cont_feed_perpen * p;
         let scale = 1000 + (weights().scale_feed_permil.max(0) * p) + wide_boost_feed.max(0);
         let v = (base * scale) / 1000;
@@ -2962,7 +2574,7 @@ fn evaluate_depth2_bonus(
         return 0;
     }
     let mut ordered = PlayPlanner::explain_candidates(&legal, &depth_ctx);
-    ordered.sort_by(|a, b| b.1.cmp(&a.1));
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.1));
     let best_base = ordered.first().map(|x| x.1).unwrap_or(0);
     let mut best_total = best_base;
     let mut considered = 0usize;

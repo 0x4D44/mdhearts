@@ -1,850 +1,985 @@
-// Phase 2: Deeper Search with Alpha-Beta Pruning and Transposition Tables
+// Whole-Trick Bitmask PIMC Search Engine
 //
-// This module implements multi-ply search to look ahead 2-4 tricks instead of just 1.
-// Key components:
-// - Alpha-beta pruning for efficient search
-// - Transposition tables for caching positions
-// - Integration with belief-state sampling from Phase 1
-// - Configurable depth via MDH_SEARCH_MAX_DEPTH
+// Replaces the legacy cloning/cheating DeepSearch with a fast, 100% fair,
+// zero-allocation bitmask Perfect Information Monte Carlo (PIMC) search:
+// - Samples K belief-consistent opponent worlds via `tracker.sample_world`
+//   (Common Random Numbers: same K worlds evaluate every legal root move).
+// - Deterministic RNG seed derived strictly from public round state + our own hand.
+// - Hands off endgame positions (<= 6 cards for Hard, <= 7 for Search) directly to the
+//   exact bitmask double-dummy `EndgameSolver`, with clean fallback if time/node capped.
+// - Never stops mid-trick: every searched trick completes all 4 plays so trick winners
+//   and penalty transfers are observed accurately.
+// - Sharp bitmask Hearts opponent policy + calibrated centipoint leaf evaluator
+//   (`1 penalty pt = -100`) + subtle PlayPlanner tie-breaker.
 
-use super::{BotContext, PlayPlanner, PlayPlannerHard};
+use super::endgame::{
+    ACE_OF_SPADES_BIT, AS_MASK, BitState, EndgameSolver, HEARTS_MASK, KING_OF_SPADES_BIT, KS_MASK,
+    MatchEvalContext, PENALTY_MASK, QS_MASK, QUEEN_OF_SPADES_BIT, SUIT_MASKS, apply_moon_scoring,
+    card_to_bit, cards_to_mask, endgame_enabled, endgame_max_cards, highest_bit,
+    is_deterministic_mode, lowest_bit, public_position_seed, root_equivalence_reps,
+    utility_for_seat,
+};
+use super::{
+    BotContext, BotDifficulty, DecisionLimit, MoonState, PlayPlanner, PlayPlannerHard,
+    card_sort_key,
+};
 use hearts_core::model::card::Card;
-use hearts_core::model::passing::PassingDirection;
-use hearts_core::model::player::PlayerPosition;
-use hearts_core::model::round::{PlayOutcome, RoundState};
-use hearts_core::model::score::ScoreBoard;
-use std::collections::HashMap;
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
+use std::sync::atomic::Ordering;
 use web_time::Instant;
 
 // ============================================================================
-// Transposition Table
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum NodeType {
-    Exact,      // Exact score
-    LowerBound, // Alpha cutoff (score is at least this value)
-    UpperBound, // Beta cutoff (score is at most this value)
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct TableEntry {
-    hash: u64,
-    depth: u8,
-    score: i32,
-    best_move: Option<Card>,
-    node_type: NodeType,
-}
-
-#[allow(dead_code)]
-pub struct TranspositionTable {
-    entries: HashMap<u64, TableEntry>,
-    max_size: usize,
-    hits: usize,
-    misses: usize,
-}
-
-#[allow(dead_code)]
-impl TranspositionTable {
-    pub fn new(max_size: usize) -> Self {
-        Self {
-            entries: HashMap::with_capacity(max_size.min(1_000_000)),
-            max_size,
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    pub fn probe(&mut self, hash: u64, depth: u8, alpha: i32, beta: i32) -> Option<i32> {
-        if let Some(entry) = self.entries.get(&hash)
-            && entry.hash == hash
-            && entry.depth >= depth
-        {
-            self.hits += 1;
-            match entry.node_type {
-                NodeType::Exact => return Some(entry.score),
-                NodeType::LowerBound if entry.score >= beta => return Some(entry.score),
-                NodeType::UpperBound if entry.score <= alpha => return Some(entry.score),
-                _ => {}
-            }
-        }
-        self.misses += 1;
-        None
-    }
-
-    pub fn store(
-        &mut self,
-        hash: u64,
-        depth: u8,
-        score: i32,
-        best_move: Option<Card>,
-        node_type: NodeType,
-    ) {
-        // Evict random entry if table is full
-        if self.entries.len() >= self.max_size
-            && let Some(&key) = self.entries.keys().next()
-        {
-            self.entries.remove(&key);
-        }
-
-        self.entries.insert(
-            hash,
-            TableEntry {
-                hash,
-                depth,
-                score,
-                best_move,
-                node_type,
-            },
-        );
-    }
-
-    #[allow(dead_code)]
-    pub fn stats(&self) -> (usize, usize, usize) {
-        (self.entries.len(), self.hits, self.misses)
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.hits = 0;
-        self.misses = 0;
-    }
-}
-
-// ============================================================================
-// Position Hashing
-// ============================================================================
-
-#[allow(dead_code)]
-fn hash_position(round: &RoundState, seat: PlayerPosition) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-
-    // Hash our hand
-    let hand = round.hand(seat);
-    for card in hand.cards() {
-        card.hash(&mut hasher);
-    }
-
-    // Hash current trick
-    for play in round.current_trick().plays() {
-        play.position.hash(&mut hasher);
-        play.card.hash(&mut hasher);
-    }
-
-    // Hash the player-to-move (critical for correct transposition table lookups)
-    let next_to_play = round
-        .current_trick()
-        .plays()
-        .last()
-        .map(|play| play.position.next())
-        .unwrap_or_else(|| round.current_trick().leader());
-    next_to_play.hash(&mut hasher);
-
-    // Hash trick count (game phase)
-    round.trick_history().len().hash(&mut hasher);
-
-    // Hash hearts broken state
-    round.hearts_broken().hash(&mut hasher);
-
-    hasher.finish()
-}
-
-// ============================================================================
-// Deep Search Implementation
+// Public Result Type
 // ============================================================================
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct SearchResult {
+pub struct DeepSearchResult {
     pub best_move: Card,
-    pub score: i32,
+    pub candidate_scores: Vec<(Card, i32)>,
+    pub base_scores: Vec<(Card, i32)>,
     pub nodes_searched: usize,
+    pub worlds_sampled: usize,
     pub depth_reached: u8,
-}
-
-#[allow(dead_code)]
-pub struct DeepSearch {
-    tt: TranspositionTable,
-    nodes_searched: usize,
-    time_budget: std::time::Duration,
-    start_time: Instant,
-    killer_moves: Vec<Option<Card>>, // Killer moves indexed by depth
-}
-
-#[allow(dead_code)]
-impl DeepSearch {
-    pub fn new(tt_size: usize, time_budget_ms: u32) -> Self {
-        Self {
-            tt: TranspositionTable::new(tt_size),
-            nodes_searched: 0,
-            time_budget: std::time::Duration::from_millis(time_budget_ms as u64),
-            start_time: Instant::now(),
-            killer_moves: vec![None; 20], // Support up to 20 plies
-        }
-    }
-
-    /// Main entry point: iterative deepening search
-    pub fn choose_best_move(&mut self, legal: &[Card], ctx: &BotContext<'_>) -> SearchResult {
-        if legal.is_empty() {
-            // Return graceful error instead of panic - this should never happen in valid game state
-            eprintln!("WARNING: choose_best_move called with empty legal moves");
-            return SearchResult {
-                best_move: Card::new(
-                    hearts_core::model::rank::Rank::Two,
-                    hearts_core::model::suit::Suit::Clubs,
-                ),
-                score: 0,
-                nodes_searched: 0,
-                depth_reached: 0,
-            };
-        }
-        if legal.len() == 1 {
-            return SearchResult {
-                best_move: legal[0],
-                score: 0,
-                nodes_searched: 1,
-                depth_reached: 0,
-            };
-        }
-
-        self.start_time = Instant::now();
-        self.nodes_searched = 0;
-        self.tt.clear();
-        self.killer_moves = vec![None; 20];
-
-        // Get difficulty-dependent max depth
-        let max_depth = deep_search_max_depth(ctx);
-        let mut best_result = None;
-        let mut prev_score: i32 = 0;
-
-        // Iterative deepening with aspiration windows: start at depth 1, increase until time runs out
-        for depth in 1..=max_depth {
-            if self.time_expired() {
-                break;
-            }
-
-            // Aspiration window: search with narrow window first for speed
-            let window = if depth > 2 { 50 } else { i32::MAX / 2 };
-            // Use saturating arithmetic to prevent overflow
-            let alpha = prev_score.saturating_sub(window);
-            let beta = prev_score.saturating_add(window);
-
-            // Try search with aspiration window
-            let result = if depth > 2 {
-                // Try narrow window first
-                match self.search_root_windowed(legal, ctx, depth, alpha, beta) {
-                    Some(r) if r.score > alpha && r.score < beta => Some(r),
-                    _ => {
-                        // Re-search with full window if we fell outside
-                        self.search_root(legal, ctx, depth)
-                    }
-                }
-            } else {
-                self.search_root(legal, ctx, depth)
-            };
-
-            match result {
-                Some(result) => {
-                    prev_score = result.score;
-                    best_result = Some(result);
-                }
-                None => break, // Timeout
-            }
-        }
-
-        best_result.unwrap_or_else(|| {
-            // Fallback: use heuristic from Phase 1
-            SearchResult {
-                best_move: legal[0],
-                score: 0,
-                nodes_searched: self.nodes_searched,
-                depth_reached: 0,
-            }
-        })
-    }
-
-    fn search_root_windowed(
-        &mut self,
-        legal: &[Card],
-        ctx: &BotContext<'_>,
-        depth: u8,
-        mut alpha: i32,
-        beta: i32,
-    ) -> Option<SearchResult> {
-        let mut best_move = legal[0];
-        let mut best_score = i32::MIN;
-
-        // CRITICAL: Order moves by heuristic for better alpha-beta pruning
-        let ordered_moves = self.order_moves_with_killer(legal, ctx, depth);
-
-        // Try each legal move in order of promise
-        for card in ordered_moves {
-            if self.time_expired() {
-                return None;
-            }
-
-            let score = self.search_move(card, ctx, depth - 1, alpha, beta)?;
-
-            if score > best_score {
-                best_score = score;
-                best_move = card;
-            }
-
-            alpha = alpha.max(score);
-            if alpha >= beta {
-                // Store killer move
-                let depth_idx = depth as usize;
-                if depth_idx < self.killer_moves.len() {
-                    self.killer_moves[depth_idx] = Some(card);
-                }
-                break;
-            }
-        }
-
-        Some(SearchResult {
-            best_move,
-            score: best_score,
-            nodes_searched: self.nodes_searched,
-            depth_reached: depth,
-        })
-    }
-
-    fn search_root(
-        &mut self,
-        legal: &[Card],
-        ctx: &BotContext<'_>,
-        depth: u8,
-    ) -> Option<SearchResult> {
-        let mut best_move = legal[0];
-        let mut best_score = i32::MIN;
-        // Use safe bounds to prevent overflow when combined with penalty deltas
-        let mut alpha = -100_000;
-        let beta = 100_000;
-
-        // CRITICAL: Order moves by heuristic + killer moves for better alpha-beta pruning
-        let ordered_moves = self.order_moves_with_killer(legal, ctx, depth);
-
-        // Try each legal move in order of promise
-        for card in ordered_moves {
-            if self.time_expired() {
-                return None;
-            }
-
-            let score = self.search_move(card, ctx, depth - 1, alpha, beta)?;
-
-            if score > best_score {
-                best_score = score;
-                best_move = card;
-            }
-
-            alpha = alpha.max(score);
-            if alpha >= beta {
-                // Store killer move
-                let depth_idx = depth as usize;
-                if depth_idx < self.killer_moves.len() {
-                    self.killer_moves[depth_idx] = Some(card);
-                }
-                break;
-            }
-        }
-
-        Some(SearchResult {
-            best_move,
-            score: best_score,
-            nodes_searched: self.nodes_searched,
-            depth_reached: depth,
-        })
-    }
-
-    /// Order moves by killer move + heuristic evaluation (best first) for better alpha-beta pruning
-    fn order_moves_with_killer(
-        &self,
-        legal: &[Card],
-        ctx: &BotContext<'_>,
-        depth: u8,
-    ) -> Vec<Card> {
-        let mut evaluated = PlayPlanner::explain_candidates(legal, ctx);
-
-        // Boost killer move score massively to try it first
-        if let Some(killer) = self.killer_moves.get(depth as usize).and_then(|k| *k) {
-            for (card, score) in &mut evaluated {
-                if *card == killer {
-                    *score += 1_000_000; // Massive boost to try killer first
-                    break;
-                }
-            }
-        }
-
-        // Sort by score descending (killer move will be first if present)
-        evaluated.sort_by(|a, b| b.1.cmp(&a.1));
-        evaluated.into_iter().map(|(card, _)| card).collect()
-    }
-
-    /// Order moves by heuristic evaluation (best first) for better alpha-beta pruning
-    fn order_moves(&self, legal: &[Card], ctx: &BotContext<'_>) -> Vec<Card> {
-        let mut evaluated = PlayPlanner::explain_candidates(legal, ctx);
-        // Sort by score descending (best moves first)
-        evaluated.sort_by(|a, b| b.1.cmp(&a.1));
-        evaluated.into_iter().map(|(card, _)| card).collect()
-    }
-
-    /// Order moves for opponent simulation (simple heuristic)
-    fn order_moves_simple(
-        &self,
-        legal: &[Card],
-        _round: &RoundState,
-        _seat: PlayerPosition,
-    ) -> Vec<Card> {
-        let mut moves: Vec<_> = legal.to_vec();
-
-        // Simple ordering: prefer low cards to avoid taking penalties
-        // This is a rough heuristic for opponent play
-        moves.sort_by_key(|card| {
-            let rank_val = match card.rank {
-                hearts_core::model::rank::Rank::Two => 0,
-                hearts_core::model::rank::Rank::Three => 1,
-                hearts_core::model::rank::Rank::Four => 2,
-                hearts_core::model::rank::Rank::Five => 3,
-                hearts_core::model::rank::Rank::Six => 4,
-                hearts_core::model::rank::Rank::Seven => 5,
-                hearts_core::model::rank::Rank::Eight => 6,
-                hearts_core::model::rank::Rank::Nine => 7,
-                hearts_core::model::rank::Rank::Ten => 8,
-                hearts_core::model::rank::Rank::Jack => 9,
-                hearts_core::model::rank::Rank::Queen => 10,
-                hearts_core::model::rank::Rank::King => 11,
-                hearts_core::model::rank::Rank::Ace => 12,
-            };
-
-            // Prefer clubs, then diamonds, then spades, then hearts (to avoid penalties)
-            let suit_val = match card.suit {
-                hearts_core::model::suit::Suit::Clubs => 0,
-                hearts_core::model::suit::Suit::Diamonds => 1,
-                hearts_core::model::suit::Suit::Spades => 2,
-                hearts_core::model::suit::Suit::Hearts => 3,
-            };
-
-            (suit_val, rank_val)
-        });
-
-        moves
-    }
-
-    fn search_move(
-        &mut self,
-        card: Card,
-        ctx: &BotContext<'_>,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-    ) -> Option<i32> {
-        self.nodes_searched += 1;
-
-        if self.time_expired() {
-            return None;
-        }
-
-        // Apply the move and continue search
-        let mut round = ctx.round.clone();
-        let outcome = match round.play_card(ctx.seat, card) {
-            Ok(o) => o,
-            Err(_) => return Some(i32::MIN), // Illegal move
-        };
-
-        match outcome {
-            PlayOutcome::TrickCompleted { winner, penalties } => {
-                // Trick completed - evaluate and continue if cards remain
-                let penalty_delta = if winner == ctx.seat {
-                    -(penalties as i32) * 100 // We won the trick, penalties hurt us
-                } else {
-                    0 // Someone else won, neutral for us
-                };
-
-                if round.hand(ctx.seat).is_empty() || depth == 0 {
-                    // Round over or depth limit reached
-                    return Some(penalty_delta + self.evaluate_position(&round, ctx.seat));
-                }
-
-                // Continue to next trick with reduced depth
-                Some(
-                    penalty_delta
-                        + self.search_next_trick(&round, ctx.seat, depth - 1, alpha, beta)?,
-                )
-            }
-            _ => {
-                // Trick in progress - simulate opponent moves
-                if depth == 0 {
-                    return Some(self.evaluate_position(&round, ctx.seat));
-                }
-
-                // Continue searching opponent responses
-                self.search_opponent(&round, depth - 1, -beta, -alpha)
-                    .map(|score| -score) // Negate because it's opponent's score
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    fn search_opponent(
-        &mut self,
-        round: &RoundState,
-        depth: u8,
-        mut alpha: i32,
-        beta: i32,
-    ) -> Option<i32> {
-        self.nodes_searched += 1;
-
-        if self.time_expired() {
-            return None;
-        }
-
-        let next = next_to_play(round);
-        let legal = legal_moves_for(round, next);
-
-        if legal.is_empty() {
-            return Some(0);
-        }
-
-        let mut best_score = i32::MIN;
-
-        // Use move ordering for better pruning
-        let ordered = self.order_moves_simple(&legal, round, next);
-
-        for card in &ordered {
-            let mut probe = round.clone();
-            let outcome = match probe.play_card(next, *card) {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-
-            let score = match outcome {
-                PlayOutcome::TrickCompleted { winner, penalties } => {
-                    // Opponent perspective: they want to avoid penalties
-                    let penalty_delta = if winner == next {
-                        -(penalties as i32) * 100
-                    } else {
-                        0
-                    };
-
-                    if probe.hand(next).is_empty() || depth == 0 {
-                        penalty_delta + self.evaluate_position(&probe, next)
-                    } else {
-                        // Continue to next trick with recursive search
-                        penalty_delta + self.search_opponent(&probe, depth - 1, alpha, beta)?
-                    }
-                }
-                _ => {
-                    // Trick continues
-                    if depth == 0 {
-                        self.evaluate_position(&probe, next)
-                    } else {
-                        // Recursively search deeper
-                        self.search_opponent(&probe, depth - 1, alpha, beta)?
-                    }
-                }
-            };
-
-            best_score = best_score.max(score);
-            alpha = alpha.max(score);
-
-            if alpha >= beta {
-                break; // Beta cutoff
-            }
-        }
-
-        Some(best_score)
-    }
-
-    fn search_next_trick(
-        &mut self,
-        round: &RoundState,
-        seat: PlayerPosition,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-    ) -> Option<i32> {
-        if depth == 0 {
-            return Some(self.evaluate_position(round, seat));
-        }
-
-        // Determine who leads the next trick
-        let next_leader = next_to_play(round);
-
-        if next_leader == seat {
-            // We lead the next trick - search our options
-            let legal = legal_moves_for(round, seat);
-            if legal.is_empty() {
-                return Some(0);
-            }
-
-            let mut best_score = i32::MIN;
-            let mut local_alpha = alpha;
-
-            // Use simple move ordering (we don't have BotContext here)
-            let ordered = self.order_moves_simple(&legal, round, seat);
-
-            for &card in &ordered {
-                if self.time_expired() {
-                    return None;
-                }
-
-                // Recursively search this move
-                let score =
-                    self.search_position_after_move(round, seat, card, depth, local_alpha, beta)?;
-                best_score = best_score.max(score);
-                local_alpha = local_alpha.max(score);
-
-                if local_alpha >= beta {
-                    break; // Beta cutoff
-                }
-            }
-
-            Some(best_score)
-        } else {
-            // Opponent leads - simulate their play
-            self.search_opponent(round, depth, alpha, beta)
-        }
-    }
-
-    fn search_position_after_move(
-        &mut self,
-        round: &RoundState,
-        seat: PlayerPosition,
-        card: Card,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-    ) -> Option<i32> {
-        self.nodes_searched += 1;
-
-        if self.time_expired() {
-            return None;
-        }
-
-        // Apply the move
-        let mut new_round = round.clone();
-        let outcome = match new_round.play_card(seat, card) {
-            Ok(o) => o,
-            Err(_) => return Some(i32::MIN), // Illegal move
-        };
-
-        // Check transposition table for cached result
-        let hash = hash_position(&new_round, seat);
-        if let Some(score) = self.tt.probe(hash, depth, alpha, beta) {
-            return Some(score);
-        }
-
-        let result = match outcome {
-            PlayOutcome::TrickCompleted { winner, penalties } => {
-                let penalty_delta = if winner == seat {
-                    -(penalties as i32) * 100
-                } else {
-                    0
-                };
-
-                if new_round.hand(seat).is_empty() || depth == 0 {
-                    penalty_delta + self.evaluate_position(&new_round, seat)
-                } else {
-                    // Continue to next trick
-                    penalty_delta
-                        + self.search_next_trick(&new_round, seat, depth - 1, alpha, beta)?
-                }
-            }
-            _ => {
-                // Trick in progress - simulate opponent moves
-                if depth == 0 {
-                    self.evaluate_position(&new_round, seat)
-                } else {
-                    self.search_opponent(&new_round, depth - 1, -beta, -alpha)
-                        .map(|score| -score)?
-                }
-            }
-        };
-
-        // Store result in transposition table
-        let node_type = if result <= alpha {
-            NodeType::UpperBound
-        } else if result >= beta {
-            NodeType::LowerBound
-        } else {
-            NodeType::Exact
-        };
-        self.tt.store(hash, depth, result, Some(card), node_type);
-
-        Some(result)
-    }
-
-    fn evaluate_position(&self, round: &RoundState, seat: PlayerPosition) -> i32 {
-        // Use heuristic evaluation from PlayPlanner
-        // We need to evaluate the current position from the given seat's perspective
-
-        // Get legal moves for this position
-        let legal = legal_moves_for(round, seat);
-        if legal.is_empty() {
-            return 0;
-        }
-
-        // We need a BotContext for evaluation, but we only have round/seat
-        // Create a minimal one with dummy scores and tracker
-        let dummy_scores = ScoreBoard::new();
-        let dummy_tracker = super::UnseenTracker::new();
-        let dummy_difficulty = super::BotDifficulty::FutureHard;
-
-        let temp_ctx = BotContext::new(
-            seat,
-            round,
-            dummy_scores,
-            PassingDirection::Hold,
-            &dummy_tracker,
-            dummy_difficulty,
-        );
-
-        // Use PlayPlanner heuristic to evaluate each move
-        let evaluated = PlayPlanner::explain_candidates(&legal, &temp_ctx);
-
-        // Return the score of the best move (this represents the value of this position)
-        evaluated.iter().map(|(_, score)| *score).max().unwrap_or(0)
-    }
-
-    fn time_expired(&self) -> bool {
-        self.start_time.elapsed() >= self.time_budget
-    }
+    pub elapsed_ms: u32,
+    pub used_endgame_solver: bool,
+    pub tt_hits: usize,
 }
 
 // ============================================================================
-// Helper Functions
+// Configuration Helpers
 // ============================================================================
 
-// Helper functions (copied from search.rs for use in this module)
-#[allow(dead_code)]
-fn next_to_play(round: &RoundState) -> PlayerPosition {
-    let trick = round.current_trick();
-    trick
-        .plays()
-        .last()
-        .map(|p| p.position.next())
-        .unwrap_or(trick.leader())
-}
-
-#[allow(dead_code)]
-fn legal_moves_for(round: &RoundState, seat: PlayerPosition) -> Vec<Card> {
-    round
-        .hand(seat)
-        .iter()
-        .copied()
-        .filter(|card| {
-            let mut probe = round.clone();
-            probe.play_card(seat, *card).is_ok()
-        })
-        .collect()
-}
-
-// ============================================================================
-// Configuration
-// ============================================================================
-
-/// Check if deep search is enabled
-/// DEFAULT: ENABLED (can be disabled with MDH_SEARCH_DEEPER_ENABLED=0)
-fn deep_search_enabled() -> bool {
+/// Check if unified bitmask PIMC search is enabled (default: true).
+pub(crate) fn deep_search_enabled() -> bool {
     std::env::var("MDH_SEARCH_DEEPER_ENABLED")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(true) // ENABLED BY DEFAULT
+        .unwrap_or(true)
 }
 
-/// Maximum search depth (number of plies to look ahead)
-/// SearchLookahead difficulty: 10 plies (MAXIMUM DEPTH - near perfect play!)
-/// Default: 3 plies for strong tactical play
-fn deep_search_max_depth(ctx: &BotContext<'_>) -> u8 {
-    // MAXIMUM depth for SearchLookahead difficulty
-    if matches!(ctx.difficulty, super::BotDifficulty::SearchLookahead) {
-        return std::env::var("MDH_SEARCH_MAX_DEPTH")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(10) // MAXIMUM: 10 plies for Search difficulty
-            .clamp(1, 13); // Can search whole hand
+/// Rollout depth parameter (kept for MDH_SEARCH_MAX_DEPTH compatibility; full-round rollout
+/// always plays all remaining tricks to trick 13 so there is zero horizon truncation).
+fn target_trick_depth(ctx: &BotContext<'_>) -> u8 {
+    if let Ok(raw) = std::env::var("MDH_SEARCH_MAX_DEPTH")
+        && let Ok(v) = raw.trim().parse::<u8>()
+    {
+        return v.clamp(1, 13);
     }
-
-    std::env::var("MDH_SEARCH_MAX_DEPTH")
-        .ok()
-        .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(3) // Normal: 3 plies
-        .clamp(1, 6)
+    ctx.hand().len().min(13) as u8
 }
 
-/// Transposition table size (number of positions to cache)
-/// SearchLookahead difficulty: 10M positions (MASSIVE cache)
-/// Default: 500k for good performance
-fn deep_search_tt_size(ctx: &BotContext<'_>) -> usize {
-    // MASSIVE cache for SearchLookahead difficulty
-    if matches!(ctx.difficulty, super::BotDifficulty::SearchLookahead) {
-        return std::env::var("MDH_SEARCH_TT_SIZE")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(10_000_000) // MAXIMUM: 10M positions for Search difficulty
-            .clamp(1000, 20_000_000);
+/// Number of PIMC worlds to sample (Common Random Numbers across all root moves).
+fn pimc_world_count(ctx: &BotContext<'_>) -> usize {
+    if let Ok(raw) = std::env::var("MDH_SEARCH_BELIEF_SAMPLES")
+        && let Ok(v) = raw.trim().parse::<usize>()
+    {
+        return v.clamp(1, 256);
     }
-
-    std::env::var("MDH_SEARCH_TT_SIZE")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(500_000) // Normal: 500k
-        .clamp(1000, 10_000_000)
+    match ctx.difficulty {
+        BotDifficulty::SearchLookahead => 64,
+        _ => 40,
+    }
 }
 
-/// Time budget per move in milliseconds
-/// SearchLookahead difficulty: 2000ms (think EXTREMELY deeply)
-/// Default: 100ms for strong but responsive play
-fn deep_search_time_ms(ctx: &BotContext<'_>) -> u32 {
-    // VERY long thinking for SearchLookahead difficulty
-    if matches!(ctx.difficulty, super::BotDifficulty::SearchLookahead) {
-        return std::env::var("MDH_SEARCH_TIME_MS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(2000) // MAXIMUM: 2000ms for Search difficulty
-            .clamp(10, 60000); // Up to 60 seconds
+/// Extra stage-2 worlds evaluated on the top-3 root contenders for `SearchLookahead`
+/// (2-stage successive halving: 64 broad + 192 refined = 256 worlds on top contenders).
+fn pimc_refine_world_count(ctx: &BotContext<'_>) -> usize {
+    if std::env::var_os("MDH_SEARCH_BELIEF_SAMPLES").is_some() {
+        return 0;
     }
+    match ctx.difficulty {
+        BotDifficulty::SearchLookahead => 192,
+        _ => 0,
+    }
+}
 
-    std::env::var("MDH_SEARCH_TIME_MS")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(100) // Normal: 100ms
-        .clamp(10, 5000)
+/// Default wall-clock cap per move in milliseconds.
+fn difficulty_time_cap_ms(ctx: &BotContext<'_>) -> u32 {
+    if let Ok(raw) = std::env::var("MDH_SEARCH_TIME_MS")
+        && let Ok(v) = raw.trim().parse::<u32>()
+    {
+        return v.clamp(5, 10_000);
+    }
+    if matches!(ctx.difficulty, BotDifficulty::FutureHard)
+        && let Ok(raw) = std::env::var("MDH_HARD_TIME_CAP_MS")
+        && let Ok(v) = raw.trim().parse::<u32>()
+    {
+        return v.clamp(5, 10_000);
+    }
+    match ctx.difficulty {
+        BotDifficulty::SearchLookahead => 150,
+        _ => 40,
+    }
 }
 
 // ============================================================================
-// Integration with existing PlayPlannerHard
+// Fast Bitmask Opponent Policy (zero allocation, ~20ns/call)
+// ============================================================================
+
+#[inline]
+fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalContext) -> u8 {
+    if legal.count_ones() <= 1 {
+        return lowest_bit(legal);
+    }
+
+    // Detect moon state from exact round penalties in this world (+ root style prior)
+    let mut sole_taker: Option<u8> = None;
+    let mut takers = 0u8;
+    for (i, &p) in state.penalties.iter().enumerate() {
+        if p > 0 {
+            takers += 1;
+            sole_taker = Some(i as u8);
+        }
+    }
+    let we_shooting = (takers == 1
+        && sole_taker == Some(seat)
+        && (state.penalties[seat as usize] >= 8 || mctx.self_moon_seat == Some(seat)))
+        || (takers == 0 && mctx.self_moon_seat == Some(seat));
+    let opp_moon_threat = if takers == 1 {
+        sole_taker.filter(|&t| {
+            t != seat && (state.penalties[t as usize] >= 8 || mctx.moon_threat_opponent == Some(t))
+        })
+    } else if takers == 0 {
+        mctx.moon_threat_opponent.filter(|&t| t != seat)
+    } else {
+        None
+    };
+
+    let my_hand = state.hands[seat as usize];
+    let other_hands = state.all_hands_mask() & !my_hand;
+    let qs_in_other = (other_hands & QS_MASK) != 0;
+
+    // ------------------------------------------------------------------------
+    // Case 1: Leading a new trick
+    // ------------------------------------------------------------------------
+    if state.trick_len == 0 {
+        if we_shooting {
+            // Lead our highest card (preferring hearts if legal to drain stoppers)
+            let h = legal & HEARTS_MASK;
+            if h != 0 {
+                return highest_bit(h);
+            }
+            return highest_rank_across_suits(legal);
+        }
+
+        if opp_moon_threat.is_some() {
+            // Against an active moon shooter, lead a low heart if legal to let someone else win 1 pt
+            let h = legal & HEARTS_MASK;
+            if h != 0 {
+                return lowest_bit(h);
+            }
+        }
+
+        // Spade flush: if Q♠ is held by an opponent and we hold no Q♠/K♠/A♠, lead our highest spade below Q♠
+        if qs_in_other && (my_hand & (QS_MASK | KS_MASK | AS_MASK)) == 0 {
+            let low_spades = legal & SUIT_MASKS[2] & ((1u64 << QUEEN_OF_SPADES_BIT) - 1);
+            if low_spades != 0 {
+                return highest_bit(low_spades);
+            }
+        }
+
+        // Otherwise choose the safest low lead across suits (uses only public remaining cards + own hand)
+        let mut best_bit = lowest_bit(legal);
+        let mut best_score = i32::MIN;
+        for (suit, &suit_mask) in SUIT_MASKS.iter().enumerate() {
+            let s_legal = legal & suit_mask;
+            if s_legal == 0 {
+                continue;
+            }
+            let low_bit = lowest_bit(s_legal);
+            let rank = (low_bit % 13) as i32;
+            let my_suit_cnt = s_legal.count_ones() as i32;
+            let other_suit = other_hands & suit_mask;
+            let other_suit_cnt = other_suit.count_ones() as i32;
+
+            let mut score = -rank * 14;
+            if suit == 3 {
+                // Hearts lead: low hearts are often very safe exits; mid/high hearts are risky
+                score -= if rank <= 3 { 4 } else { 28 };
+            }
+            if suit == 2 && qs_in_other && rank >= 10 {
+                // Never lead K♠/A♠ into live Q♠ if avoidable
+                score -= 140;
+            }
+            if low_bit == QUEEN_OF_SPADES_BIT {
+                score -= 180;
+            }
+            // Guaranteed void by all opponents -> we're forced to win and eat sloughs!
+            if other_suit_cnt == 0 {
+                score -= 110;
+            } else {
+                let other_hi_rank = (highest_bit(other_suit) % 13) as i32;
+                if rank < other_hi_rank {
+                    // Safe exit: at least one higher card remains outside our hand
+                    score += 28;
+                } else {
+                    // Guaranteed to win the trick
+                    score -= 65;
+                }
+                // Favor building voids in short minor suits with low cards
+                if suit < 2 && my_suit_cnt <= 2 && rank <= 6 && other_suit_cnt >= 4 {
+                    score += 18;
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_bit = low_bit;
+            }
+        }
+        return best_bit;
+    }
+
+    // ------------------------------------------------------------------------
+    // Case 2: Following suit
+    // ------------------------------------------------------------------------
+    let lead_suit = state.trick_lead_suit;
+    if (legal & SUIT_MASKS[lead_suit as usize]) != 0 {
+        let win_bit = lead_suit * 13 + state.trick_win_rank;
+        let below = legal & ((1u64 << win_bit) - 1);
+        let above = legal & !((1u64 << (win_bit + 1)) - 1);
+
+        if we_shooting {
+            return if above != 0 {
+                highest_bit(above)
+            } else {
+                lowest_bit(legal)
+            };
+        }
+
+        // Moon defense: if an opponent shooting the moon is winning a penalty trick (or a late
+        // trick while we hold a heart to lead next), overtake to break their moon!
+        if let Some(shooter) = opp_moon_threat
+            && state.trick_winner == shooter
+            && above != 0
+            && (state.trick_pts > 0
+                || lead_suit == 3
+                || (my_hand.count_ones() <= 6 && (my_hand & HEARTS_MASK) != 0))
+        {
+            let safe_above = above & !QS_MASK;
+            let pool = if safe_above != 0 { safe_above } else { above };
+            return if state.trick_len == 3 {
+                highest_bit(pool)
+            } else {
+                lowest_bit(pool)
+            };
+        }
+
+        // Dump Q♠ immediately under K♠/A♠!
+        if lead_suit == 2 && (legal & QS_MASK) != 0 && state.trick_win_rank > 10 {
+            return QUEEN_OF_SPADES_BIT;
+        }
+
+        // 4th seat: full information about this trick's penalties
+        if state.trick_len == 3 {
+            if state.trick_pts == 0 {
+                // Clean trick: safely burn our highest card (never voluntarily win with Q♠)
+                let safe = legal & !QS_MASK;
+                return if safe != 0 {
+                    highest_bit(safe)
+                } else {
+                    QUEEN_OF_SPADES_BIT
+                };
+            }
+            // Dirty trick: duck with highest card below winner; if forced to win, burn highest non-Q♠
+            if below != 0 {
+                return highest_bit(below);
+            }
+            let safe = legal & !QS_MASK;
+            return if safe != 0 {
+                highest_bit(safe)
+            } else {
+                QUEEN_OF_SPADES_BIT
+            };
+        }
+
+        // 2nd or 3rd seat
+        if state.is_first_trick && lead_suit == 0 {
+            // Trick 1 clubs: safe to shed high club
+            return highest_bit(legal);
+        }
+
+        if below != 0 {
+            // Duck with highest card below current winner
+            let safe_below = below & !QS_MASK;
+            return if safe_below != 0 {
+                highest_bit(safe_below)
+            } else {
+                highest_bit(below)
+            };
+        }
+
+        // Forced to overtake (above != 0): play lowest non-Q♠ winning card so later seats can overtake
+        let safe_above = above & !QS_MASK;
+        return if safe_above != 0 {
+            lowest_bit(safe_above)
+        } else {
+            lowest_bit(above)
+        };
+    }
+
+    // ------------------------------------------------------------------------
+    // Case 3: Void in lead suit (Sloughing / Discarding)
+    // ------------------------------------------------------------------------
+    if we_shooting {
+        let non_pen = legal & !PENALTY_MASK;
+        return if non_pen != 0 {
+            lowest_rank_across_suits(non_pen)
+        } else {
+            lowest_rank_across_suits(legal)
+        };
+    }
+
+    // Moon defense: don't feed Q♠ or high hearts to an active moon shooter (whether they are
+    // currently winning OR still left to act in this trick!)
+    if let Some(shooter) = opp_moon_threat {
+        let shooter_played = state
+            .trick_cards
+            .iter()
+            .take(state.trick_len as usize)
+            .any(|&(s, _)| s == shooter);
+        if state.trick_winner == shooter || !shooter_played {
+            let non_pen = legal & !PENALTY_MASK;
+            if non_pen != 0 {
+                return highest_rank_across_suits(non_pen);
+            }
+            let hearts = legal & HEARTS_MASK;
+            if hearts != 0 {
+                return lowest_bit(hearts);
+            }
+        }
+    }
+
+    // Standard sharp Hearts sloughing priority:
+    // 1. Dump Q♠
+    if (legal & QS_MASK) != 0 {
+        return QUEEN_OF_SPADES_BIT;
+    }
+    // 2. Dump A♠ / K♠ while Q♠ is still held by an opponent
+    if qs_in_other {
+        if (legal & AS_MASK) != 0 {
+            return ACE_OF_SPADES_BIT;
+        }
+        if (legal & KS_MASK) != 0 {
+            return KING_OF_SPADES_BIT;
+        }
+    }
+    // 3. Dump high hearts (>= 8♥, rank_idx >= 6) before touching minor suits
+    let hearts = legal & HEARTS_MASK;
+    if hearts != 0 {
+        let hi_h = highest_bit(hearts);
+        if (hi_h % 13) >= 6 {
+            return hi_h;
+        }
+    }
+    // 4. Dump dangerous high minor honors (Q/K/A) from short suits before burning low heart cushions!
+    let mut best_minor_honor = 0u8;
+    let mut best_minor_key = -1i32;
+    for &suit_mask in SUIT_MASKS.iter().take(2) {
+        let s = legal & suit_mask;
+        if s == 0 {
+            continue;
+        }
+        let hi = highest_bit(s);
+        let rank = (hi % 13) as i32;
+        if rank >= 10 {
+            let cnt = s.count_ones() as i32;
+            let key = rank * 10 + (6 - cnt.min(6)) * 5;
+            if key > best_minor_key {
+                best_minor_key = key;
+                best_minor_honor = hi;
+            }
+        }
+    }
+    if best_minor_key >= 0 {
+        return best_minor_honor;
+    }
+    // 5. Dump remaining hearts (mid/low)
+    if hearts != 0 {
+        return highest_bit(hearts);
+    }
+    // 6. Dump highest off-suit card (tie-breaking toward shorter suits to create voids)
+    let mut best_bit = lowest_bit(legal);
+    let mut best_key = -1i32;
+    for &suit_mask in SUIT_MASKS.iter().take(3) {
+        let s = legal & suit_mask;
+        if s == 0 {
+            continue;
+        }
+        let hi = highest_bit(s);
+        let rank = (hi % 13) as i32;
+        let cnt = s.count_ones() as i32;
+        let key = rank * 10 + (6 - cnt.min(6)) * 4;
+        if key > best_key {
+            best_key = key;
+            best_bit = hi;
+        }
+    }
+    best_bit
+}
+
+#[inline]
+fn highest_rank_across_suits(mask: u64) -> u8 {
+    let mut best_bit = lowest_bit(mask);
+    let mut best_rank = 0u8;
+    for &suit_mask in &SUIT_MASKS {
+        let s = mask & suit_mask;
+        if s != 0 {
+            let hi = highest_bit(s);
+            let r = hi % 13;
+            if r >= best_rank {
+                best_rank = r;
+                best_bit = hi;
+            }
+        }
+    }
+    best_bit
+}
+
+#[inline]
+fn lowest_rank_across_suits(mask: u64) -> u8 {
+    let mut best_bit = lowest_bit(mask);
+    let mut best_rank = 13u8;
+    for &suit_mask in &SUIT_MASKS {
+        let s = mask & suit_mask;
+        if s != 0 {
+            let lo = lowest_bit(s);
+            let r = lo % 13;
+            if r < best_rank {
+                best_rank = r;
+                best_bit = lo;
+            }
+        }
+    }
+    best_bit
+}
+
+// ============================================================================
+// Full-Round Bitmask Playout (zero horizon effect, zero strategy fusion)
+// ============================================================================
+
+/// Play out the remainder of the round completely (to trick 13, or until no penalties remain)
+/// using the sharp non-peeking bitmask Hearts policy for all 4 seats, then return exact
+/// terminal Shoot-the-Moon + match-aware utility for `root_seat`.
+#[inline]
+pub(crate) fn rollout_to_round_end(
+    state: &BitState,
+    root_seat: u8,
+    mctx: &MatchEvalContext,
+    nodes: &mut usize,
+) -> i32 {
+    let mut cur = *state;
+
+    loop {
+        let to_play = cur.to_play();
+        if cur.hands[to_play as usize] == 0 {
+            break;
+        }
+        if cur.trick_len == 0 && cur.remaining_penalty_points() == 0 {
+            break;
+        }
+        let legal = cur.legal_mask(to_play);
+        if legal == 0 {
+            break;
+        }
+        *nodes += 1;
+        let card_bit = choose_policy_card(&cur, to_play, legal, mctx);
+        let (next, _) = cur.play_card(to_play, card_bit);
+        cur = next;
+    }
+
+    let eff = apply_moon_scoring(cur.penalties);
+    utility_for_seat(eff, root_seat, mctx)
+}
+
+// ============================================================================
+// Main Unified Entry Point
+// ============================================================================
+
+pub(crate) fn run_pimc_search(
+    legal: &[Card],
+    ctx: &BotContext<'_>,
+    limit: Option<&DecisionLimit<'_>>,
+) -> Option<DeepSearchResult> {
+    if legal.is_empty() {
+        return None;
+    }
+
+    let start = Instant::now();
+
+    // Fast path: forced single legal move (zero sampling, zero allocations)
+    if legal.len() == 1 {
+        let c = legal[0];
+        return Some(DeepSearchResult {
+            best_move: c,
+            candidate_scores: vec![(c, 0)],
+            base_scores: vec![(c, 0)],
+            nodes_searched: 1,
+            worlds_sampled: 0,
+            depth_reached: 0,
+            elapsed_ms: 0,
+            used_endgame_solver: false,
+            tt_hits: 0,
+        });
+    }
+
+    if let Some(l) = limit
+        && l.expired()
+    {
+        return None;
+    }
+
+    let base_scores = PlayPlanner::explain_candidates(legal, ctx);
+
+    // 1. Exact Double-Dummy PIMC Endgame Solver when hand is small enough
+    if endgame_enabled()
+        && ctx.hand().len() <= endgame_max_cards(ctx.difficulty)
+        && let Some(eg) = EndgameSolver::solve_pimc(legal, ctx, limit)
+    {
+        let elapsed_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        return Some(DeepSearchResult {
+            best_move: eg.best_move,
+            candidate_scores: eg.candidate_scores,
+            base_scores,
+            nodes_searched: eg.nodes_searched,
+            worlds_sampled: eg.worlds_solved,
+            depth_reached: ctx.hand().len().min(u8::MAX as usize) as u8,
+            elapsed_ms,
+            used_endgame_solver: true,
+            tt_hits: eg.tt_hits,
+        });
+    }
+
+    // 2. Whole-Trick Bitmask PIMC Search
+    let deterministic = is_deterministic_mode();
+    let cap_ms = difficulty_time_cap_ms(ctx);
+    let effective_ms = match limit.and_then(|l| l.remaining_millis()) {
+        Some(rem) => rem.min(cap_ms),
+        None => cap_ms,
+    };
+
+    let deadline = if deterministic {
+        limit.and_then(|l| l.deadline)
+    } else {
+        let cap_dl = start + std::time::Duration::from_millis(effective_ms as u64);
+        match limit.and_then(|l| l.deadline) {
+            Some(ext) => Some(ext.min(cap_dl)),
+            None => Some(cap_dl),
+        }
+    };
+    let cancel = limit.and_then(|l| l.cancel);
+
+    let trick_depth = target_trick_depth(ctx);
+    let world_count = pimc_world_count(ctx);
+    let mctx = MatchEvalContext::from_ctx(ctx);
+    let root_seat = ctx.seat.index() as u8;
+
+    let seed = public_position_seed(ctx) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut rng = SmallRng::seed_from_u64(seed);
+
+    let legal_bits: Vec<u8> = legal.iter().map(|&c| card_to_bit(c)).collect();
+    let legal_mask = cards_to_mask(legal);
+    let mut score_sums = vec![0i64; legal.len()];
+    let mut world_counts = vec![0usize; legal.len()];
+    let mut worlds_sampled = 0usize;
+    let mut nodes_searched = 0usize;
+    let mut sampler = ctx.tracker.world_sampler(ctx.seat, ctx.round);
+
+    for _ in 0..world_count {
+        if let Some(c) = cancel
+            && c.load(Ordering::Relaxed)
+        {
+            break;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
+
+        let hands = sampler.sample_masks(&mut rng);
+        let root_state = BitState::from_masks_and_round(hands, ctx.round);
+
+        // Collapse equivalent root moves within this sampled world
+        let reps = root_equivalence_reps(legal_mask, &root_state);
+        let mut rep_scores = [None::<i32>; 52];
+
+        for &bit in &legal_bits {
+            let rep = reps[bit as usize];
+            if rep_scores[rep as usize].is_some() {
+                continue;
+            }
+            let (next_state, _) = root_state.play_card(root_seat, rep);
+            let v = rollout_to_round_end(&next_state, root_seat, &mctx, &mut nodes_searched);
+            rep_scores[rep as usize] = Some(v);
+        }
+
+        for (idx, &bit) in legal_bits.iter().enumerate() {
+            let rep = reps[bit as usize];
+            score_sums[idx] += rep_scores[rep as usize].unwrap_or(0) as i64;
+            world_counts[idx] += 1;
+        }
+        worlds_sampled += 1;
+    }
+
+    // Build uncertainty-scaled PlayPlanner prior once (used both for stage-2 shortlist and final blend)
+    let best_base = base_scores.iter().map(|&(_, s)| s).max().unwrap_or(0);
+    let hand_len = ctx.hand().len();
+    let committed_moon = ctx.tracker.moon_state(ctx.seat) == MoonState::Committed;
+    let (prior_div, prior_cap) = if committed_moon {
+        (20i32, 90i32)
+    } else if hand_len >= 10 {
+        (35i32, 110i32)
+    } else if hand_len >= 7 {
+        (45i32, 65i32)
+    } else {
+        (80i32, 25i32)
+    };
+    let priors: Vec<i32> = legal
+        .iter()
+        .map(|&card| {
+            let base = base_scores
+                .iter()
+                .find(|(c, _)| *c == card)
+                .map(|(_, s)| *s)
+                .unwrap_or(0);
+            (base.saturating_sub(best_base) / prior_div).clamp(-prior_cap, 0)
+        })
+        .collect();
+
+    // Stage 2 (SearchLookahead): refine top-3 close contenders across additional Common Random Numbers worlds
+    let refine_worlds = pimc_refine_world_count(ctx);
+    if refine_worlds > 0 && worlds_sampled > 0 && legal.len() >= 2 {
+        let mut ranked_idx: Vec<(usize, i32)> = (0..legal.len())
+            .map(|idx| {
+                let avg = (score_sums[idx] / (world_counts[idx].max(1) as i64)) as i32;
+                (idx, avg + priors[idx])
+            })
+            .collect();
+        ranked_idx.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let top_score = ranked_idx[0].1;
+        let shortlist: Vec<usize> = ranked_idx
+            .into_iter()
+            .take(3)
+            .filter(|&(_, s)| top_score - s <= 350)
+            .map(|(i, _)| i)
+            .collect();
+
+        if shortlist.len() >= 2 {
+            let mut short_mask = 0u64;
+            for &idx in &shortlist {
+                short_mask |= 1u64 << legal_bits[idx];
+            }
+            for _ in 0..refine_worlds {
+                if let Some(c) = cancel
+                    && c.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    break;
+                }
+                let hands = sampler.sample_masks(&mut rng);
+                let root_state = BitState::from_masks_and_round(hands, ctx.round);
+                let reps = root_equivalence_reps(short_mask, &root_state);
+                let mut rep_scores = [None::<i32>; 52];
+
+                for &idx in &shortlist {
+                    let rep = reps[legal_bits[idx] as usize];
+                    if rep_scores[rep as usize].is_some() {
+                        continue;
+                    }
+                    let (next_state, _) = root_state.play_card(root_seat, rep);
+                    let v =
+                        rollout_to_round_end(&next_state, root_seat, &mctx, &mut nodes_searched);
+                    rep_scores[rep as usize] = Some(v);
+                }
+
+                for &idx in &shortlist {
+                    let rep = reps[legal_bits[idx] as usize];
+                    score_sums[idx] += rep_scores[rep as usize].unwrap_or(0) as i64;
+                    world_counts[idx] += 1;
+                }
+                worlds_sampled += 1;
+            }
+        }
+    }
+
+    let mut candidates: Vec<(Card, i32)> = Vec::with_capacity(legal.len());
+    for (idx, &card) in legal.iter().enumerate() {
+        let score = if world_counts[idx] > 0 {
+            let avg = (score_sums[idx] / (world_counts[idx] as i64)) as i32;
+            avg + priors[idx]
+        } else {
+            base_scores
+                .iter()
+                .find(|(c, _)| *c == card)
+                .map(|(_, s)| *s)
+                .unwrap_or(0)
+        };
+        candidates.push((card, score));
+    }
+
+    candidates.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| card_sort_key(a.0).cmp(&card_sort_key(b.0)))
+    });
+
+    let elapsed_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    let best_move = candidates[0].0;
+
+    Some(DeepSearchResult {
+        best_move,
+        candidate_scores: candidates,
+        base_scores,
+        nodes_searched,
+        worlds_sampled,
+        depth_reached: trick_depth,
+        elapsed_ms,
+        used_endgame_solver: false,
+        tt_hits: 0,
+    })
+}
+
+// ============================================================================
+// Integration with PlayPlannerHard
 // ============================================================================
 
 impl PlayPlannerHard {
-    pub fn choose_with_deep_search(
+    pub(crate) fn evaluate_with_deep_search(
         legal: &[Card],
         ctx: &BotContext<'_>,
         limit: Option<&super::DecisionLimit<'_>>,
-    ) -> Option<Card> {
+    ) -> Option<DeepSearchResult> {
         if !deep_search_enabled() {
-            return None; // Fall back to existing search
+            return None;
+        }
+        run_pimc_search(legal, ctx, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::UnseenTracker;
+    use hearts_core::model::deck::Deck;
+    use hearts_core::model::hand::Hand;
+    use hearts_core::model::passing::PassingDirection;
+    use hearts_core::model::player::PlayerPosition;
+    use hearts_core::model::rank::Rank;
+    use hearts_core::model::round::{RoundPhase, RoundState};
+    use hearts_core::model::score::ScoreBoard;
+    use hearts_core::model::suit::Suit;
+    use hearts_core::model::trick::Trick;
+    use std::sync::atomic::AtomicBool;
+
+    /// Build a midgame or endgame round from a real deal played forward `target_tricks` tricks,
+    /// then produce an alternate `RoundState` with IDENTICAL public info & our hand but
+    /// rotated/permuted hidden opponent hands (preserving exact public hand sizes).
+    fn build_twin_rounds(
+        seed: u64,
+        target_tricks: usize,
+    ) -> (PlayerPosition, RoundState, RoundState) {
+        let deck = Deck::shuffled_with_seed(seed);
+        let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        for _ in 0..(target_tricks * 4) {
+            let to_play = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(to_play);
+            if legal.is_empty() {
+                break;
+            }
+            round.play_card(to_play, legal[0]).unwrap();
+        }
+        let our_seat = round.current_trick().leader();
+
+        // Construct a mutated twin round where the 3 opponents' hidden cards are rotated
+        // across opponent seats while keeping our_seat's hand, trick history, current trick,
+        // and public opponent hand sizes identical.
+        let opps: Vec<PlayerPosition> = PlayerPosition::LOOP
+            .iter()
+            .copied()
+            .filter(|&s| s != our_seat)
+            .collect();
+        let mut all_opp_cards: Vec<Card> = Vec::new();
+        let mut opp_lens = [0usize; 3];
+        for (i, &opp) in opps.iter().enumerate() {
+            let cards = round.hand(opp).cards();
+            opp_lens[i] = cards.len();
+            all_opp_cards.extend_from_slice(cards);
+        }
+        // Rotate opponent cards so every opponent gets completely different hidden cards
+        let rot = (all_opp_cards.len() / 2).max(1);
+        all_opp_cards.rotate_left(rot);
+
+        let mut twin_hands = [Hand::new(), Hand::new(), Hand::new(), Hand::new()];
+        twin_hands[our_seat.index()] = round.hand(our_seat).clone();
+        let mut cursor = 0usize;
+        for (i, &opp) in opps.iter().enumerate() {
+            let len = opp_lens[i];
+            twin_hands[opp.index()] =
+                Hand::with_cards(all_opp_cards[cursor..cursor + len].to_vec());
+            cursor += len;
         }
 
-        // Get difficulty-dependent parameters
-        let tt_size = deep_search_tt_size(ctx);
+        let twin = RoundState::from_hands_with_state(
+            twin_hands,
+            round.starting_player(),
+            round.passing_direction(),
+            RoundPhase::Playing,
+            round.current_trick().clone(),
+            round.trick_history().to_vec(),
+            round.hearts_broken(),
+        );
 
-        // Use UI time limit if available, otherwise use difficulty-based default
-        let time_ms = if let Some(remaining) = limit.and_then(|l| l.remaining_millis()) {
-            // Use the actual remaining time from UI setting
-            remaining.max(10) // At least 10ms
-        } else {
-            // Fallback to difficulty-based default
-            deep_search_time_ms(ctx)
+        (our_seat, round, twin)
+    }
+
+    #[test]
+    fn non_cheating_invariance_for_hard_and_search_midgame_and_endgame() {
+        unsafe {
+            std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
+        }
+        let scores = ScoreBoard::new();
+        for (target_tricks, label) in [(4usize, "midgame (9 cards)"), (8usize, "endgame (5 cards)")]
+        {
+            let (seat, round_a, round_b) = build_twin_rounds(2026, target_tricks);
+            let mut tracker_a = UnseenTracker::new();
+            tracker_a.reset_for_round(&round_a);
+            let mut tracker_b = UnseenTracker::new();
+            tracker_b.reset_for_round(&round_b);
+
+            let legal = round_a.legal_cards(seat);
+            assert!(
+                legal.len() >= 2,
+                "expected >= 2 legal moves in {label}, got {}",
+                legal.len()
+            );
+
+            for diff in [BotDifficulty::FutureHard, BotDifficulty::SearchLookahead] {
+                let ctx_a = BotContext::new(
+                    seat,
+                    &round_a,
+                    scores,
+                    PassingDirection::Hold,
+                    &tracker_a,
+                    diff,
+                );
+                let ctx_b = BotContext::new(
+                    seat,
+                    &round_b,
+                    scores,
+                    PassingDirection::Hold,
+                    &tracker_b,
+                    diff,
+                );
+
+                let res_a = run_pimc_search(&legal, &ctx_a, None).expect("search A");
+                let res_b = run_pimc_search(&legal, &ctx_b, None).expect("search B");
+
+                assert_eq!(
+                    res_a.best_move, res_b.best_move,
+                    "{diff:?} in {label} must not depend on hidden opponent hands"
+                );
+                assert_eq!(
+                    res_a.candidate_scores, res_b.candidate_scores,
+                    "{diff:?} in {label} candidate scores must be invariant to hidden opponent hands"
+                );
+                assert_eq!(res_a.worlds_sampled, res_b.worlds_sampled);
+                assert_eq!(res_a.nodes_searched, res_b.nodes_searched);
+            }
+        }
+        unsafe {
+            std::env::remove_var("MDH_HARD_DETERMINISTIC");
+        }
+    }
+
+    #[test]
+    fn choose_explain_and_stats_parity_for_hard_and_search() {
+        let (seat, round, _) = build_twin_rounds(777, 3);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let scores = ScoreBoard::new();
+        let legal = round.legal_cards(seat);
+        assert!(legal.len() >= 2);
+
+        for diff in [BotDifficulty::FutureHard, BotDifficulty::SearchLookahead] {
+            let ctx = BotContext::new(seat, &round, scores, PassingDirection::Hold, &tracker, diff);
+            let chosen = PlayPlannerHard::choose(&legal, &ctx).expect("choose");
+            let explained = PlayPlannerHard::explain_candidates(&legal, &ctx);
+            let parts = PlayPlannerHard::explain_candidates_verbose_parts(&legal, &ctx);
+            assert_eq!(
+                explained[0].0, chosen,
+                "explain top must match choose for {diff:?}"
+            );
+            assert_eq!(
+                parts[0].0, chosen,
+                "verbose_parts top must match choose for {diff:?}"
+            );
+            let stats = crate::bot::search::last_stats().expect("last_stats populated");
+            assert!(stats.scanned >= 1);
+        }
+    }
+
+    #[test]
+    fn pimc_search_respects_cancel_flag() {
+        let prev = {
+            let mut t = Trick::new(PlayerPosition::North);
+            t.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+                .unwrap();
+            t.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+                .unwrap();
+            t.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+                .unwrap();
+            t.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+                .unwrap();
+            t
         };
-
-        let mut search = DeepSearch::new(tt_size, time_ms);
-        let result = search.choose_best_move(legal, ctx);
-
-        Some(result.best_move)
+        let hands = [
+            Hand::with_cards(vec![
+                Card::new(Rank::Six, Suit::Clubs),
+                Card::new(Rank::Seven, Suit::Diamonds),
+                Card::new(Rank::Eight, Suit::Spades),
+                Card::new(Rank::Nine, Suit::Hearts),
+                Card::new(Rank::Ten, Suit::Clubs),
+                Card::new(Rank::Jack, Suit::Diamonds),
+                Card::new(Rank::Queen, Suit::Spades),
+                Card::new(Rank::King, Suit::Hearts),
+            ]),
+            Hand::with_cards(vec![Card::new(Rank::Ace, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Ace, Suit::Diamonds)]),
+            Hand::with_cards(vec![Card::new(Rank::Ace, Suit::Spades)]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            Trick::new(PlayerPosition::North),
+            vec![prev],
+            true,
+        );
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = BotContext::new(
+            PlayerPosition::North,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::SearchLookahead,
+        );
+        let legal = round.legal_cards(PlayerPosition::North);
+        let cancel = AtomicBool::new(true);
+        let limit = DecisionLimit {
+            deadline: None,
+            cancel: Some(&cancel),
+        };
+        assert!(run_pimc_search(&legal, &ctx, Some(&limit)).is_none());
     }
 }

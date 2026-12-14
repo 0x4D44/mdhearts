@@ -119,7 +119,19 @@ fn hard_multi_void_followups_self_capture_vs_leader_feed() {
     assert!(legal.contains(&Card::new(Rank::Ace, Suit::Clubs)));
     assert!(legal.contains(&Card::new(Rank::Two, Suit::Clubs)));
 
+    // Verify default PIMC engine chooses 2C (avoiding self-capture of Q♠+5♥)
+    let default_choice = PlayPlannerHard::choose(&legal, &ctx).unwrap();
+    assert_eq!(default_choice, Card::new(Rank::Two, Suit::Clubs));
+
+    // Also verify legacy shallow continuation terms under MDH_SEARCH_DEEPER_ENABLED=0
+    unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+    }
     let verbose = PlayPlannerHard::explain_candidates_verbose(&legal, &ctx);
+    let choice = PlayPlannerHard::choose(&legal, &ctx).unwrap();
+    unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+    }
     let mut ac = None;
     let mut c2 = None;
     for (c, base, cont, total) in verbose.iter().copied() {
@@ -151,7 +163,6 @@ fn hard_multi_void_followups_self_capture_vs_leader_feed() {
         ac_total
     );
 
-    // And Hard should choose 2C here
-    let choice = PlayPlannerHard::choose(&legal, &ctx).unwrap();
+    // And Hard (legacy shallow too) should choose 2C here
     assert_eq!(choice, Card::new(Rank::Two, Suit::Clubs));
 }

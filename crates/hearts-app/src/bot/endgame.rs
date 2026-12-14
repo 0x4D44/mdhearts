@@ -1,380 +1,1288 @@
-// Phase 3: Endgame Perfect Play
+// Bitmask `[u64; 4]` Hearts State & Exact Double-Dummy Endgame Solver (PIMC)
 //
-// This module implements a dynamic programming solver for endgame positions
-// (when each player has ≤ 6 cards remaining). With perfect information about
-// remaining cards, we can solve these positions optimally.
+// Compact 52-bit bitmask game representation shared by both the exact endgame solver
+// and the midgame Whole-Trick Bitmask PIMC search engine:
+//   bit = suit_idx * 13 + rank_idx
+//   suit_idx: 0 = Clubs, 1 = Diamonds, 2 = Spades, 3 = Hearts (matches `Suit as u8`)
+//   rank_idx: 0..13 for Two..Ace (`card.rank.value() - 2`, matches `Rank::ORDERED`)
 //
-// Algorithm: Minimax with memoization
-// - Hash position based on: cards in each hand + current trick + hearts broken
-// - Recursively evaluate all possible play sequences
-// - Cache results to avoid recomputation
-// - Guaranteed optimal play in the endgame
+// Features:
+// - 100% fair PIMC: samples opponent worlds via `tracker.sample_world` (never peeks)
+// - Common Random Numbers: same sampled worlds evaluate every legal root move
+// - Exact Hearts legality (`2C` lead on trick 1, no penalties on trick 1 unless forced,
+//   `Q♠` and hearts break hearts immediately on play)
+// - Exact card-equivalence pruning (never merges across `Q♠` or any live intervening card)
+// - Reusable 65,536-entry thread-local Zobrist TT (~1 MB, O(1) generation clear, WASM-safe)
+// - Max^n exact solver with Shoot-the-Moon terminal scoring, match-aware utility,
+//   zero-remaining-penalties instant cutoff, upper-bound pruning, and strict deadline/cancel checks.
 
-use super::{BotContext, UnseenTracker};
+use super::{
+    BotContext, BotDifficulty, BotStyle, DecisionLimit, PlayPlanner, determine_style,
+    opponent_moon_threat, snapshot_scores,
+};
 use hearts_core::model::card::Card;
+use hearts_core::model::hand::Hand;
 use hearts_core::model::player::PlayerPosition;
+#[cfg(test)]
+use hearts_core::model::rank::Rank;
 use hearts_core::model::round::RoundState;
-use std::collections::HashMap;
+use hearts_core::model::suit::Suit;
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use web_time::Instant;
 
 // ============================================================================
-// Position Hashing
+// Bitmask Constants & Card Helpers (shared with search_deep.rs)
 // ============================================================================
 
-#[derive(Hash, Eq, PartialEq, Clone, Debug)]
-struct EndgamePosition {
-    // Sorted hands for each player
-    hands: [Vec<Card>; 4],
-    // Current trick cards
-    trick_cards: Vec<(PlayerPosition, Card)>,
-    // Game state
-    hearts_broken: bool,
-    // Who leads next (if trick is empty)
-    leader: PlayerPosition,
-    // Accumulated penalty points for each player
-    accumulated_penalties: [u8; 4],
+pub(crate) const SUIT_MASKS: [u64; 4] = [
+    0x1FFF,       // Clubs:    bits 0..13
+    0x1FFF << 13, // Diamonds: bits 13..26
+    0x1FFF << 26, // Spades:   bits 26..39
+    0x1FFF << 39, // Hearts:   bits 39..52
+];
+
+pub(crate) const TWO_OF_CLUBS_BIT: u8 = 0;
+pub(crate) const TWO_OF_CLUBS_MASK: u64 = 1u64 << TWO_OF_CLUBS_BIT;
+pub(crate) const QUEEN_OF_SPADES_BIT: u8 = 2 * 13 + 10; // 36
+pub(crate) const KING_OF_SPADES_BIT: u8 = 2 * 13 + 11; // 37
+pub(crate) const ACE_OF_SPADES_BIT: u8 = 2 * 13 + 12; // 38
+pub(crate) const QS_MASK: u64 = 1u64 << QUEEN_OF_SPADES_BIT;
+pub(crate) const KS_MASK: u64 = 1u64 << KING_OF_SPADES_BIT;
+pub(crate) const AS_MASK: u64 = 1u64 << ACE_OF_SPADES_BIT;
+pub(crate) const HEARTS_MASK: u64 = SUIT_MASKS[3];
+pub(crate) const NON_HEARTS_MASK: u64 = (1u64 << 39) - 1;
+pub(crate) const PENALTY_MASK: u64 = HEARTS_MASK | QS_MASK;
+
+#[inline]
+pub(crate) const fn card_to_bit(card: Card) -> u8 {
+    (card.suit as u8) * 13 + (card.rank.value() - 2)
 }
 
-impl EndgamePosition {
-    fn from_round(
-        round: &RoundState,
-        our_seat: PlayerPosition,
-        tracker: &UnseenTracker,
-        use_sampling: bool,
-    ) -> Self {
-        let mut hands: [Vec<Card>; 4] = Default::default();
+#[cfg(test)]
+#[inline]
+pub(crate) fn bit_to_card(bit: u8) -> Card {
+    let suit = Suit::from_index((bit / 13) as usize).unwrap_or(Suit::Clubs);
+    let rank = Rank::from_value((bit % 13) + 2).unwrap_or(Rank::Two);
+    Card::new(rank, suit)
+}
 
-        // Our hand is known
-        let our_cards: Vec<Card> = round.hand(our_seat).iter().copied().collect();
-        hands[our_seat.index()] = our_cards;
+#[inline]
+pub(crate) const fn card_penalty(bit: u8) -> u8 {
+    if bit == QUEEN_OF_SPADES_BIT {
+        13
+    } else if bit >= 39 {
+        1
+    } else {
+        0
+    }
+}
 
-        if use_sampling && tracker.unseen_count() > 0 {
-            // Use belief-state sampling for imperfect information
-            use rand::SeedableRng;
-            let mut rng = rand::rngs::SmallRng::from_entropy();
-            let sampled = tracker.sample_world(&mut rng, our_seat, round);
+#[inline]
+pub(crate) const fn is_penalty_bit(bit: u8) -> bool {
+    bit == QUEEN_OF_SPADES_BIT || bit >= 39
+}
 
-            // Merge sampled hands with known cards from round
-            for pos in [
-                PlayerPosition::North,
-                PlayerPosition::East,
-                PlayerPosition::South,
-                PlayerPosition::West,
-            ] {
-                if pos == our_seat {
-                    continue; // Already set
-                }
+#[inline]
+pub(crate) const fn lowest_bit(mask: u64) -> u8 {
+    mask.trailing_zeros() as u8
+}
 
-                // Get visible cards for this opponent (cards they've already played in current trick)
-                let mut visible_cards: Vec<Card> = round.hand(pos).iter().copied().collect();
-                // Add sampled cards
-                visible_cards.extend(sampled.hands[pos.index()].iter().copied());
-                hands[pos.index()] = visible_cards;
-            }
-        } else {
-            // Use perfect information (for testing or when all cards are known)
-            for pos in [
-                PlayerPosition::North,
-                PlayerPosition::East,
-                PlayerPosition::South,
-                PlayerPosition::West,
-            ] {
-                if pos == our_seat {
-                    continue; // Already set
-                }
+#[inline]
+pub(crate) const fn highest_bit(mask: u64) -> u8 {
+    (63 - mask.leading_zeros()) as u8
+}
 
-                let opponent_cards: Vec<Card> = round.hand(pos).iter().copied().collect();
-                hands[pos.index()] = opponent_cards;
+#[inline]
+pub(crate) fn hand_to_mask(hand: &Hand) -> u64 {
+    let mut mask = 0u64;
+    for &c in hand.iter() {
+        mask |= 1u64 << card_to_bit(c);
+    }
+    mask
+}
+
+#[inline]
+pub(crate) fn cards_to_mask(cards: &[Card]) -> u64 {
+    let mut mask = 0u64;
+    for &c in cards {
+        mask |= 1u64 << card_to_bit(c);
+    }
+    mask
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic 64-bit seed derived strictly from public round state + `our_seat`'s own private
+/// knowledge (our hand and cards we passed). Never touches hidden opponent hands or wall-clock time.
+pub(crate) fn public_position_seed(ctx: &BotContext<'_>) -> u64 {
+    let mut h: u64 = 0x517C_C1B7_2722_0A95;
+    let mix = |acc: &mut u64, val: u64| {
+        *acc = splitmix64(*acc ^ val);
+    };
+
+    mix(&mut h, ctx.seat.index() as u64);
+    mix(&mut h, hand_to_mask(ctx.hand()));
+    mix(&mut h, ctx.round.hearts_broken() as u64);
+    mix(&mut h, ctx.round.is_first_trick() as u64);
+    mix(&mut h, ctx.round.current_trick().leader().index() as u64);
+
+    // Public penalty totals and public hand sizes (card counts only, never card identities)
+    let pens = ctx.round.penalty_totals();
+    let pen_pack = (pens[0] as u64)
+        | ((pens[1] as u64) << 8)
+        | ((pens[2] as u64) << 16)
+        | ((pens[3] as u64) << 24);
+    mix(&mut h, pen_pack);
+
+    let mut lens_pack = 0u64;
+    for seat in PlayerPosition::LOOP {
+        lens_pack |= (ctx.round.hand(seat).len() as u64) << (seat.index() * 8);
+    }
+    mix(&mut h, lens_pack);
+
+    // Public trick history and current trick
+    mix(&mut h, ctx.round.trick_history().len() as u64);
+    for trick in ctx.round.trick_history() {
+        let mut pack = trick.leader().index() as u64;
+        for (i, play) in trick.plays().iter().enumerate() {
+            pack |= ((play.position.index() as u64) << 6 | (card_to_bit(play.card) as u64))
+                << (8 + i * 10);
+        }
+        mix(&mut h, pack);
+    }
+    for play in ctx.round.current_trick().plays() {
+        mix(
+            &mut h,
+            ((play.position.index() as u64) << 8) | (card_to_bit(play.card) as u64),
+        );
+    }
+
+    // Public voids + private pass knowledge for our_seat
+    let mut void_bits = 0u64;
+    for seat in PlayerPosition::LOOP {
+        for suit in Suit::ALL {
+            if ctx.tracker.is_void(seat, suit) {
+                void_bits |= 1u64 << (seat.index() * 4 + suit as usize);
             }
         }
+        if seat != ctx.seat {
+            let passed = ctx.tracker.known_passed_cards_to(ctx.seat, seat);
+            if !passed.is_empty() {
+                mix(
+                    &mut h,
+                    ((seat.index() as u64) << 56) | cards_to_mask(passed),
+                );
+            }
+        }
+    }
+    mix(&mut h, void_bits);
 
-        // Current trick
-        let trick_cards: Vec<(PlayerPosition, Card)> = round
-            .current_trick()
-            .plays()
+    h
+}
+
+// ============================================================================
+// Match Evaluation Context
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MatchEvalContext {
+    pub base_scores: [u32; 4],
+    pub min_player: u8,
+    pub max_player: u8,
+    pub has_strict_leader: bool,
+    pub bust_relevant: bool,
+    pub moon_threat_opponent: Option<u8>,
+    pub self_moon_seat: Option<u8>,
+}
+
+impl MatchEvalContext {
+    pub(crate) fn from_ctx(ctx: &BotContext<'_>) -> Self {
+        let snap = snapshot_scores(ctx.scores);
+        let base_scores = [
+            ctx.scores.score(PlayerPosition::North),
+            ctx.scores.score(PlayerPosition::East),
+            ctx.scores.score(PlayerPosition::South),
+            ctx.scores.score(PlayerPosition::West),
+        ];
+        let bust_relevant = snap.max_score.saturating_add(26) >= 100;
+        let moon_threat_opponent = opponent_moon_threat(ctx).map(|p| p.index() as u8);
+        let self_moon_seat =
+            (determine_style(ctx) == BotStyle::AggressiveMoon).then_some(ctx.seat.index() as u8);
+        Self {
+            base_scores,
+            min_player: snap.min_player.index() as u8,
+            max_player: snap.max_player.index() as u8,
+            has_strict_leader: snap.has_strict_leader,
+            bust_relevant,
+            moon_threat_opponent,
+            self_moon_seat,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn apply_moon_scoring(penalties: [u8; 4]) -> [u8; 4] {
+    for (i, &p) in penalties.iter().enumerate() {
+        if p == 26 {
+            let mut eff = [26u8; 4];
+            eff[i] = 0;
+            return eff;
+        }
+    }
+    penalties
+}
+
+/// Match-aware utility (centipoints) for `seat` given effective round penalties `eff`.
+/// Primary: `-100 * my_eff_pts`.
+/// Secondary: `+15 * leader_eff_pts` for `min_player` when `has_strict_leader && min_player != seat`
+/// (suppressed if `min_player` is an active moon threat).
+/// Moon-defense anti-feed: when `moon_threat_opponent == Some(threat)` and `threat` remains the sole
+/// penalty taker, strongly penalize feeding them points so we never hand them Q♠/hearts.
+/// Bust bonus: `+25 * bust_pts` when `seat == min_player && max_player >= 100` and we still win.
+#[inline]
+pub(crate) fn utility_for_seat(eff: [u8; 4], seat: u8, mctx: &MatchEvalContext) -> i32 {
+    let s = seat as usize;
+    let mut u = -(eff[s] as i32) * 100;
+
+    if let Some(threat) = mctx.moon_threat_opponent
+        && seat != threat
+        && eff[threat as usize] > 0
+    {
+        let others_zero = eff
             .iter()
-            .map(|p| (p.position, p.card))
-            .collect();
+            .enumerate()
+            .all(|(i, &p)| i == threat as usize || p == 0);
+        if others_zero {
+            u -= (eff[threat as usize] as i32) * 150;
+        }
+    }
 
-        // Leader is always the trick leader
-        let leader = round.current_trick().leader();
+    if mctx.has_strict_leader
+        && mctx.min_player != seat
+        && mctx.moon_threat_opponent != Some(mctx.min_player)
+    {
+        u += (eff[mctx.min_player as usize] as i32) * 15;
+    }
 
-        EndgamePosition {
+    if mctx.min_player == seat && mctx.max_player != seat {
+        let mp = mctx.max_player as usize;
+        let max_new = mctx.base_scores[mp].saturating_add(eff[mp] as u32);
+        if max_new >= 100 {
+            let my_new = mctx.base_scores[s].saturating_add(eff[s] as u32);
+            let mut we_win = true;
+            for (i, &base) in mctx.base_scores.iter().enumerate() {
+                if i != s && base.saturating_add(eff[i] as u32) <= my_new {
+                    we_win = false;
+                    break;
+                }
+            }
+            if we_win {
+                let bust_pts = (eff[mp] as i32).clamp(1, 10);
+                u += 25 * bust_pts;
+            }
+        }
+    }
+
+    u
+}
+
+// ============================================================================
+// Compact Zero-Allocation BitState
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BitState {
+    pub hands: [u64; 4],
+    pub trick_cards: [(u8, u8); 4], // (seat_idx, card_bit)
+    pub trick_len: u8,
+    pub trick_leader: u8,
+    pub trick_lead_suit: u8,
+    pub trick_winner: u8,
+    pub trick_win_rank: u8,
+    pub trick_pts: u8,
+    pub hearts_broken: bool,
+    pub is_first_trick: bool,
+    pub penalties: [u8; 4],
+}
+
+impl BitState {
+    /// Construct a fair `BitState` from pre-sampled `[u64; 4]` hand masks + public round metadata.
+    /// NEVER reads `round.hand(opponent)`.
+    pub(crate) fn from_masks_and_round(hands: [u64; 4], round: &RoundState) -> Self {
+        Self::with_hands_and_round_meta(hands, round)
+    }
+
+    /// Construct a double-dummy `BitState` directly from exact hands (for unit tests only).
+    #[cfg(test)]
+    pub(crate) fn from_round_perfect(round: &RoundState) -> Self {
+        let mut hands = [0u64; 4];
+        for seat in PlayerPosition::LOOP {
+            hands[seat.index()] = hand_to_mask(round.hand(seat));
+        }
+        Self::with_hands_and_round_meta(hands, round)
+    }
+
+    fn with_hands_and_round_meta(hands: [u64; 4], round: &RoundState) -> Self {
+        let trick = round.current_trick();
+        let leader = trick.leader().index() as u8;
+        let plays = trick.plays();
+        let mut trick_cards = [(0u8, 0u8); 4];
+        let mut trick_len = 0u8;
+        let mut trick_lead_suit = 0u8;
+        let mut trick_winner = leader;
+        let mut trick_win_rank = 0u8;
+        let mut trick_pts = 0u8;
+
+        for (i, play) in plays.iter().enumerate().take(4) {
+            let seat = play.position.index() as u8;
+            let bit = card_to_bit(play.card);
+            let suit = bit / 13;
+            let rank = bit % 13;
+            trick_cards[i] = (seat, bit);
+            if i == 0 {
+                trick_lead_suit = suit;
+                trick_winner = seat;
+                trick_win_rank = rank;
+            } else if suit == trick_lead_suit && rank > trick_win_rank {
+                trick_winner = seat;
+                trick_win_rank = rank;
+            }
+            trick_pts = trick_pts.saturating_add(card_penalty(bit));
+            trick_len += 1;
+        }
+
+        let penalties = round.penalty_totals();
+        let is_first_trick = round.is_first_trick();
+
+        Self {
             hands,
             trick_cards,
+            trick_len,
+            trick_leader: leader,
+            trick_lead_suit,
+            trick_winner,
+            trick_win_rank,
+            trick_pts,
             hearts_broken: round.hearts_broken(),
-            leader,
-            accumulated_penalties: [0, 0, 0, 0], // Start with zero penalties
-        }
-    }
-}
-
-// ============================================================================
-// Endgame Solver
-// ============================================================================
-
-pub struct EndgameSolver {
-    // Memo key includes perspective (our_seat) because evaluation depends on viewpoint
-    memo: HashMap<(EndgamePosition, PlayerPosition), EndgameResult>,
-    nodes_evaluated: usize,
-    // Optional deadline for timeout protection
-    deadline: Option<Instant>,
-}
-
-#[derive(Clone, Debug)]
-struct EndgameResult {
-    best_move: Card,
-    expected_penalties: [u8; 4], // Expected final penalties for each player
-}
-
-impl EndgameSolver {
-    pub fn new() -> Self {
-        Self {
-            memo: HashMap::new(),
-            nodes_evaluated: 0,
-            deadline: None,
+            is_first_trick,
+            penalties,
         }
     }
 
-    /// Set a timeout deadline for this solver
-    #[allow(dead_code)]
-    pub fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = Some(deadline);
-    }
-
-    /// Check if deadline has been exceeded
-    fn time_expired(&self) -> bool {
-        if let Some(deadline) = self.deadline {
-            Instant::now() >= deadline
+    #[inline]
+    pub(crate) fn to_play(self) -> u8 {
+        if self.trick_len == 0 {
+            self.trick_leader
         } else {
-            false
+            (self.trick_cards[(self.trick_len - 1) as usize].0 + 1) & 3
         }
     }
 
-    /// Solve the endgame and return the best move
-    pub fn solve(&mut self, ctx: &BotContext<'_>, legal: &[Card]) -> Option<Card> {
-        if legal.is_empty() {
-            return None;
+    #[inline]
+    pub(crate) fn all_hands_mask(&self) -> u64 {
+        self.hands[0] | self.hands[1] | self.hands[2] | self.hands[3]
+    }
+
+    #[inline]
+    pub(crate) fn trick_mask(&self) -> u64 {
+        let mut m = 0u64;
+        for &(_, bit) in self.trick_cards.iter().take(self.trick_len as usize) {
+            m |= 1u64 << bit;
+        }
+        m
+    }
+
+    #[inline]
+    pub(crate) fn remaining_penalty_points(&self) -> u8 {
+        let alive = self.all_hands_mask();
+        let hearts = (alive & HEARTS_MASK).count_ones() as u8;
+        let qs = if (alive & QS_MASK) != 0 { 13 } else { 0 };
+        hearts + qs + self.trick_pts
+    }
+
+    /// Exact legal move bitmask matching `hearts_core::model::round::RoundState::validate_play`.
+    #[inline]
+    pub(crate) fn legal_mask(&self, seat: u8) -> u64 {
+        let hand = self.hands[seat as usize];
+        if hand == 0 {
+            return 0;
         }
 
-        // Only solve if we're in the endgame (few cards remaining)
-        let max_cards = endgame_max_cards(ctx);
-        if ctx.hand().len() > max_cards {
-            return None; // Not in endgame yet
+        if self.trick_len == 0 {
+            if self.is_first_trick && (hand & TWO_OF_CLUBS_MASK) != 0 {
+                return TWO_OF_CLUBS_MASK;
+            }
+            if self.hearts_broken {
+                return hand;
+            }
+            let non_hearts = hand & NON_HEARTS_MASK;
+            if non_hearts != 0 { non_hearts } else { hand }
+        } else {
+            let follow = hand & SUIT_MASKS[self.trick_lead_suit as usize];
+            if follow != 0 {
+                return follow;
+            }
+            if self.is_first_trick && self.trick_lead_suit == 0 {
+                let non_pen = hand & !PENALTY_MASK;
+                if non_pen != 0 {
+                    return non_pen;
+                }
+            }
+            hand
+        }
+    }
+
+    /// Play `card_bit` for `seat`. Returns `(next_state, Some((winner, trick_pts)))` if the trick
+    /// completed, otherwise `(next_state, None)`.
+    #[inline]
+    pub(crate) fn play_card(&self, seat: u8, card_bit: u8) -> (Self, Option<(u8, u8)>) {
+        let mut next = *self;
+        next.hands[seat as usize] &= !(1u64 << card_bit);
+        if is_penalty_bit(card_bit) {
+            next.hearts_broken = true;
         }
 
-        // Use belief-state sampling for imperfect information endgame solving
-        let use_sampling = endgame_use_sampling();
-        let pos = EndgamePosition::from_round(ctx.round, ctx.seat, ctx.tracker, use_sampling);
+        let suit = card_bit / 13;
+        let rank = card_bit % 13;
+        let pts = card_penalty(card_bit);
 
-        let result = self.minimax(&pos, ctx.seat, true)?;
+        if next.trick_len == 0 {
+            next.trick_cards[0] = (seat, card_bit);
+            next.trick_len = 1;
+            next.trick_leader = seat;
+            next.trick_lead_suit = suit;
+            next.trick_winner = seat;
+            next.trick_win_rank = rank;
+            next.trick_pts = pts;
+            (next, None)
+        } else {
+            let idx = next.trick_len as usize;
+            next.trick_cards[idx] = (seat, card_bit);
+            next.trick_len += 1;
+            next.trick_pts = next.trick_pts.saturating_add(pts);
+            if suit == next.trick_lead_suit && rank > next.trick_win_rank {
+                next.trick_winner = seat;
+                next.trick_win_rank = rank;
+            }
+            if next.trick_len == 4 {
+                let winner = next.trick_winner;
+                let total_pts = next.trick_pts;
+                next.penalties[winner as usize] =
+                    next.penalties[winner as usize].saturating_add(total_pts);
+                next.trick_len = 0;
+                next.trick_leader = winner;
+                next.trick_pts = 0;
+                next.is_first_trick = false;
+                (next, Some((winner, total_pts)))
+            } else {
+                (next, None)
+            }
+        }
+    }
+}
 
-        // Make sure the best move is actually legal
-        if legal.contains(&result.best_move) {
-            Some(result.best_move)
+// ============================================================================
+// Exact Card-Equivalence Pruning
+// ============================================================================
+
+/// Collapse tactically equivalent cards in `legal_mask`.
+/// Two cards in the same suit in `legal_mask` are equivalent iff:
+/// 1. Neither card is `Q♠` (carries 13 penalty points while `J♠`/`K♠` carry 0), AND
+/// 2. No card strictly between them is still alive (in any player's hand or on the current trick).
+#[inline]
+pub(crate) fn prune_equivalent_mask(legal_mask: u64, state: &BitState) -> u64 {
+    if legal_mask.count_ones() <= 1 {
+        return legal_mask;
+    }
+    let alive = state.all_hands_mask() | state.trick_mask();
+    let mut kept = 0u64;
+
+    for suit in 0..4usize {
+        let shift = suit * 13;
+        let mut s_legal = (legal_mask >> shift) & 0x1FFF;
+        if s_legal == 0 {
+            continue;
+        }
+        if s_legal.count_ones() == 1 {
+            kept |= s_legal << shift;
+            continue;
+        }
+        let s_alive = (alive >> shift) & 0x1FFF;
+        let mut prev_rank: u32 = 99;
+        let mut s_kept = 0u64;
+        while s_legal != 0 {
+            let r = s_legal.trailing_zeros();
+            s_legal &= s_legal - 1;
+
+            let is_qs_boundary = suit == 2 && (r == 10 || prev_rank == 10);
+            let keep = if prev_rank == 99 || is_qs_boundary {
+                true
+            } else {
+                let between = ((1u64 << r) - 1) & !((1u64 << (prev_rank + 1)) - 1);
+                (between & s_alive) != 0
+            };
+
+            if keep {
+                s_kept |= 1u64 << r;
+            }
+            prev_rank = r;
+        }
+        kept |= s_kept << shift;
+    }
+
+    kept
+}
+
+/// Maps every card bit in `legal_mask` to its equivalence-class representative bit in `state`.
+/// Used at the root of PIMC so we search only one representative per equivalence class in each
+/// sampled world while still assigning exact scores to every legal root card.
+pub(crate) fn root_equivalence_reps(legal_mask: u64, state: &BitState) -> [u8; 52] {
+    let mut reps = [0u8; 52];
+    let alive = state.all_hands_mask() | state.trick_mask();
+
+    for suit in 0..4usize {
+        let shift = suit * 13;
+        let mut s_legal = (legal_mask >> shift) & 0x1FFF;
+        if s_legal == 0 {
+            continue;
+        }
+        let s_alive = (alive >> shift) & 0x1FFF;
+        let mut prev_rank: u32 = 99;
+        let mut cur_rep: u8 = 0;
+        while s_legal != 0 {
+            let r = s_legal.trailing_zeros();
+            s_legal &= s_legal - 1;
+            let bit = (shift as u8) + (r as u8);
+
+            let is_qs_boundary = suit == 2 && (r == 10 || prev_rank == 10);
+            let new_class = if prev_rank == 99 || is_qs_boundary {
+                true
+            } else {
+                let between = ((1u64 << r) - 1) & !((1u64 << (prev_rank + 1)) - 1);
+                (between & s_alive) != 0
+            };
+
+            if new_class {
+                cur_rep = bit;
+            }
+            reps[bit as usize] = cur_rep;
+            prev_rank = r;
+        }
+    }
+
+    reps
+}
+
+// ============================================================================
+// Zobrist Hashing & Fixed-Size Thread-Local Transposition Table (~1 MB)
+// ============================================================================
+
+struct ZobristKeys {
+    hand_card: [[u64; 52]; 4],
+    trick_slot: [[u64; 52]; 4],
+    leader: [u64; 4],
+    hearts_broken: u64,
+    is_first_trick: u64,
+    moon_dead: u64,
+    penalty: [[u64; 27]; 4],
+}
+
+fn zobrist() -> &'static ZobristKeys {
+    static KEYS: OnceLock<ZobristKeys> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            s = splitmix64(s);
+            s
+        };
+
+        let mut hand_card = [[0u64; 52]; 4];
+        for row in &mut hand_card {
+            for slot in row.iter_mut() {
+                *slot = next();
+            }
+        }
+        let mut trick_slot = [[0u64; 52]; 4];
+        for row in &mut trick_slot {
+            for slot in row.iter_mut() {
+                *slot = next();
+            }
+        }
+        let leader = [next(), next(), next(), next()];
+        let hearts_broken = next();
+        let is_first_trick = next();
+        let moon_dead = next();
+        let mut penalty = [[0u64; 27]; 4];
+        for row in &mut penalty {
+            for slot in row.iter_mut() {
+                *slot = next();
+            }
+        }
+
+        ZobristKeys {
+            hand_card,
+            trick_slot,
+            leader,
+            hearts_broken,
+            is_first_trick,
+            moon_dead,
+            penalty,
+        }
+    })
+}
+
+#[inline]
+fn hash_bit_state(state: &BitState, bust_relevant: bool) -> u64 {
+    let z = zobrist();
+    let mut h = z.leader[state.trick_leader as usize];
+    if state.hearts_broken {
+        h ^= z.hearts_broken;
+    }
+    if state.is_first_trick {
+        h ^= z.is_first_trick;
+    }
+
+    for (seat, &hand) in state.hands.iter().enumerate() {
+        let mut m = hand;
+        let row = &z.hand_card[seat];
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            h ^= row[b];
+        }
+    }
+
+    for i in 0..(state.trick_len as usize) {
+        let (_, bit) = state.trick_cards[i];
+        h ^= z.trick_slot[i][bit as usize];
+    }
+
+    // Compressed moon/penalty state:
+    // - When 0 or 1 seat has penalties, moon is still alive -> hash exact penalty state.
+    // - Once 2+ seats have penalties, Shoot-the-Moon is impossible -> collapse to a single tag
+    //   unless bust_relevant (>= 74 pts) where crossing 100 depends on exact accumulated penalties.
+    let mut takers = 0u8;
+    let mut sole_seat = 0usize;
+    for (i, &p) in state.penalties.iter().enumerate() {
+        if p > 0 {
+            takers += 1;
+            sole_seat = i;
+        }
+    }
+
+    if takers >= 2 && !bust_relevant {
+        h ^= z.moon_dead;
+    } else if takers == 1 && !bust_relevant {
+        let p = (state.penalties[sole_seat] as usize).min(26);
+        h ^= z.penalty[sole_seat][p];
+    } else if takers > 0 {
+        for (i, &p) in state.penalties.iter().enumerate() {
+            h ^= z.penalty[i][(p as usize).min(26)];
+        }
+    }
+
+    h
+}
+
+const ENDGAME_TT_BITS: usize = 16;
+const ENDGAME_TT_SIZE: usize = 1 << ENDGAME_TT_BITS; // 65,536 entries
+const ENDGAME_TT_MASK: usize = ENDGAME_TT_SIZE - 1;
+
+#[derive(Clone, Copy, Default)]
+struct EndgameTTEntry {
+    key: u64,
+    remaining_penalties: [u8; 4],
+    generation: u32,
+}
+
+struct EndgameTT {
+    entries: Vec<EndgameTTEntry>,
+    generation: u32,
+}
+
+impl EndgameTT {
+    fn new() -> Self {
+        Self {
+            entries: vec![EndgameTTEntry::default(); ENDGAME_TT_SIZE],
+            generation: 1,
+        }
+    }
+
+    fn reset_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for e in &mut self.entries {
+                e.generation = 0;
+            }
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn probe(&self, key: u64) -> Option<[u8; 4]> {
+        let slot = &self.entries[(key as usize) & ENDGAME_TT_MASK];
+        if slot.generation == self.generation && slot.key == key {
+            Some(slot.remaining_penalties)
         } else {
             None
         }
     }
 
-    fn minimax(
-        &mut self,
-        pos: &EndgamePosition,
-        our_seat: PlayerPosition,
-        is_our_turn: bool,
-    ) -> Option<EndgameResult> {
-        self.nodes_evaluated += 1;
+    #[inline]
+    fn store(&mut self, key: u64, remaining_penalties: [u8; 4]) {
+        let slot = &mut self.entries[(key as usize) & ENDGAME_TT_MASK];
+        slot.key = key;
+        slot.remaining_penalties = remaining_penalties;
+        slot.generation = self.generation;
+    }
+}
 
-        // Check for timeout
-        if self.time_expired() {
+thread_local! {
+    static ENDGAME_TT: RefCell<EndgameTT> = RefCell::new(EndgameTT::new());
+}
+
+// ============================================================================
+// Endgame Move Ordering (stack-allocated, zero heap allocations)
+// ============================================================================
+
+#[inline]
+fn order_endgame_moves(state: &BitState, seat: u8, pruned_mask: u64, out: &mut [u8; 13]) -> usize {
+    let mut scored = [(0i16, 0u8); 13];
+    let mut len = 0usize;
+    let mut m = pruned_mask;
+
+    if state.trick_len == 0 {
+        // Leading: try low non-penalty cards first, then low hearts, then high cards
+        while m != 0 {
+            let b = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let rank = (b % 13) as i16;
+            let suit = b / 13;
+            let mut key = rank;
+            if b == QUEEN_OF_SPADES_BIT {
+                key += 100;
+            } else if suit == 3 {
+                key += 20;
+            }
+            scored[len] = (key, b);
+            len += 1;
+        }
+    } else {
+        let lead_suit = state.trick_lead_suit;
+        let follow = (pruned_mask & SUIT_MASKS[lead_suit as usize]) != 0;
+        if follow {
+            let win_rank = state.trick_win_rank as i16;
+            let is_fourth = state.trick_len == 3;
+            while m != 0 {
+                let b = m.trailing_zeros() as u8;
+                m &= m - 1;
+                let rank = (b % 13) as i16;
+                let key = if is_fourth && state.trick_pts == 0 {
+                    // Clean 4th-seat trick: dump highest card first (avoid winning with Q♠)
+                    if b == QUEEN_OF_SPADES_BIT { 50 } else { -rank }
+                } else if rank < win_rank {
+                    // Duck with highest card below current winner first (especially Q♠ under K♠/A♠!)
+                    if b == QUEEN_OF_SPADES_BIT {
+                        -100
+                    } else {
+                        -20 - rank
+                    }
+                } else {
+                    // Overtaking: try lowest winning card first (avoid Q♠)
+                    if b == QUEEN_OF_SPADES_BIT { 80 } else { rank }
+                };
+                scored[len] = (key, b);
+                len += 1;
+            }
+        } else {
+            // Void in lead suit: try dumping Q♠, then highest hearts, then high off-suit honors
+            let sole_self_moon = state.penalties[seat as usize] >= 10
+                && state
+                    .penalties
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &p)| i == seat as usize || p == 0);
+            while m != 0 {
+                let b = m.trailing_zeros() as u8;
+                m &= m - 1;
+                let rank = (b % 13) as i16;
+                let suit = b / 13;
+                let key = if sole_self_moon {
+                    // Shooting moon: discard lowest non-penalty losers first
+                    if is_penalty_bit(b) { 50 + rank } else { rank }
+                } else if b == QUEEN_OF_SPADES_BIT {
+                    -200
+                } else if suit == 3 {
+                    -100 - rank
+                } else if b == ACE_OF_SPADES_BIT || b == KING_OF_SPADES_BIT {
+                    -80 - rank
+                } else {
+                    -rank
+                };
+                scored[len] = (key, b);
+                len += 1;
+            }
+        }
+    }
+
+    // Insertion sort on <= 13 elements (zero overhead)
+    for i in 1..len {
+        let item = scored[i];
+        let mut j = i;
+        while j > 0 && scored[j - 1].0 > item.0 {
+            scored[j] = scored[j - 1];
+            j -= 1;
+        }
+        scored[j] = item;
+    }
+
+    for i in 0..len {
+        out[i] = scored[i].1;
+    }
+    len
+}
+
+// ============================================================================
+// Exact Double-Dummy Endgame Solver (Max^n + TT + Equivalence Pruning)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub(crate) struct EndgamePimcResult {
+    pub best_move: Card,
+    pub candidate_scores: Vec<(Card, i32)>,
+    pub nodes_searched: usize,
+    pub worlds_solved: usize,
+    pub tt_hits: usize,
+}
+
+struct WorldSolverCtx<'a> {
+    mctx: MatchEvalContext,
+    deadline: Option<Instant>,
+    cancel: Option<&'a AtomicBool>,
+    nodes: usize,
+    node_cap: usize,
+    tt_hits: usize,
+    aborted: bool,
+}
+
+impl<'a> WorldSolverCtx<'a> {
+    #[inline]
+    fn check_abort(&mut self) -> bool {
+        self.nodes += 1;
+        if self.nodes > self.node_cap {
+            self.aborted = true;
+            return true;
+        }
+        if (self.nodes & 1023) == 0 {
+            if let Some(c) = self.cancel
+                && c.load(Ordering::Relaxed)
+            {
+                self.aborted = true;
+                return true;
+            }
+            if let Some(dl) = self.deadline
+                && Instant::now() >= dl
+            {
+                self.aborted = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Exact Max^n double-dummy search returning the equilibrium **final raw penalties** `[u8; 4]`
+/// from `state` to the end of the round.
+fn solve_maxn(
+    state: &BitState,
+    sctx: &mut WorldSolverCtx<'_>,
+    tt: &mut EndgameTT,
+) -> Option<[u8; 4]> {
+    if sctx.check_abort() {
+        return None;
+    }
+
+    let to_play = state.to_play();
+    // Base case: round finished (or unbalanced test position where to_play has no cards)
+    if state.hands[to_play as usize] == 0 {
+        return Some(state.penalties);
+    }
+
+    // Fast exact terminal cutoff: no penalty cards remain anywhere (in hands or current trick)
+    let rem_pts = state.remaining_penalty_points();
+    if rem_pts == 0 {
+        return Some(state.penalties);
+    }
+
+    // Transposition table lookup (stores remaining penalties from this node to end of round)
+    let key = hash_bit_state(state, sctx.mctx.bust_relevant);
+    if let Some(rem) = tt.probe(key) {
+        sctx.tt_hits += 1;
+        return Some([
+            state.penalties[0].saturating_add(rem[0]),
+            state.penalties[1].saturating_add(rem[1]),
+            state.penalties[2].saturating_add(rem[2]),
+            state.penalties[3].saturating_add(rem[3]),
+        ]);
+    }
+
+    let legal = state.legal_mask(to_play);
+    if legal == 0 {
+        return Some(state.penalties);
+    }
+
+    let pruned = prune_equivalent_mask(legal, state);
+
+    // Single legal move (or single equivalence class): skip move ordering and directly descend
+    if pruned.count_ones() == 1 {
+        let card_bit = lowest_bit(pruned);
+        let (next_state, _) = state.play_card(to_play, card_bit);
+        let final_raw = solve_maxn(&next_state, sctx, tt)?;
+        let rem = [
+            final_raw[0].saturating_sub(state.penalties[0]),
+            final_raw[1].saturating_sub(state.penalties[1]),
+            final_raw[2].saturating_sub(state.penalties[2]),
+            final_raw[3].saturating_sub(state.penalties[3]),
+        ];
+        tt.store(key, rem);
+        return Some(final_raw);
+    }
+
+    // Compute upper bound for `to_play` when moon is no longer achievable by anyone
+    let moon_possible = state.penalties.iter().enumerate().any(|(i, &p)| {
+        let others_zero = state
+            .penalties
+            .iter()
+            .enumerate()
+            .all(|(j, &q)| j == i || q == 0);
+        others_zero && p.saturating_add(rem_pts) >= 26
+    });
+
+    let upper_bound = if !moon_possible && sctx.mctx.moon_threat_opponent.is_none() {
+        let mut best_case = state.penalties;
+        if sctx.mctx.has_strict_leader && sctx.mctx.min_player != to_play {
+            best_case[sctx.mctx.min_player as usize] =
+                best_case[sctx.mctx.min_player as usize].saturating_add(rem_pts);
+        } else if sctx.mctx.min_player == to_play && sctx.mctx.max_player != to_play {
+            best_case[sctx.mctx.max_player as usize] =
+                best_case[sctx.mctx.max_player as usize].saturating_add(rem_pts);
+        }
+        Some(utility_for_seat(best_case, to_play, &sctx.mctx))
+    } else {
+        None
+    };
+
+    let mut moves = [0u8; 13];
+    let n_moves = order_endgame_moves(state, to_play, pruned, &mut moves);
+
+    let mut best_raw = [0u8; 4];
+    let mut best_util = i32::MIN;
+
+    for &card_bit in &moves[..n_moves] {
+        let (next_state, _) = state.play_card(to_play, card_bit);
+        let child_raw = solve_maxn(&next_state, sctx, tt)?;
+        let eff = apply_moon_scoring(child_raw);
+        let u = utility_for_seat(eff, to_play, &sctx.mctx);
+        if u > best_util {
+            best_util = u;
+            best_raw = child_raw;
+            if let Some(ub) = upper_bound
+                && best_util >= ub
+            {
+                break;
+            }
+        }
+    }
+
+    let rem = [
+        best_raw[0].saturating_sub(state.penalties[0]),
+        best_raw[1].saturating_sub(state.penalties[1]),
+        best_raw[2].saturating_sub(state.penalties[2]),
+        best_raw[3].saturating_sub(state.penalties[3]),
+    ];
+    tt.store(key, rem);
+    Some(best_raw)
+}
+
+pub struct EndgameSolver;
+
+impl EndgameSolver {
+    /// Solve the endgame via fair PIMC across `K` sampled worlds (Common Random Numbers).
+    /// Returns `None` if not in endgame, disabled, timed out before solving any world, or empty legal.
+    pub(crate) fn solve_pimc(
+        legal: &[Card],
+        ctx: &BotContext<'_>,
+        limit: Option<&DecisionLimit<'_>>,
+    ) -> Option<EndgamePimcResult> {
+        if legal.is_empty() || !endgame_enabled() {
+            return None;
+        }
+        if legal.len() == 1 {
+            return Some(EndgamePimcResult {
+                best_move: legal[0],
+                candidate_scores: vec![(legal[0], 0)],
+                nodes_searched: 1,
+                worlds_solved: 0,
+                tt_hits: 0,
+            });
+        }
+
+        let max_cards = endgame_max_cards(ctx.difficulty);
+        if ctx.hand().len() > max_cards {
             return None;
         }
 
-        // Check memo (keyed by position + perspective)
-        if let Some(result) = self.memo.get(&(pos.clone(), our_seat)) {
-            return Some(result.clone());
+        if let Some(l) = limit
+            && l.expired()
+        {
+            return None;
         }
 
-        // Base case: all hands empty
-        if pos.hands.iter().all(|h| h.is_empty()) {
-            let mut final_penalties = pos.accumulated_penalties;
+        let deterministic = is_deterministic_mode();
+        let default_cap_ms = match ctx.difficulty {
+            BotDifficulty::SearchLookahead => 200u32,
+            _ => 40u32,
+        };
+        let cap_ms = std::env::var("MDH_SEARCH_TIME_MS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_cap_ms)
+            .clamp(5, 10_000);
 
-            // Check for moon shooting: if any player took all 26 points
-            for player_idx in 0..4 {
-                if final_penalties[player_idx] == 26 {
-                    // Moon shot! Shooter gets 0, all others get 26
-                    final_penalties = [26, 26, 26, 26];
-                    final_penalties[player_idx] = 0;
+        let deadline = if deterministic {
+            // In deterministic mode, honor only an explicit external cancel/deadline if provided
+            limit.and_then(|l| l.deadline)
+        } else {
+            let cap_deadline = Instant::now() + std::time::Duration::from_millis(cap_ms as u64);
+            match limit.and_then(|l| l.deadline) {
+                Some(ext) => Some(ext.min(cap_deadline)),
+                None => Some(cap_deadline),
+            }
+        };
+        let cancel = limit.and_then(|l| l.cancel);
+
+        // Number of PIMC worlds to solve
+        let world_count = endgame_world_count(ctx.difficulty, ctx.hand().len());
+        let node_cap_per_world = match ctx.difficulty {
+            BotDifficulty::SearchLookahead => {
+                if ctx.hand().len() >= 6 {
+                    15_000usize
+                } else {
+                    30_000usize
+                }
+            }
+            _ => 20_000usize,
+        };
+
+        let mctx = MatchEvalContext::from_ctx(ctx);
+        let root_seat = ctx.seat.index() as u8;
+        let seed = public_position_seed(ctx) ^ 0xE1D6_A3E5_0000_0001;
+        let mut rng = SmallRng::seed_from_u64(seed);
+
+        let mut score_sums = vec![0i64; legal.len()];
+        let mut worlds_solved = 0usize;
+        let mut total_nodes = 0usize;
+        let mut total_tt_hits = 0usize;
+
+        let legal_bits: Vec<u8> = legal.iter().map(|&c| card_to_bit(c)).collect();
+        let legal_mask = cards_to_mask(legal);
+        let mut sampler = ctx.tracker.world_sampler(ctx.seat, ctx.round);
+
+        ENDGAME_TT.with(|cell| {
+            let mut tt = cell.borrow_mut();
+
+            for _ in 0..world_count {
+                if let Some(c) = cancel
+                    && c.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    break;
+                }
+
+                let hands = sampler.sample_masks(&mut rng);
+                let root_state = BitState::from_masks_and_round(hands, ctx.round);
+
+                tt.reset_generation();
+                let mut sctx = WorldSolverCtx {
+                    mctx,
+                    deadline,
+                    cancel,
+                    nodes: 0,
+                    node_cap: node_cap_per_world,
+                    tt_hits: 0,
+                    aborted: false,
+                };
+
+                // Equivalence-class representatives for this sampled world
+                let reps = root_equivalence_reps(legal_mask, &root_state);
+                let mut rep_scores = [None::<i32>; 52];
+                let mut timed_out = false;
+                let mut hit_node_cap = false;
+
+                for &bit in &legal_bits {
+                    let rep = reps[bit as usize];
+                    if rep_scores[rep as usize].is_some() {
+                        continue;
+                    }
+                    let (next_state, _) = root_state.play_card(root_seat, rep);
+                    match solve_maxn(&next_state, &mut sctx, &mut tt) {
+                        Some(final_raw) => {
+                            let eff = apply_moon_scoring(final_raw);
+                            let u = utility_for_seat(eff, root_seat, &mctx);
+                            rep_scores[rep as usize] = Some(u);
+                        }
+                        None => {
+                            if sctx.nodes > sctx.node_cap {
+                                hit_node_cap = true;
+                            } else {
+                                timed_out = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                total_nodes += sctx.nodes;
+                total_tt_hits += sctx.tt_hits;
+
+                if hit_node_cap {
+                    // Fallback to full-round bitmask rollout for this high-branching world so
+                    // we NEVER drop complex void worlds (eliminates survivorship bias!).
+                    rep_scores = [None::<i32>; 52];
+                    for &bit in &legal_bits {
+                        let rep = reps[bit as usize];
+                        if rep_scores[rep as usize].is_some() {
+                            continue;
+                        }
+                        let (next_state, _) = root_state.play_card(root_seat, rep);
+                        let u = super::search_deep::rollout_to_round_end(
+                            &next_state,
+                            root_seat,
+                            &mctx,
+                            &mut total_nodes,
+                        );
+                        rep_scores[rep as usize] = Some(u);
+                    }
+                }
+
+                if !timed_out {
+                    for (idx, &bit) in legal_bits.iter().enumerate() {
+                        let rep = reps[bit as usize];
+                        score_sums[idx] += rep_scores[rep as usize].unwrap_or(0) as i64;
+                    }
+                    worlds_solved += 1;
+                } else {
                     break;
                 }
             }
+        });
 
-            let result = EndgameResult {
-                best_move: Card::new(
-                    hearts_core::model::rank::Rank::Two,
-                    hearts_core::model::suit::Suit::Clubs,
-                ), // Dummy
-                expected_penalties: final_penalties,
-            };
-            return Some(result);
-        }
-
-        // Determine who plays next
-        let to_play = if pos.trick_cards.is_empty() {
-            pos.leader
-        } else {
-            let last = pos.trick_cards.last().unwrap().0;
-            last.next()
-        };
-
-        let legal = self.get_legal_moves(pos, to_play);
-        if legal.is_empty() {
+        if worlds_solved == 0 {
             return None;
         }
 
-        let mut best_result: Option<EndgameResult> = None;
+        // Small heuristic tie-breaker from PlayPlanner (at most ±5 centipoints so it only breaks
+        // exact or near-exact endgame ties, never overriding a real penalty difference).
+        let base_map: Vec<(Card, i32)> = PlayPlanner::explain_candidates(legal, ctx);
+        let mut candidates: Vec<(Card, i32)> = Vec::with_capacity(legal.len());
+        for (idx, &card) in legal.iter().enumerate() {
+            let avg = (score_sums[idx] / (worlds_solved as i64)) as i32;
+            let base = base_map
+                .iter()
+                .find(|(c, _)| *c == card)
+                .map(|(_, s)| *s)
+                .unwrap_or(0);
+            let tie = (base / 200).clamp(-5, 5);
+            candidates.push((card, avg + tie));
+        }
 
-        for card in legal {
-            // Apply the move
-            let next_pos = self.apply_move(pos, to_play, card);
+        candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| super::card_sort_key(a.0).cmp(&super::card_sort_key(b.0)))
+        });
 
-            // Determine who plays next in the new position
-            let next_to_play = if next_pos.trick_cards.is_empty() {
-                next_pos.leader // Trick completed, new leader plays
-            } else {
-                next_pos.trick_cards.last().unwrap().0.next() // Trick in progress
+        let best_move = candidates[0].0;
+        Some(EndgamePimcResult {
+            best_move,
+            candidate_scores: candidates,
+            nodes_searched: total_nodes,
+            worlds_solved,
+            tt_hits: total_tt_hits,
+        })
+    }
+
+    /// Exact double-dummy solver on a single concrete `BitState` (used in unit tests to verify
+    /// exact Shoot-the-Moon completion, defense, throw-in avoidance, and Hearts rules).
+    #[cfg(test)]
+    pub(crate) fn solve_exact_state(
+        state: &BitState,
+        mctx: MatchEvalContext,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<(Card, [u8; 4], usize)> {
+        let to_play = state.to_play();
+        let legal = state.legal_mask(to_play);
+        if legal == 0 {
+            return None;
+        }
+        let pruned = prune_equivalent_mask(legal, state);
+        let mut moves = [0u8; 13];
+        let n_moves = order_endgame_moves(state, to_play, pruned, &mut moves);
+
+        let mut best_card = bit_to_card(moves[0]);
+        let mut best_raw = [0u8; 4];
+        let mut best_util = i32::MIN;
+        let mut nodes_out = 0usize;
+
+        let ok = ENDGAME_TT.with(|cell| {
+            let mut tt = cell.borrow_mut();
+            tt.reset_generation();
+            let mut sctx = WorldSolverCtx {
+                mctx,
+                deadline,
+                cancel,
+                nodes: 0,
+                node_cap: 500_000,
+                tt_hits: 0,
+                aborted: false,
             };
 
-            // Recursively evaluate
-            let result = self.minimax(&next_pos, our_seat, next_to_play == our_seat)?;
-
-            // Choose best move based on whose turn it is
-            if is_our_turn {
-                // Minimize our penalties
-                if best_result.is_none()
-                    || result.expected_penalties[our_seat.index()]
-                        < best_result.as_ref().unwrap().expected_penalties[our_seat.index()]
-                {
-                    best_result = Some(EndgameResult {
-                        best_move: card,
-                        expected_penalties: result.expected_penalties,
-                    });
-                }
-            } else {
-                // Opponent minimizes their penalties (we assume optimal play)
-                if best_result.is_none()
-                    || result.expected_penalties[to_play.index()]
-                        < best_result.as_ref().unwrap().expected_penalties[to_play.index()]
-                {
-                    best_result = Some(EndgameResult {
-                        best_move: card,
-                        expected_penalties: result.expected_penalties,
-                    });
+            for &bit in &moves[..n_moves] {
+                let (next_state, _) = state.play_card(to_play, bit);
+                let Some(final_raw) = solve_maxn(&next_state, &mut sctx, &mut tt) else {
+                    return false;
+                };
+                let eff = apply_moon_scoring(final_raw);
+                let u = utility_for_seat(eff, to_play, &mctx);
+                if u > best_util {
+                    best_util = u;
+                    best_raw = final_raw;
+                    best_card = bit_to_card(bit);
                 }
             }
-        }
+            nodes_out = sctx.nodes;
+            true
+        });
 
-        if let Some(ref result) = best_result {
-            self.memo.insert((pos.clone(), our_seat), result.clone());
-        }
-
-        best_result
-    }
-
-    fn get_legal_moves(&self, pos: &EndgamePosition, seat: PlayerPosition) -> Vec<Card> {
-        let hand = &pos.hands[seat.index()];
-
-        if pos.trick_cards.is_empty() {
-            // Leading - can play anything except hearts if not broken
-            if pos.hearts_broken {
-                hand.clone()
-            } else {
-                let non_hearts: Vec<Card> = hand
-                    .iter()
-                    .copied()
-                    .filter(|c| c.suit != hearts_core::model::suit::Suit::Hearts)
-                    .collect();
-                if non_hearts.is_empty() {
-                    hand.clone() // Only hearts left
-                } else {
-                    non_hearts
-                }
-            }
+        if ok {
+            Some((best_card, best_raw, nodes_out))
         } else {
-            // Following - must follow suit if possible
-            let lead_suit = pos.trick_cards[0].1.suit;
-            let following: Vec<Card> = hand
-                .iter()
-                .copied()
-                .filter(|c| c.suit == lead_suit)
-                .collect();
-            if following.is_empty() {
-                hand.clone() // Can play anything
-            } else {
-                following
-            }
+            None
         }
-    }
-
-    fn apply_move(
-        &self,
-        pos: &EndgamePosition,
-        seat: PlayerPosition,
-        card: Card,
-    ) -> EndgamePosition {
-        let mut new_pos = pos.clone();
-
-        // Remove card from hand
-        new_pos.hands[seat.index()].retain(|&c| c != card);
-
-        // Add to trick
-        new_pos.trick_cards.push((seat, card));
-
-        // Check if trick is complete
-        if new_pos.trick_cards.len() == 4 {
-            // Determine winner and penalties
-            let lead_suit = new_pos.trick_cards[0].1.suit;
-            let mut winner = new_pos.trick_cards[0].0;
-            let mut best_rank = new_pos.trick_cards[0].1.rank;
-
-            for &(player, played_card) in &new_pos.trick_cards[1..] {
-                if played_card.suit == lead_suit && played_card.rank > best_rank {
-                    winner = player;
-                    best_rank = played_card.rank;
-                }
-            }
-
-            // Calculate and accumulate penalties
-            let penalties: u8 = new_pos
-                .trick_cards
-                .iter()
-                .map(|(_, c)| c.penalty_value())
-                .sum();
-
-            // Add penalties to winner's accumulated total
-            new_pos.accumulated_penalties[winner.index()] += penalties;
-
-            // Clear trick and set new leader
-            new_pos.trick_cards.clear();
-            new_pos.leader = winner;
-
-            // Update hearts broken
-            if !new_pos.hearts_broken {
-                for &(_, c) in &pos.trick_cards {
-                    if c.suit == hearts_core::model::suit::Suit::Hearts {
-                        new_pos.hearts_broken = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        new_pos
-    }
-
-    #[allow(dead_code)]
-    pub fn stats(&self) -> (usize, usize) {
-        (self.memo.len(), self.nodes_evaluated)
     }
 }
 
@@ -382,72 +1290,505 @@ impl EndgameSolver {
 // Configuration
 // ============================================================================
 
-/// Check if endgame solver is enabled
-/// DEFAULT: ENABLED (can be disabled with MDH_ENDGAME_SOLVER_ENABLED=0)
-fn endgame_enabled() -> bool {
+pub(crate) fn endgame_enabled() -> bool {
     std::env::var("MDH_ENDGAME_SOLVER_ENABLED")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(true) // ENABLED BY DEFAULT
+        .unwrap_or(true)
 }
 
-/// Check if endgame solver should use belief-state sampling
-/// DEFAULT: ENABLED for imperfect information (can be disabled with MDH_ENDGAME_USE_SAMPLING=0)
-fn endgame_use_sampling() -> bool {
-    std::env::var("MDH_ENDGAME_USE_SAMPLING")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(true) // ENABLED BY DEFAULT for proper imperfect information handling
-}
-
-/// Maximum number of cards for endgame perfect play
-/// SearchLookahead difficulty: 13 cards (PERFECT ENDGAME - entire hand!)
-/// Default: 7 cards for strong endgame play
-fn endgame_max_cards(ctx: &BotContext<'_>) -> usize {
-    // PERFECT endgame for SearchLookahead difficulty - entire hand!
-    if matches!(ctx.difficulty, super::BotDifficulty::SearchLookahead) {
-        return std::env::var("MDH_ENDGAME_MAX_CARDS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(13) // PERFECT: 13 cards = entire hand for Search difficulty
-            .clamp(2, 13);
-    }
-
+pub(crate) fn endgame_max_cards(difficulty: BotDifficulty) -> usize {
+    let default_max = match difficulty {
+        BotDifficulty::SearchLookahead => 6,
+        _ => 5,
+    };
     std::env::var("MDH_ENDGAME_MAX_CARDS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(7) // Normal: 7 cards
-        .clamp(2, 10)
+        .unwrap_or(default_max)
+        .clamp(2, 9)
+}
+
+fn endgame_world_count(difficulty: BotDifficulty, hand_len: usize) -> usize {
+    if let Ok(raw) = std::env::var("MDH_SEARCH_BELIEF_SAMPLES")
+        && let Ok(k) = raw.trim().parse::<usize>()
+    {
+        return k.clamp(1, 128);
+    }
+    match difficulty {
+        BotDifficulty::SearchLookahead => {
+            if hand_len >= 6 {
+                32
+            } else {
+                64
+            }
+        }
+        _ => {
+            if hand_len >= 5 {
+                24
+            } else {
+                32
+            }
+        }
+    }
+}
+
+pub(crate) fn is_deterministic_mode() -> bool {
+    std::env::var("MDH_HARD_DETERMINISTIC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+        .unwrap_or(false)
 }
 
 // ============================================================================
-// Integration
+// Unit Tests
 // ============================================================================
 
-use super::PlayPlannerHard;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearts_core::model::passing::PassingDirection;
+    use hearts_core::model::round::RoundPhase;
+    use hearts_core::model::score::ScoreBoard;
+    use hearts_core::model::trick::Trick;
 
-impl PlayPlannerHard {
-    pub fn choose_with_endgame_solver(
-        legal: &[Card],
-        ctx: &BotContext<'_>,
-        limit: Option<&super::DecisionLimit<'_>>,
-    ) -> Option<Card> {
-        if !endgame_enabled() {
-            return None;
+    fn make_round(
+        leader: PlayerPosition,
+        hands_vec: [Vec<Card>; 4],
+        trick_history: Vec<Trick>,
+        current_trick: Trick,
+        hearts_broken: bool,
+    ) -> RoundState {
+        let hands = [
+            Hand::with_cards(hands_vec[0].clone()),
+            Hand::with_cards(hands_vec[1].clone()),
+            Hand::with_cards(hands_vec[2].clone()),
+            Hand::with_cards(hands_vec[3].clone()),
+        ];
+        RoundState::from_hands_with_state(
+            hands,
+            leader,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            current_trick,
+            trick_history,
+            hearts_broken,
+        )
+    }
+
+    fn completed_trick(leader: PlayerPosition, cards: [Card; 4]) -> Trick {
+        let mut t = Trick::new(leader);
+        let mut seat = leader;
+        for c in cards {
+            t.play(seat, c).unwrap();
+            seat = seat.next();
         }
+        t
+    }
 
-        // Check if we have time budget remaining
-        if let Some(l) = limit {
-            if l.expired() {
-                return None; // No time left
-            }
-            // If we have very little time left (< 5ms), skip endgame solver
-            if let Some(remaining) = l.remaining_millis()
-                && remaining < 5
-            {
-                return None;
+    #[test]
+    fn bit_conversion_roundtrip_all_52_cards() {
+        let mut seen = 0u64;
+        for suit in Suit::ALL {
+            for rank in Rank::ORDERED {
+                let c = Card::new(rank, suit);
+                let b = card_to_bit(c);
+                assert!(b < 52);
+                assert_eq!(bit_to_card(b), c);
+                assert_eq!(card_penalty(b), c.penalty_value());
+                assert_eq!(is_penalty_bit(b), c.is_penalty());
+                seen |= 1u64 << b;
             }
         }
+        assert_eq!(seen, (1u64 << 52) - 1);
+    }
 
-        let mut solver = EndgameSolver::new();
-        solver.solve(ctx, legal)
+    #[test]
+    fn bitstate_breaks_hearts_immediately_on_qs_and_fourth_card_heart() {
+        // Test 1: Q♠ breaks hearts immediately on play (even as 2nd card of a trick)
+        let round = make_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Two, Suit::Clubs)],
+                vec![Card::new(Rank::Queen, Suit::Spades)],
+                vec![Card::new(Rank::Three, Suit::Clubs)],
+                vec![Card::new(Rank::Four, Suit::Clubs)],
+            ],
+            vec![],
+            Trick::new(PlayerPosition::North),
+            false,
+        );
+        let s0 = BitState::from_round_perfect(&round);
+        assert!(!s0.hearts_broken);
+        let (s1, out1) = s0.play_card(0, card_to_bit(Card::new(Rank::Two, Suit::Clubs)));
+        assert!(out1.is_none());
+        assert!(!s1.hearts_broken);
+        let (s2, out2) = s1.play_card(1, QUEEN_OF_SPADES_BIT);
+        assert!(out2.is_none());
+        assert!(s2.hearts_broken, "Q♠ must break hearts immediately on play");
+
+        // Test 2: 4th-card heart slough breaks hearts (old endgame.rs missed the 4th card!)
+        let prev = completed_trick(
+            PlayerPosition::North,
+            [
+                Card::new(Rank::Two, Suit::Clubs),
+                Card::new(Rank::Three, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Clubs),
+            ],
+        );
+        let round2 = make_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Two, Suit::Diamonds)],
+                vec![Card::new(Rank::Three, Suit::Diamonds)],
+                vec![Card::new(Rank::Four, Suit::Diamonds)],
+                vec![Card::new(Rank::Five, Suit::Hearts)],
+            ],
+            vec![prev],
+            Trick::new(PlayerPosition::North),
+            false,
+        );
+        let st = BitState::from_round_perfect(&round2);
+        let (st, _) = st.play_card(0, card_to_bit(Card::new(Rank::Two, Suit::Diamonds)));
+        let (st, _) = st.play_card(1, card_to_bit(Card::new(Rank::Three, Suit::Diamonds)));
+        let (st, _) = st.play_card(2, card_to_bit(Card::new(Rank::Four, Suit::Diamonds)));
+        assert!(!st.hearts_broken);
+        let (st, out) = st.play_card(3, card_to_bit(Card::new(Rank::Five, Suit::Hearts)));
+        assert!(st.hearts_broken, "4th-card heart must break hearts");
+        assert_eq!(out, Some((2, 1)));
+    }
+
+    #[test]
+    fn endgame_solver_completes_shoot_the_moon() {
+        // North already holds 24 penalty points (Q♠ + 11 hearts) from earlier tricks;
+        // 2 tricks left with 2 hearts remaining (A♥, K♥). North leads and has A♥ + 2♣;
+        // East has K♥ + 3♣, South has 4♣ + 5♣, West has 6♣ + 7♣.
+        // If North leads 2♣, West wins 7♣ and East dumps K♥ to West -> moon broken (North gets 24 pts!).
+        // If North leads A♥, North wins both A♥ and K♥ -> reaches 26 -> shoots the moon (North gets 0, others 26)!
+        let hist = vec![
+            // Trick 1: North wins Q♠ + 2 hearts = 15 pts
+            completed_trick(
+                PlayerPosition::North,
+                [
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Hearts),
+                ],
+            ),
+            // Trick 2: North wins 4 hearts = 4 pts (total 19)
+            completed_trick(
+                PlayerPosition::North,
+                [
+                    Card::new(Rank::Seven, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                    Card::new(Rank::Six, Suit::Hearts),
+                ],
+            ),
+            // Trick 3: North wins 4 hearts = 4 pts (total 23)
+            completed_trick(
+                PlayerPosition::North,
+                [
+                    Card::new(Rank::Jack, Suit::Hearts),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Hearts),
+                ],
+            ),
+        ];
+        // Remaining 3 hearts: A♥ (North), Q♥ (East), K♥ (South) -> 23 + 3 = 26!
+        let round = make_round(
+            PlayerPosition::North,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Clubs),
+                ],
+                vec![
+                    Card::new(Rank::Queen, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Clubs),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Clubs),
+                ],
+                vec![
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                ],
+            ],
+            hist,
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        assert_eq!(round.penalty_totals()[0], 23);
+
+        let state = BitState::from_round_perfect(&round);
+        let mctx = MatchEvalContext {
+            base_scores: [20, 20, 20, 20],
+            min_player: 0,
+            max_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        let (best, final_raw, _) =
+            EndgameSolver::solve_exact_state(&state, mctx, None, None).expect("solves");
+        assert_eq!(
+            best,
+            Card::new(Rank::Ace, Suit::Hearts),
+            "North must lead A♥ to complete Shoot the Moon"
+        );
+        assert_eq!(final_raw[0], 26);
+        assert_eq!(apply_moon_scoring(final_raw), [0, 26, 26, 26]);
+    }
+
+    #[test]
+    fn endgame_solver_defends_against_opponent_moon() {
+        // West has 23 pts (Q♠ + 10 hearts). Remaining 3 hearts: K♥ (West led), A♥ (North), 2♥ (North).
+        // If North ducks with 2♥, West wins K♥+2♥=25 and then wins A♦ on last trick as North must dump A♥ -> 26!
+        // If North overtakes with A♥ now, North takes K♥+A♥=2 pts, breaking West's Shoot the Moon!
+        let hist = vec![
+            completed_trick(
+                PlayerPosition::West,
+                [
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Three, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Hearts),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::West,
+                [
+                    Card::new(Rank::Eight, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                    Card::new(Rank::Six, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::West,
+                [
+                    Card::new(Rank::Jack, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Clubs),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::West,
+                [
+                    Card::new(Rank::Queen, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Clubs),
+                ],
+            ),
+        ];
+        // West has 15 + 4 + 3 + 1 = 23 pts! Remaining hearts: K♥ (West led), A♥ (North), 2♥ (North)!
+        // If North ducks with 2♥, West wins K♥ + 2♥ = 25, and on the last trick West leads A♦ (high) and North MUST dump A♥ -> West gets 26!
+        // If North overtakes with A♥ now, North takes K♥ + A♥ = 2 pts, stopping West's moon!
+        let mut curr = Trick::new(PlayerPosition::West);
+        curr.play(PlayerPosition::West, Card::new(Rank::King, Suit::Hearts))
+            .unwrap();
+        let round = make_round(
+            PlayerPosition::West,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ],
+                vec![Card::new(Rank::Ace, Suit::Diamonds)],
+            ],
+            hist,
+            curr,
+            true,
+        );
+        assert_eq!(round.penalty_totals()[PlayerPosition::West.index()], 23);
+
+        let state = BitState::from_round_perfect(&round);
+        let mctx = MatchEvalContext {
+            base_scores: [20, 20, 20, 20],
+            min_player: 0,
+            max_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        let (best, final_raw, _) =
+            EndgameSolver::solve_exact_state(&state, mctx, None, None).expect("solves");
+        assert_eq!(
+            best,
+            Card::new(Rank::Ace, Suit::Hearts),
+            "North must overtake with A♥ to break West's Shoot the Moon"
+        );
+        assert!(final_raw[PlayerPosition::West.index()] < 26);
+    }
+
+    #[test]
+    fn endgame_solver_avoids_throw_in_endplay() {
+        // 2 tricks left, North leads. North has 2♣, A♥.
+        // East has A♣, K♥. South has 3♣, 2♦. West has 4♣, 3♦.
+        // If North leads A♥, North wins A♥ + K♥ = 2 pts (and loses next trick 2♣ to A♣ -> 2 pts).
+        // If North leads 2♣, East wins A♣ and MUST lead K♥ into North's A♥ -> North gets 2 pts either way?
+        // Make it a real throw-in avoidance:
+        // North has 6♣, 2♣ (clubs) and A♥ (heart). East has 7♣, 3♣, 2♥. South has 4♣, 5♣, 3♦. West has 8♣, 9♣, 4♦.
+        // Wait: simpler 2-trick endplay:
+        // North leads with 2♣, K♥.
+        // East has A♣, 2♥. South has 3♣, 3♦. West has 4♣, 4♦.
+        // If North leads K♥: North wins K♥ + 2♥ = 2 pts!
+        // If North leads 2♣: East wins A♣ and leads 2♥ -> North MUST play K♥ -> North STILL wins 2 pts!
+        // Now give North 2♣ and 5♥, and East A♣ and A♥, South 3♣ and 3♦, West 4♣ and 4♦!
+        // Still East takes both if North leads 2♣ -> 0 pts for North!
+        // Make it: North has A♣ (high!) and 5♥; East has 2♣ and A♥; South has 3♣ and 3♦; West has 4♣ and 4♦.
+        // If North leads A♣: North wins A♣ (0 pts), then MUST lead 5♥ -> East wins A♥ (2 pts to East -> 0 pts to North!).
+        // Wait: if North leads 5♥: East wins A♥ (2 pts to East) and leads 2♣ -> North wins A♣ (0 pts). Both 0!
+        // Now swap East's heart to 2♥ (lower than North's 5♥!):
+        // North has A♣, 5♥; East has 2♣, 2♥; South has 3♣, 3♦; West has 4♣, 4♦.
+        // Still North takes 2 pts either way.
+        // Classic Hearts throw-in (2 tricks left):
+        // North has K♣, 2♥. East has A♣, A♥. South has 3♣, 3♦. West has 4♣, 4♦.
+        // Wait: if North leads K♣ -> East wins A♣ (0 pts), then East MUST lead A♥ -> East wins A♥+2♥ = 2 pts! North gets 0!
+        // If North leads 2♥ -> East wins A♥ (2 pts), leads A♣ -> East wins A♣! Both 0!
+        // Make North have Q♣, 8♥; East has K♣, 2♥; South has A♣, 3♦; West has 2♣, A♥ (West has A♥!).
+        // If North leads Q♣: South wins A♣ (0 pts) and leads 3♦ -> West dumps A♥ to South (or East dumps 2♥), North dumps 8♥ safely! -> North gets 0 pts!
+        // If North leads 8♥: West wins A♥ (North gets 0) -> wait.
+        // Give North A♣, 2♣, 10♥ vs East K♣, Q♣, 2♥ vs South 3♣, 4♣, 3♥ vs West 5♣, 6♣, 4♥:
+        // If North leads A♣ -> wins trick 1, then if North leads 2♣ -> East wins K♣ and leads 2♥ -> North forced to win 10♥ (4 pts!).
+        // If North leads 2♣ FIRST -> East wins K♣, leads Q♣ -> North wins A♣, leads 10♥ -> North wins 4 pts?
+        // Even cleaner: 2 tricks left, North leads:
+        // North: A♦, 2♦. East: 3♦, Q♠. South: 4♦, 5♦. West: 6♦, 7♦.
+        // If North leads A♦: East follows 3♦, North wins A♦ (0 pts), then North MUST lead 2♦ -> West wins 7♦ and East dumps Q♠ on West (North gets 0)!
+        // Wait: flip West to 2♣, 3♣ (void in diamonds!) and give East 3♦, 4♦, South 5♦, Q♠:
+        // North: A♦, 2♦. East: 3♦, 4♦. South: 5♦, Q♠. West: 6♦, 7♣.
+        // If North leads A♦: North wins trick 1 (0 pts), leads 2♦ -> East wins 4♦, South dumps Q♠ to East -> North gets 0!
+        // If North leads 2♦: West wins 6♦ (0 pts), leads 7♣ -> everyone dumps? No, West leads 7♣, North dumps A♦, East dumps 4♦, South dumps Q♠ to West -> 0!
+        // Now give North: A♦, 9♦; East: 2♦, Q♠; South: 3♦, 4♦; West: 5♦, 6♦!
+        // Check:
+        // - If North leads A♦: North wins trick 1 (0 pts). Trick 2: North leads 9♦ -> East is NOW VOID IN DIAMONDS and DUMPS Q♠ onto North's 9♦! North gets 13 pts!
+        // - If North leads 9♦: North wins trick 1 (0 pts). Trick 2: North leads A♦ -> East dumps Q♠ onto North! Still 13!
+        // Now give South K♦ instead of 4♦!
+        // North: A♦, 9♦. East: 2♦, Q♠. South: 3♦, K♦. West: 5♦, 6♦.
+        // - If North leads A♦: East plays 2♦, South plays 3♦, West plays 5♦ -> North wins! Trick 2: North leads 9♦, East is VOID and dumps Q♠, South plays K♦ (wins 13 pts!) -> wait South gets 13!
+        // Make East have K♦, Q♠ (2 cards), South 2♦, 3♦, West 4♦, 5♦, North A♦, 9♦:
+        // - Lead A♦: East plays K♦ (now void!), North wins -> trick 2 North leads 9♦, East dumps Q♠ onto North's 9♦! North takes 13 pts!!
+        // - Lead 9♦: East MUST play K♦ and WINS trick 1! Trick 2: East MUST lead Q♠ -> East wins Q♠! North takes 0 pts!!
+        let prev = completed_trick(
+            PlayerPosition::North,
+            [
+                Card::new(Rank::Two, Suit::Clubs),
+                Card::new(Rank::Three, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Clubs),
+            ],
+        );
+        let round = make_round(
+            PlayerPosition::North,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Spades),
+                ],
+                vec![
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                ],
+            ],
+            vec![prev],
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        let state = BitState::from_round_perfect(&round);
+        let mctx = MatchEvalContext {
+            base_scores: [10, 10, 10, 10],
+            min_player: 0,
+            max_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        let (best, final_raw, _) =
+            EndgameSolver::solve_exact_state(&state, mctx, None, None).expect("solves");
+        assert_eq!(
+            best,
+            Card::new(Rank::Nine, Suit::Diamonds),
+            "North must duck 9♦ to throw East in and avoid eating Q♠ on trick 2"
+        );
+        assert_eq!(final_raw[0], 0);
+        assert_eq!(final_raw[1], 13);
+    }
+
+    #[test]
+    fn endgame_solver_respects_cancel_flag() {
+        let prev = completed_trick(
+            PlayerPosition::North,
+            [
+                Card::new(Rank::Two, Suit::Clubs),
+                Card::new(Rank::Three, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Clubs),
+            ],
+        );
+        let round = make_round(
+            PlayerPosition::North,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Spades),
+                ],
+                vec![
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ],
+                vec![
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                ],
+            ],
+            vec![prev],
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        let mut tracker = super::super::UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = BotContext::new(
+            PlayerPosition::North,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::FutureHard,
+        );
+        let legal = round.legal_cards(PlayerPosition::North);
+        let cancel = AtomicBool::new(true);
+        let limit = DecisionLimit {
+            deadline: None,
+            cancel: Some(&cancel),
+        };
+        assert!(EndgameSolver::solve_pimc(&legal, &ctx, Some(&limit)).is_none());
     }
 }

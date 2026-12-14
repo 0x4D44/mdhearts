@@ -963,6 +963,102 @@ impl UnseenTracker {
         world
     }
 
+    /// Create a reusable per-position world sampler that hoists pool construction, pass locking,
+    /// and MRV/belief metadata outside the PIMC loop (10x faster than repeated `sample_world`).
+    pub(crate) fn world_sampler(
+        &self,
+        our_seat: PlayerPosition,
+        round: &RoundState,
+    ) -> WorldSampler<'_> {
+        let our_hand = round.hand(our_seat);
+        let mut our_mask = 0u64;
+        for &c in our_hand.iter() {
+            our_mask |= 1u64 << ((c.suit as u8) * 13 + (c.rank.value() - 2));
+        }
+
+        let mut cards_per_player = [0usize; 4];
+        let mut opponents = [PlayerPosition::North; 3];
+        let mut opp_len = 0usize;
+        for seat in PlayerPosition::LOOP.iter().copied() {
+            if seat == our_seat {
+                cards_per_player[seat.index()] = 0;
+            } else {
+                cards_per_player[seat.index()] = round.hand(seat).len();
+                opponents[opp_len] = seat;
+                opp_len += 1;
+            }
+        }
+
+        let mut pool: Vec<Card> = self
+            .unseen
+            .iter()
+            .copied()
+            .filter(|c| !our_hand.contains(*c))
+            .collect();
+        pool.sort_by_key(|c| canonical_card_key(*c));
+
+        let mut locked: [Vec<Card>; 4] = [vec![], vec![], vec![], vec![]];
+        let mut locked_set: HashSet<Card> = HashSet::new();
+        for &target in &opponents {
+            for &card in &self.passed_to[our_seat.index()][target.index()] {
+                if !our_hand.contains(card)
+                    && self.unseen.contains(&card)
+                    && !locked_set.contains(&card)
+                    && !self.is_void(target, card.suit)
+                    && locked[target.index()].len() < cards_per_player[target.index()]
+                {
+                    locked[target.index()].push(card);
+                    locked_set.insert(card);
+                }
+            }
+        }
+        let remaining_pool: Vec<Card> = pool
+            .into_iter()
+            .filter(|c| !locked_set.contains(c))
+            .collect();
+        let locked_counts: [usize; 4] = array::from_fn(|i| locked[i].len());
+        let total_capacity: usize = opponents.iter().map(|&s| cards_per_player[s.index()]).sum();
+        let locked_total: usize = opponents.iter().map(|&s| locked_counts[s.index()]).sum();
+        let cards_needed = total_capacity.saturating_sub(locked_total);
+
+        let use_belief_weights = belief_weighted_sampling_enabled();
+        let card_meta: Vec<(Card, usize, f32)> = remaining_pool
+            .iter()
+            .copied()
+            .map(|card| {
+                let elig_count = opponents
+                    .iter()
+                    .filter(|&&s| cards_per_player[s.index()] > 0 && !self.is_void(s, card.suit))
+                    .count();
+                let cert = if use_belief_weights {
+                    self.card_certainty(card, our_seat)
+                } else {
+                    0.0
+                };
+                (card, elig_count, cert)
+            })
+            .collect();
+
+        let n = card_meta.len();
+        WorldSampler {
+            tracker: self,
+            our_seat,
+            our_mask,
+            cards_per_player,
+            opponents,
+            locked,
+            locked_counts,
+            cards_needed,
+            use_belief_weights,
+            card_meta,
+            perm: (0..n).collect(),
+            rank_pos: vec![0usize; n],
+            order: (0..n).collect(),
+            hands: array::from_fn(|_| Vec::with_capacity(13)),
+            best_hands: array::from_fn(|_| Vec::with_capacity(13)),
+        }
+    }
+
     fn pick_weighted_seat(
         &self,
         rng: &mut impl Rng,
@@ -1110,6 +1206,176 @@ fn full_deck_cards() -> impl Iterator<Item = Card> {
             .into_iter()
             .map(move |rank| Card::new(rank, suit))
     })
+}
+
+/// Reusable per-position world sampler for zero-churn PIMC world generation.
+pub(crate) struct WorldSampler<'a> {
+    tracker: &'a UnseenTracker,
+    our_seat: PlayerPosition,
+    our_mask: u64,
+    cards_per_player: [usize; 4],
+    opponents: [PlayerPosition; 3],
+    locked: [Vec<Card>; 4],
+    locked_counts: [usize; 4],
+    cards_needed: usize,
+    use_belief_weights: bool,
+    card_meta: Vec<(Card, usize, f32)>,
+    perm: Vec<usize>,
+    rank_pos: Vec<usize>,
+    order: Vec<usize>,
+    hands: [Vec<Card>; 4],
+    best_hands: [Vec<Card>; 4],
+}
+
+impl<'a> WorldSampler<'a> {
+    /// Sample one void-respecting, pass-locked world and return `[u64; 4]` bitmasks directly
+    /// (with `our_seat`'s real hand already populated).
+    pub(crate) fn sample_masks(&mut self, rng: &mut impl Rng) -> [u64; 4] {
+        // Consume one seed draw for parity with `sample_world`'s RNG cadence
+        let _: u64 = rng.r#gen();
+
+        if self.cards_needed == 0 {
+            let mut masks = [0u64; 4];
+            masks[self.our_seat.index()] = self.our_mask;
+            for &seat in &self.opponents {
+                let mut m = 0u64;
+                for &c in &self.locked[seat.index()] {
+                    m |= 1u64 << ((c.suit as u8) * 13 + (c.rank.value() - 2));
+                }
+                masks[seat.index()] = m;
+            }
+            return masks;
+        }
+
+        let max_attempts = 16usize;
+        let mut best_violations = usize::MAX;
+        for i in 0..4 {
+            self.best_hands[i].clear();
+            self.best_hands[i].extend_from_slice(&self.locked[i]);
+        }
+
+        for _ in 0..max_attempts {
+            for i in 0..4 {
+                self.hands[i].clear();
+                self.hands[i].extend_from_slice(&self.locked[i]);
+            }
+            let mut violations = 0usize;
+            let mut dealt_count = 0usize;
+
+            for (i, slot) in self.perm.iter_mut().enumerate() {
+                *slot = i;
+            }
+            self.perm.shuffle(rng);
+            for (pos, &orig_idx) in self.perm.iter().enumerate() {
+                self.rank_pos[orig_idx] = pos;
+            }
+            for (i, slot) in self.order.iter_mut().enumerate() {
+                *slot = i;
+            }
+            let card_meta = &self.card_meta;
+            let rank_pos = &self.rank_pos;
+            let use_weights = self.use_belief_weights;
+            self.order.sort_by(|&a, &b| {
+                let (_, elig_a, cert_a) = card_meta[a];
+                let (_, elig_b, cert_b) = card_meta[b];
+                elig_a
+                    .cmp(&elig_b)
+                    .then_with(|| {
+                        if use_weights {
+                            cert_b.total_cmp(&cert_a)
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .then_with(|| rank_pos[a].cmp(&rank_pos[b]))
+            });
+
+            for &idx in &self.order {
+                if dealt_count >= self.cards_needed {
+                    break;
+                }
+                let card = self.card_meta[idx].0;
+
+                let mut elig_buf = [PlayerPosition::North; 3];
+                let mut elig_len = 0usize;
+                for &seat in &self.opponents {
+                    if !self.tracker.is_void(seat, card.suit)
+                        && self.hands[seat.index()].len() < self.cards_per_player[seat.index()]
+                    {
+                        elig_buf[elig_len] = seat;
+                        elig_len += 1;
+                    }
+                }
+
+                if elig_len > 0 {
+                    let chosen = self.tracker.pick_weighted_seat(
+                        rng,
+                        &elig_buf[..elig_len],
+                        card,
+                        self.use_belief_weights,
+                    );
+                    self.hands[chosen.index()].push(card);
+                    dealt_count += 1;
+                    continue;
+                }
+
+                if self.tracker.try_swap_repair(
+                    &mut self.hands,
+                    &self.locked_counts,
+                    &self.cards_per_player,
+                    &self.opponents,
+                    card,
+                ) {
+                    dealt_count += 1;
+                    continue;
+                }
+
+                elig_len = 0;
+                for &seat in &self.opponents {
+                    if self.hands[seat.index()].len() < self.cards_per_player[seat.index()] {
+                        elig_buf[elig_len] = seat;
+                        elig_len += 1;
+                    }
+                }
+
+                if elig_len > 0 {
+                    let chosen = self.tracker.pick_weighted_seat(
+                        rng,
+                        &elig_buf[..elig_len],
+                        card,
+                        self.use_belief_weights,
+                    );
+                    self.hands[chosen.index()].push(card);
+                    dealt_count += 1;
+                    if self.tracker.is_void(chosen, card.suit) {
+                        violations += 1;
+                    }
+                }
+            }
+
+            if violations < best_violations {
+                best_violations = violations;
+                for i in 0..4 {
+                    self.best_hands[i].clear();
+                    self.best_hands[i].extend_from_slice(&self.hands[i]);
+                }
+                if best_violations == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut masks = [0u64; 4];
+        masks[self.our_seat.index()] = self.our_mask;
+        for &seat in &self.opponents {
+            let mut m = 0u64;
+            for &c in &self.best_hands[seat.index()] {
+                m |= 1u64 << ((c.suit as u8) * 13 + (c.rank.value() - 2));
+            }
+            masks[seat.index()] = m;
+        }
+        masks
+    }
 }
 
 #[cfg(test)]

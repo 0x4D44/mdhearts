@@ -1,9 +1,10 @@
 use hearts_app::bot::{
-    BotDifficulty, BotStyle, MoonState, PlayPlanner, PlayPlannerHard, determine_style,
+    BotDifficulty, BotStyle, DecisionLimit, MoonState, PlayPlanner, PlayPlannerHard,
+    determine_style,
     search::{self, ContParts, Stats},
 };
-use hearts_app::controller::{AutoplayOutcome, GameController, ThinkConfig, TimeoutFallback};
-use hearts_core::game::serialization::{MatchSnapshot, RoundPhaseSnapshot, TrickSnapshot};
+use hearts_app::controller::{GameController, ThinkConfig, TimeoutFallback};
+use hearts_core::game::serialization::MatchSnapshot;
 use hearts_core::model::card::Card;
 use hearts_core::model::passing::PassingDirection;
 use hearts_core::model::player::PlayerPosition;
@@ -113,144 +114,6 @@ fn parse_card(code: &str) -> Result<Card, String> {
         _ => return Err(format!("invalid card suit in {code}")),
     };
     Ok(Card::new(rank, suit))
-}
-
-/// Validates a card code strictly against the ASCII format accepted by
-/// `hearts_core::game::serialization` so `MatchSnapshot::restore_full()` cannot panic.
-fn validate_snapshot_card(code: &str) -> Result<Card, String> {
-    if !code.is_ascii() || code.len() < 2 {
-        return Err(format!("invalid snapshot card code: {code}"));
-    }
-    let (rank_str, suit_str) = code.split_at(code.len() - 1);
-    let suit = match suit_str.as_bytes()[0] {
-        b'C' | b'c' => Suit::Clubs,
-        b'D' | b'd' => Suit::Diamonds,
-        b'S' | b's' => Suit::Spades,
-        b'H' | b'h' => Suit::Hearts,
-        _ => return Err(format!("invalid snapshot card suit in {code}")),
-    };
-    let rank = match rank_str {
-        "A" | "a" => Rank::Ace,
-        "K" | "k" => Rank::King,
-        "Q" | "q" => Rank::Queen,
-        "J" | "j" => Rank::Jack,
-        "10" => Rank::Ten,
-        "9" | "09" => Rank::Nine,
-        "8" | "08" => Rank::Eight,
-        "7" | "07" => Rank::Seven,
-        "6" | "06" => Rank::Six,
-        "5" | "05" => Rank::Five,
-        "4" | "04" => Rank::Four,
-        "3" | "03" => Rank::Three,
-        "2" | "02" => Rank::Two,
-        _ => return Err(format!("invalid snapshot card rank in {code}")),
-    };
-    Ok(Card::new(rank, suit))
-}
-
-fn validate_trick_snapshot(
-    trick: &TrickSnapshot,
-    require_complete: bool,
-    seen: &mut HashSet<Card>,
-) -> Result<(), String> {
-    if require_complete && trick.plays.len() != 4 {
-        return Err(format!(
-            "completed trick in snapshot must have 4 plays, got {}",
-            trick.plays.len()
-        ));
-    }
-    if trick.plays.len() > 4 {
-        return Err(format!(
-            "trick in snapshot has too many plays: {}",
-            trick.plays.len()
-        ));
-    }
-    let mut expected = trick.leader;
-    for play in &trick.plays {
-        if play.position != expected {
-            return Err(format!(
-                "trick play out of order: expected {:?}, got {:?}",
-                expected, play.position
-            ));
-        }
-        let card = validate_snapshot_card(&play.card)?;
-        if !seen.insert(card) {
-            return Err(format!("duplicate card in snapshot: {card}"));
-        }
-        expected = expected.next();
-    }
-    Ok(())
-}
-
-fn validate_snapshot(snap: &MatchSnapshot) -> Result<(), String> {
-    const MAX_SNAPSHOT_ROUND: u32 = 1000;
-    if snap.round_number == 0 || snap.round_number > MAX_SNAPSHOT_ROUND {
-        return Err(format!(
-            "invalid round_number {} (expected 1..={MAX_SNAPSHOT_ROUND})",
-            snap.round_number
-        ));
-    }
-    let direction = snap
-        .passing_direction
-        .parse::<PassingDirection>()
-        .map_err(|_| format!("invalid passing_direction: {}", snap.passing_direction))?;
-    if let Some(idx) = snap.passing_index
-        && idx >= PassingDirection::CYCLE.len()
-    {
-        return Err(format!("invalid passing_index: {idx}"));
-    }
-
-    if let Some(round) = &snap.round {
-        if round.trick_history.len() > 13 {
-            return Err(format!(
-                "too many tricks in history: {}",
-                round.trick_history.len()
-            ));
-        }
-        if round.trick_history.len() == 13 && !round.current_trick.plays.is_empty() {
-            return Err("completed round cannot have plays in current_trick".to_string());
-        }
-
-        let mut seen = HashSet::with_capacity(52);
-        for hand in &round.hands {
-            if hand.len() > 13 {
-                return Err(format!("hand has too many cards: {}", hand.len()));
-            }
-            for code in hand {
-                let card = validate_snapshot_card(code)?;
-                if !seen.insert(card) {
-                    return Err(format!("duplicate card in snapshot hands: {card}"));
-                }
-            }
-        }
-
-        match &round.phase {
-            RoundPhaseSnapshot::Passing { submissions } => {
-                if !direction.requires_selection() {
-                    return Err("passing phase is invalid for Hold direction".to_string());
-                }
-                if !round.trick_history.is_empty() || !round.current_trick.plays.is_empty() {
-                    return Err("passing phase cannot contain played tricks".to_string());
-                }
-                for sub in submissions.iter().flatten() {
-                    for code in sub {
-                        let card = validate_snapshot_card(code)?;
-                        if !seen.insert(card) {
-                            return Err(format!("duplicate card in snapshot submissions: {card}"));
-                        }
-                    }
-                }
-            }
-            RoundPhaseSnapshot::Playing => {}
-        }
-
-        for trick in &round.trick_history {
-            validate_trick_snapshot(trick, true, &mut seen)?;
-        }
-        validate_trick_snapshot(&round.current_trick, false, &mut seen)?;
-    }
-
-    Ok(())
 }
 
 fn sort_cards(cards: &mut [Card]) {
@@ -468,6 +331,18 @@ impl HeartsEngine {
         difficulty: BotDifficulty,
         chosen: Option<Card>,
     ) -> ExplainDto {
+        self.compute_explain_and_choice(seat, difficulty, chosen).1
+    }
+
+    /// Runs ONE unified evaluation for `seat` at `difficulty` (respecting `think_config`) and
+    /// returns `(chosen_card, ExplainDto)` with live `search::last_stats()` so `step_bot_internal`
+    /// never runs two separate searches per move and `explain.chosen` always matches the played card.
+    fn compute_explain_and_choice(
+        &self,
+        seat: PlayerPosition,
+        difficulty: BotDifficulty,
+        chosen_override: Option<Card>,
+    ) -> (Option<Card>, ExplainDto) {
         let start = Instant::now();
         let legal = self.controller.legal_moves(seat);
         let base_ctx = self.controller.bot_context(seat);
@@ -481,8 +356,22 @@ impl HeartsEngine {
         );
         let style = determine_style(&ctx);
 
-        let (candidates, stats): (Vec<CandidateDto>, Option<SearchStatsDto>) = match difficulty {
+        let decision_limit =
+            self.controller
+                .think_config()
+                .limit_millis()
+                .map(|ms| DecisionLimit {
+                    deadline: Some(start + Duration::from_millis(ms as u64)),
+                    cancel: None,
+                });
+
+        let (chosen_card, candidates, stats): (
+            Option<Card>,
+            Vec<CandidateDto>,
+            Option<SearchStatsDto>,
+        ) = match difficulty {
             BotDifficulty::EasyLegacy => {
+                let pick = legal.first().copied();
                 let cands = legal
                     .iter()
                     .enumerate()
@@ -493,11 +382,12 @@ impl HeartsEngine {
                         parts: None,
                     })
                     .collect();
-                (cands, None)
+                (pick, cands, None)
             }
             BotDifficulty::NormalHeuristic => {
                 let mut pairs = PlayPlanner::explain_candidates(&legal, &ctx);
                 pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
+                let pick = pairs.first().map(|(c, _)| *c);
                 let cands = pairs
                     .into_iter()
                     .map(|(c, score)| CandidateDto {
@@ -507,11 +397,19 @@ impl HeartsEngine {
                         parts: None,
                     })
                     .collect();
-                (cands, None)
+                (pick, cands, None)
             }
             BotDifficulty::FutureHard | BotDifficulty::SearchLookahead => {
-                let mut rows = PlayPlannerHard::explain_candidates_verbose_parts(&legal, &ctx);
+                let mut rows = PlayPlannerHard::explain_candidates_verbose_parts_with_limit(
+                    &legal,
+                    &ctx,
+                    decision_limit.as_ref(),
+                );
                 rows.sort_by_key(|a| std::cmp::Reverse(a.3));
+                let pick = rows
+                    .first()
+                    .map(|(c, _, _, _)| *c)
+                    .or_else(|| legal.first().copied());
                 let cands = rows
                     .into_iter()
                     .map(|(c, base, parts, total)| CandidateDto {
@@ -522,16 +420,17 @@ impl HeartsEngine {
                     })
                     .collect();
                 let st = search::last_stats().map(SearchStatsDto::from);
-                (cands, st)
+                (pick, cands, st)
             }
         };
 
+        let final_chosen = chosen_override.or(chosen_card);
         let elapsed_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        let chosen_str = chosen
+        let chosen_str = final_chosen
             .map(|c| c.to_string())
             .or_else(|| candidates.first().map(|c| c.card.clone()));
 
-        ExplainDto {
+        let dto = ExplainDto {
             seat: seat_name(seat),
             difficulty: difficulty_name(difficulty),
             style: style_name(style),
@@ -539,7 +438,8 @@ impl HeartsEngine {
             elapsed_ms,
             candidates,
             stats,
-        }
+        };
+        (final_chosen, dto)
     }
 
     fn build_state_dto(&self) -> EngineStateDto {
@@ -789,32 +689,22 @@ impl HeartsEngine {
         self.controller.set_bot_difficulty(diff);
         self.pass_received = None;
 
-        // Compute candidate explanation before the move mutates round state.
-        let mut explain = self.compute_explain(seat, diff, None);
+        // Single unified search: computes move, candidate scores, and live search stats in one pass.
+        let (chosen_card, explain) = self.compute_explain_and_choice(seat, diff, None);
+        let played_card = chosen_card.ok_or_else(|| "bot had no legal move".to_string())?;
 
-        // Use a sentinel stop_seat != seat so autoplay_one_with_status always plays for `seat`.
-        let stop_seat = seat.opposite();
-        let prev_tricks = self.controller.match_state().round().trick_history().len();
-        let outcome = self.controller.autoplay_one_with_status(stop_seat);
-        let played_card = match outcome {
-            AutoplayOutcome::Played(_, card) => card,
-            other => return Err(format!("bot could not play: {other:?}")),
-        };
+        let outcome = self
+            .controller
+            .play(seat, played_card)
+            .map_err(|e| format!("bot play {played_card} failed: {e:?}"))?;
 
-        explain.chosen = Some(played_card.to_string());
         self.last_bot_explain = Some(explain.clone());
 
-        let new_tricks = self.controller.match_state().round().trick_history().len();
-        let trick_completed = new_tricks > prev_tricks;
-        let (trick_winner, trick_penalties) = if trick_completed {
-            if let Some(lt) = self.controller.last_trick() {
-                let pens: u8 = lt.plays.iter().map(|(_, c)| c.penalty_value()).sum();
-                (Some(seat_name(lt.winner)), pens)
-            } else {
-                (None, 0)
+        let (trick_completed, trick_winner, trick_penalties) = match outcome {
+            PlayOutcome::TrickCompleted { winner, penalties } => {
+                (true, Some(seat_name(winner)), penalties)
             }
-        } else {
-            (None, 0)
+            PlayOutcome::Played => (false, None, 0),
         };
 
         let round_ready = self.controller.is_round_ready_for_scoring();
@@ -879,8 +769,7 @@ impl HeartsEngine {
     fn import_snapshot_internal(&mut self, json: &str) -> Result<EngineStateDto, String> {
         let snap: MatchSnapshot =
             serde_json::from_str(json).map_err(|e| format!("invalid snapshot: {e}"))?;
-        validate_snapshot(&snap)?;
-        let state = snap.restore_full();
+        let state = snap.try_restore_full()?;
         let diff = self.seat_difficulties[0];
         let mut ctrl = GameController::new_from_match_state(state);
         ctrl.set_bot_difficulty(diff);
@@ -1042,6 +931,7 @@ fn _passing_dir_label(dir: PassingDirection) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hearts_core::game::serialization::RoundPhaseSnapshot;
 
     #[test]
     fn full_round_autoplay_works_for_all_difficulties() {
@@ -1049,6 +939,7 @@ mod tests {
             BotDifficulty::EasyLegacy,
             BotDifficulty::NormalHeuristic,
             BotDifficulty::FutureHard,
+            BotDifficulty::SearchLookahead,
         ] {
             let mut engine = HeartsEngine::new_internal(Some(42), diff);
             let st = engine.build_state_dto();
@@ -1059,7 +950,18 @@ mod tests {
             let mut plays = 0;
             while !engine.controller.is_round_ready_for_scoring() {
                 let res = engine.step_bot_internal().expect("bot step");
-                assert!(res.explain.is_some());
+                let expl = res.explain.expect("explain present");
+                assert_eq!(expl.chosen.as_deref(), Some(res.card.as_str()));
+                if matches!(
+                    diff,
+                    BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
+                ) {
+                    assert!(
+                        expl.stats.is_some(),
+                        "expected live search stats for {:?}",
+                        diff
+                    );
+                }
                 plays += 1;
                 assert!(plays <= 52);
             }
@@ -1101,9 +1003,10 @@ mod tests {
     #[test]
     fn finish_round_is_idempotent_at_match_end() {
         let mut engine = HeartsEngine::new_internal(Some(77), BotDifficulty::EasyLegacy);
-        // Set scores high enough that the very first completed round ends the match (>= 100).
+        // Set scores high enough that the very first completed round ends the match (>= 100)
+        // with a unique leader (avoids Hearts tie-at-min continuation).
         let mut snap: MatchSnapshot = serde_json::from_str(&engine.export_snapshot()).unwrap();
-        snap.scores = [95, 95, 95, 95];
+        snap.scores = [90, 95, 96, 97];
         engine
             .import_snapshot_internal(&serde_json::to_string(&snap).unwrap())
             .unwrap();

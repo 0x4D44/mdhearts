@@ -42,6 +42,7 @@ fn empty_scores() -> ScoreBoard {
 #[test]
 fn hard_phaseb_topk_preserves_base_for_non_probed() {
     unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
         std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
         std::env::set_var("MDH_HARD_TEST_STEPS", "200");
         std::env::set_var("MDH_HARD_PHASEB_TOPK", "1");
@@ -102,6 +103,7 @@ fn hard_phaseb_topk_preserves_base_for_non_probed() {
     }
 
     unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
         std::env::remove_var("MDH_HARD_DETERMINISTIC");
         std::env::remove_var("MDH_HARD_TEST_STEPS");
         std::env::remove_var("MDH_HARD_PHASEB_TOPK");

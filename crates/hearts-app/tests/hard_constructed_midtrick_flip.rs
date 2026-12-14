@@ -131,9 +131,14 @@ fn hard_constructed_midtrick_flips_vs_normal() {
     assert!(legal.contains(&Card::new(Rank::Ace, Suit::Diamonds)));
     assert!(legal.contains(&Card::new(Rank::Two, Suit::Diamonds)));
 
-    // Instead of asserting a full flip (which can be brittle), assert Hard's continuation
-    // prefers capturing with A♦ over losing with 2♦ in this constructed setup.
+    // Legacy shallow continuation test: exercise the shallow engine explicitly.
+    unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+    }
     let verbose = PlayPlannerHard::explain_candidates_verbose(&legal, &ctx_hard);
+    unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+    }
     let mut cont_ace = None;
     let mut cont_two = None;
     for (c, _b, cont, _t) in verbose.into_iter() {
