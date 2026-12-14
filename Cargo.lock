@@ -310,7 +310,6 @@ dependencies = [
  "embed-resource",
  "getrandom",
  "hearts-core",
- "once_cell",
  "parking_lot",
  "predicates",
  "rand",

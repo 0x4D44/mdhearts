@@ -1269,7 +1269,6 @@ fn fast_bitmask_pass(hand: u64) -> u64 {
 /// Evaluate candidate pass triples via Common Random Numbers full-round bitmask PIMC rollouts.
 /// Strictly fair & deterministic: RNG seed depends ONLY on `ctx.seat`, `ctx.hand()`,
 /// `ctx.passing_direction`, and `ctx.scores` — never reads hidden opponent hands.
-#[allow(dead_code)] // Wired from PassPlanner::choose by lead after R2-2 + R2-3 merge
 pub fn choose_pass_pimc(ctx: &BotContext<'_>, candidates: &[[Card; 3]]) -> Option<[Card; 3]> {
     if candidates.is_empty() {
         return None;

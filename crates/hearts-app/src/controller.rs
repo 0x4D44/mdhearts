@@ -182,7 +182,6 @@ pub enum AutoplayOutcome {
 
 pub struct GameController {
     match_state: MatchState,
-    round_start_scores: [u32; 4],
     last_trick: Option<TrickSummary>,
     bot_difficulty: BotDifficulty,
     unseen_tracker: UnseenTracker,
@@ -216,11 +215,9 @@ impl GameController {
         };
         let mut unseen_tracker = UnseenTracker::new();
         unseen_tracker.reset_for_round(match_state.round());
-        let round_start_scores = *match_state.scores().standings();
         let trick_started_hearts_broken = match_state.round().hearts_broken();
         let this = Self {
             match_state,
-            round_start_scores,
             last_trick: None,
             bot_difficulty: BotDifficulty::from_env(),
             unseen_tracker,
@@ -292,7 +289,6 @@ impl GameController {
             }
         }
 
-        let round_start_scores = *match_state.scores().standings();
         let trick_started_hearts_broken = if match_state.round().current_trick().plays().is_empty()
         {
             match_state.round().hearts_broken()
@@ -305,7 +301,6 @@ impl GameController {
         };
         let this = Self {
             match_state,
-            round_start_scores,
             last_trick,
             bot_difficulty: BotDifficulty::from_env(),
             unseen_tracker,
@@ -717,7 +712,8 @@ impl GameController {
     ) {
         *self.match_state.round_mut() = round;
         self.match_state.scores_mut().set_totals(scores);
-        self.round_start_scores = scores;
+        let start_sb = *self.match_state.scores();
+        self.match_state.set_round_start_scores(start_sb);
         self.trick_started_hearts_broken = self.match_state.round().hearts_broken();
         self.unseen_tracker
             .reset_for_round(self.match_state.round());
@@ -1148,14 +1144,15 @@ impl GameController {
         // If restarting after match-over, restore pre-round scores so `match_over()` clears
         // and the final round is genuinely replayable.
         let saved_scores = if self.match_state.match_winner().is_some() {
-            self.round_start_scores
+            *self.match_state.round_start_scores().standings()
         } else {
             *self.match_state.scores().standings()
         };
         self.match_state =
             MatchState::with_seed_round_direction(seed, round_num, passing, starting);
         self.match_state.scores_mut().set_totals(saved_scores);
-        self.round_start_scores = saved_scores;
+        let start_sb = *self.match_state.scores();
+        self.match_state.set_round_start_scores(start_sb);
         self.last_trick = None;
         self.trick_started_hearts_broken = self.match_state.round().hearts_broken();
         self.unseen_tracker
@@ -1175,7 +1172,6 @@ impl GameController {
         if let Some(winner) = self.match_state.finish_round_and_start_next() {
             return Some(winner);
         }
-        self.round_start_scores = *self.match_state.scores().standings();
         self.trick_started_hearts_broken = self.match_state.round().hearts_broken();
         self.unseen_tracker
             .reset_for_round(self.match_state.round());

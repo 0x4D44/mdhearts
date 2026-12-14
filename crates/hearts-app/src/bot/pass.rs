@@ -1,4 +1,7 @@
-use super::{BotContext, BotStyle, ScoreSnapshot, card_sort_key, determine_style, snapshot_scores};
+use super::{
+    BotContext, BotDifficulty, BotStyle, ScoreSnapshot, card_sort_key, determine_style,
+    snapshot_scores,
+};
 use crate::debug::debug_enabled;
 use hearts_core::model::card::Card;
 use hearts_core::model::hand::Hand;
@@ -48,7 +51,19 @@ impl PassPlanner {
             orig_counts,
         };
 
+        let use_pimc_pass = matches!(
+            ctx.difficulty,
+            BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
+        ) && ctx.passing_direction.requires_selection()
+            && n == 13
+            && style != BotStyle::AggressiveMoon;
+
         let mut best: Option<(i32, [Card; 3], [Card; 3])> = None;
+        let mut all_scored: Vec<(i32, [Card; 3], [Card; 3])> = if use_pimc_pass {
+            Vec::with_capacity(286)
+        } else {
+            Vec::new()
+        };
 
         for i in 0..n - 2 {
             for j in i + 1..n - 1 {
@@ -57,6 +72,10 @@ impl PassPlanner {
                     let score = score_pass_triple(&cards, [i, j, k], &triple, &eval_ctx);
                     let mut ordered = triple;
                     ordered.sort_by_key(|card| card_sort_key(*card));
+
+                    if use_pimc_pass {
+                        all_scored.push((score, triple, ordered));
+                    }
 
                     match &mut best {
                         None => best = Some((score, triple, ordered)),
@@ -73,6 +92,31 @@ impl PassPlanner {
                         }
                     }
                 }
+            }
+        }
+
+        if use_pimc_pass && let Some((best_score, _, _)) = best {
+            all_scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| compare_sorted_triples(&a.2, &b.2))
+            });
+            let candidates: Vec<[Card; 3]> = all_scored
+                .iter()
+                .take(10)
+                .enumerate()
+                .filter(|(idx, (s, _, _))| *idx < 2 || best_score - *s <= 4_500)
+                .map(|(_, (_, t, _))| *t)
+                .collect();
+            if candidates.len() >= 2
+                && let Some(pimc_pick) = super::search_deep::choose_pass_pimc(ctx, &candidates)
+            {
+                if debug_enabled() {
+                    eprintln!(
+                        "mdhearts: pass pimc style={:?} dir={:?} cards=[{}, {}, {}]",
+                        style, ctx.passing_direction, pimc_pick[0], pimc_pick[1], pimc_pick[2]
+                    );
+                }
+                return Some(pimc_pick);
             }
         }
 

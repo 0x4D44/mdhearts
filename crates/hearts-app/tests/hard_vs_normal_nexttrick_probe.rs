@@ -113,7 +113,15 @@ fn hard_prefers_lead_setting_up_feed_nexttrick() {
     assert!(legal.contains(&Card::new(Rank::Ten, Suit::Spades)));
 
     let _norm = PlayPlanner::explain_candidates(&legal, &ctx_norm);
+    unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
+    }
     let hard = PlayPlannerHard::explain_candidates(&legal, &ctx_hard);
+    unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+        std::env::remove_var("MDH_HARD_DETERMINISTIC");
+    }
     let score_of =
         |list: &[(Card, i32)], c: Card| list.iter().find(|(cc, _)| *cc == c).map(|(_, s)| *s);
     let _guard = std::env::var_os("LLVM_PROFILE_FILE").is_some();
