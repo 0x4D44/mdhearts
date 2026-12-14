@@ -4,9 +4,9 @@ _Last updated: 24 September 2025_
 
 - **Rust edition:** Target Rust 1.81+ with the 2024 edition across all crates (`Cargo.toml` already set).
 - **Workspace layout:**
-  - `hearts-core` – deterministic rules/AI logic, pure Rust, no platform bindings.
-  - `hearts-ui` – view models, theme metadata, presentation abstractions (no Win32/WinUI APIs directly).
-  - `hearts-app` – platform entry point, Windows-specific interop (`windows` crate) and bootstrapping.
+  - `hearts-core` – deterministic rules and game state, pure Rust, no platform bindings.
+  - `hearts-app` – controller, AI planners (`bot/`), CLI tooling, and Windows-specific Win32/Direct2D UI (`platform/`).
+  - `hearts-wasm` – `wasm-bindgen` bridge (`HeartsEngine`) backing the static browser UI in `web/`.
 - **Tooling:** Run `cargo fmt --all` and `cargo clippy --workspace -- -D warnings` before pushing. CI enforces both plus `cargo test`.
 - **Safety:** Keep unsafe blocks isolated in `hearts-app::platform` modules; document invariants and prefer safe abstractions in shared crates.
 - **Testing:**

@@ -31,6 +31,7 @@ jobs:
       SMOKE_COUNT: ${{ github.event.inputs.smoke_count || '2' }}
       SMALL_COUNT: ${{ github.event.inputs.small_count || '3' }}
       MED_COUNT: ${{ github.event.inputs.med_count || '6' }}
+      SEED_START: ${{ github.event.inputs.seed_start || '200' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -38,7 +39,7 @@ jobs:
       - name: Run eval wrapper
         run: |
           chmod +x tools/*.sh
-          ./tools/eval_all.sh ${{ github.event.inputs.seed_start || '200' }}
+          ./tools/eval_all.sh "$SEED_START"
           ./tools/index_compare.sh designs/tuning/stage1/compare_release
       - name: Upload eval artifacts
         uses: actions/upload-artifact@v4

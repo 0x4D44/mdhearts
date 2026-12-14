@@ -1,5 +1,7 @@
 ﻿# WinUI 3 Host Checklist
 
+> **Superseded:** This historical setup checklist was not adopted. MDHearts ships with a native Win32/Direct2D UI (`crates/hearts-app/src/platform/win32.rs`) and a WebAssembly browser UI (`crates/hearts-wasm/` + `web/`). Kept for historical reference only.
+
 _Last updated: 25 September 2025_
 
 ## Prerequisites
@@ -11,7 +13,7 @@ _Last updated: 25 September 2025_
 - `windows` crate feature set enabled via `cargo build --features winui-host -p hearts-app`
 
 ## Integration Steps
-- Enable the host with `cargo run -p hearts-app --features winui-host --bin mdhearts` to verify the placeholder view (shows a Win32 dialog while we flesh out XAML).`n
+- Enable the host with `cargo run -p hearts-app --features winui-host --bin mdhearts` to verify the placeholder view (shows a Win32 dialog while we flesh out XAML).
 1. **Bootstrap WinUI app:** Replace `platform::run()` routing with `platform::winui::run()` and enable the `winui-host` feature when building.
 2. **XAML assets:** Add `app.xaml` and `MainWindow.xaml` under `crates/hearts-app/winui/`. Include them via `include_str!` or compile into a Windows App SDK project and load with `Application::LoadComponent`.
 3. **Window factory:** In `platform/winui.rs`, create `App` and `MainWindow` structs using `implement::App` macros from `windows` crate.

@@ -7,14 +7,13 @@
 
 ## Executive Summary
 
-MDHearts is a production-quality Rust implementation of Microsoft Hearts featuring sophisticated multi-difficulty AI, native Win32/Direct2D UI, and comprehensive CLI evaluation tools. The architecture demonstrates clean separation of concerns across 3 Cargo crates with ~8,000 lines of code.
+MDHearts is a production-quality Rust implementation of Microsoft Hearts featuring sophisticated multi-difficulty AI, a native Win32/Direct2D UI, a WebAssembly browser UI (`web/`), and comprehensive CLI evaluation tools. The architecture separates concerns across 3 Cargo crates (`hearts-core`, `hearts-app`, `hearts-wasm`).
 
 **Key Metrics:**
-- 3 workspace crates (hearts-core, hearts-ui, hearts-app)
-- 4 AI difficulty levels with 60+ tunable parameters
-- <15ms Hard AI decisions, 60 FPS rendering
-- 74 test files, 14 evaluation scripts
-- 162 design documents
+- 3 workspace crates (`hearts-core`, `hearts-app`, `hearts-wasm`) plus static browser UI (`web/`)
+- 4 AI difficulty levels (Easy, Normal, Hard, Search) with bitmask PIMC search & exact endgame solver
+- 40ms Hard / 150ms Search default think caps, 60 FPS native rendering
+- Extensive unit/integration tests and evaluation scripts
 
 ---
 
@@ -29,33 +28,32 @@ MDHearts is a production-quality Rust implementation of Microsoft Hearts featuri
 - Key types: Card, Hand, Trick, RoundState, ScoreBoard
 - Snapshot serialization for testing
 
-**Tier 2: hearts-ui (Presentation)**
-- Asset and theme management
-- ~160 lines, foundational layer
-- Compile-time asset embedding
-- Platform-agnostic color schemes
-- Awaiting full integration into renderer
-
-**Tier 3: hearts-app (Platform + AI + CLI)**
-- Win32/Direct2D native UI (~5,700 lines platform code)
-- Sophisticated AI system (~3,700 lines bot code)
+**Tier 2: hearts-app (Platform + AI + CLI)**
+- Win32/Direct2D native UI (`platform/` module)
+- Sophisticated AI system (`bot/` module: heuristic, bitmask PIMC search, exact endgame solver)
 - Comprehensive CLI tools for evaluation
-- Controller orchestrating all layers
+- `GameController` orchestrating all layers
 - Telemetry and dataset export
+
+**Tier 3: hearts-wasm & `web/` (WebAssembly Browser UI)**
+- `wasm-bindgen` wrapper (`HeartsEngine`) over `hearts-core` + `hearts-app`
+- Static browser frontend in `web/` (`index.html`, `style.css`, `app.js`, `worker.js`) running AI off the main thread in a Web Worker
+- Packaged into a self-contained static site by `tools/build-web.sh`
 
 ### Dependency Graph
 
 ```
+hearts-wasm (WebAssembly bridge for web/)
+├── hearts-core (game rules)
+├── hearts-app (controller + AI planners)
+├── wasm-bindgen
+└── serde / serde_json
+
 hearts-app
 ├── hearts-core (game rules)
-├── hearts-ui (presentation)
-├── windows 0.62 (Win32/D2D APIs)
+├── windows 0.62 (Win32/D2D APIs, #[cfg(windows)])
 ├── parking_lot (fast mutexes)
 └── serde ecosystem
-
-hearts-ui
-├── once_cell
-└── serde
 
 hearts-core
 ├── rand
@@ -279,11 +277,12 @@ Main Thread (UI)              Worker Thread (Bot)
 Cargo.toml (workspace root)
 .cargo/config.toml (-D warnings)
 ├── crates/hearts-core/
-├── crates/hearts-ui/
-└── crates/hearts-app/
-    ├── src/
-    ├── benches/ (2 Criterion suites)
-    └── build.rs (timestamp, Windows resources)
+├── crates/hearts-app/
+│   ├── src/
+│   ├── benches/ (2 Criterion suites)
+│   └── build.rs (timestamp, Windows resources)
+├── crates/hearts-wasm/
+└── web/ (index.html, style.css, app.js, worker.js)
 ```
 
 ### CI Pipeline (GitHub Actions)
@@ -316,7 +315,7 @@ Cargo.toml (workspace root)
 ## Key Design Decisions
 
 ### 1. Cargo Workspace (3 Crates)
-**Rationale:** Clean separation without over-fragmentation. Core is portable, UI is presentation layer, app is platform-specific.
+**Rationale:** Clean separation without over-fragmentation. `hearts-core` is portable game rules, `hearts-app` holds the AI/controller/CLI and native Win32/D2D UI, and `hearts-wasm` exposes `HeartsEngine` to the browser UI in `web/`.
 
 ### 2. Win32/Direct2D (Not WinUI 3)
 **Rationale:** Maximum control, best performance, no framework overhead. Acceptable trade-off: Windows-only.
@@ -406,10 +405,9 @@ Detailed architecture documentation for each component:
    - Game rules implementation
    - Serialization system
 
-2. **hearts-ui crate:** `wrk_docs/2025.11.06 - Architecture - hearts-ui crate.md`
-   - Asset management (card atlas metadata)
-   - Theme system (color schemes)
-   - Resource loading patterns
+2. **hearts-wasm crate & `web/`:** `crates/hearts-wasm/` + `web/`
+   - `wasm-bindgen` bindings (`HeartsEngine`) for browser play and AI inspection
+   - Web Worker RPC bridge (`web/worker.js`) and static browser UI (`web/app.js`, `web/style.css`, `web/index.html`)
 
 3. **AI Bot System:** `wrk_docs/2025.11.06 - Architecture - AI Bot System.md`
    - All 6 modules detailed

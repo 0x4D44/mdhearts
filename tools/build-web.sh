@@ -7,9 +7,10 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 mkdir -p "$OUT"
 OUT_REAL="$(cd "$OUT" && pwd)"
+ROOT_REAL="$(cd "$ROOT" && pwd)"
 WEB_REAL="$(cd "$ROOT/web" && pwd)"
-if [ "$OUT_REAL" = "$WEB_REAL" ]; then
-  echo "[mdhearts] Error: output directory must not resolve to $ROOT/web (use a staging dir like $ROOT/web/dist)." >&2
+if [ "$OUT_REAL" = "$WEB_REAL" ] || [ "$OUT_REAL" = "$ROOT_REAL" ] || [ -e "$OUT_REAL/.git" ]; then
+  echo "[mdhearts] Error: output directory must not resolve to $ROOT_REAL, $WEB_REAL, or a git repository (use a staging dir like $ROOT/web/dist)." >&2
   exit 1
 fi
 

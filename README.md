@@ -62,8 +62,8 @@ MDHearts includes several distinct AI "Planners":
 
 1.  **Easy / Legacy:** Basic rule-following. Avoids penalties but lacks strategic depth.
 2.  **Normal (Heuristic):** A strong heuristic-based bot. It understands "Shooting the Moon", defensive passing, and suit voiding.
-3.  **Hard (FutureHard):** Implements a 1-ply search with "wide" candidate consideration. It simulates the current trick to make optimal decisions based on probability.
-4.  **Search (MCTS-like):** A deeper search bot (still experimental) capable of looking ahead multiple tricks.
+3.  **Hard (`FutureHard`):** Bitmask PIMC (Perfect Information Monte Carlo) search with exact endgame solver (default 40ms think cap).
+4.  **Search (`SearchLookahead`):** Deeper bitmask PIMC search with higher determinization/rollout budget and exact endgame solver (default 150ms think cap).
 
 ### AI Configuration
 
@@ -72,29 +72,30 @@ You can control the bot difficulty via environment variables or CLI arguments.
 **Environment Variables:**
 *   `MDH_BOT_DIFFICULTY`: Sets the bot logic (`easy`, `normal`, `hard`, `search`).
 *   `MDH_DEBUG_LOGS`: Set to `1` to see the AI's internal scoring and decision-making process in the console.
-*   `MDH_HARD_TIME_CAP_MS`: Limits the thinking time for the Hard/Search bots (default: 50ms).
+*   `MDH_HARD_TIME_CAP_MS`: Overrides the wall-clock think cap for Hard/Search bots (defaults: 40ms for Hard, 150ms for Search).
 
 ## 🛠️ CLI Tools & Evaluation
 
 MDHearts is built for research. It includes powerful CLI tools to evaluate bot performance.
 
 ### Headless Match
-Run a single headless match and see the result:
+Run a headless head-to-head round (Normal vs Hard) starting at seed 12345:
 ```bash
-cargo run -p hearts-app --bin mdhearts -- --headless --seed 12345
+cargo run -p hearts-app --bin mdhearts -- --match-batch west 12345 1 normal hard
 ```
 
 ### Batch Comparison
-Run 1000 games comparing the "Hard" bot (West) against "Normal" bots (others):
+Compare Normal vs Hard decisions for West across 50 seeds starting at seed 1000:
 ```bash
-# Usage: <subject_seat> <games> <batch_size>
+# Usage: <seat> <seed_start> <count> [diffA diffB] [--out <path>] [--only-disagree]
 cargo run -p hearts-app --bin mdhearts --release -- --compare-batch west 1000 50
 ```
 
 ### Explain Decision
-Force the AI to explain why it chose a specific card for a specific game state (snapshot):
+Explain why the AI chose a specific card from a saved snapshot (or from a seed):
 ```bash
-cargo run -p hearts-app --bin mdhearts -- --explain-once <path_to_snapshot.json>
+cargo run -p hearts-app --bin mdhearts -- --explain-snapshot <path_to_snapshot.json> west
+cargo run -p hearts-app --bin mdhearts -- --explain-once 100 west hard
 ```
 
 ## 📂 Project Structure

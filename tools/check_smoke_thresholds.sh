@@ -10,7 +10,7 @@ MIN=${2:-2}
 shopt -s nullglob
 fail=0
 for f in "$DIR"/*.csv; do
-  lines=$(wc -l < "$f" | tr -d '[:space:]')
+  lines=$(awk 'END{print NR}' "$f")
   printf '%s: %s lines\n' "$f" "$lines"
   if [ "$lines" -lt "$MIN" ]; then
     echo "FAIL: $f has fewer than $MIN lines" >&2

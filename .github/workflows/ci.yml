@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Ultra-fast smokes (1-seed per seat, NNHH+HHNN)
+      - name: Ultra-fast smokes (2-seed per seat, NNHH+HHNN)
         run: |
           chmod +x tools/smoke_fast.sh
           ./tools/smoke_fast.sh 100

@@ -60,8 +60,8 @@ The bot system (`crates/hearts-app/src/bot/`) has 4 difficulty levels:
 |------------|--------|----------|---------------|
 | Easy | `mod.rs` | Legacy heuristics | <1μs |
 | Normal | `play.rs` | Feature-based heuristic | 5-50μs |
-| Hard | `search.rs` | Shallow search + continuation | 2-15ms |
-| Search | `search_deep.rs` + `endgame.rs` | Deep alpha-beta + perfect endgame | 0.5-2s |
+| Hard | `search.rs` + `search_deep.rs` + `endgame.rs` | Bitmask PIMC search + exact alpha-beta endgame | Default 40ms cap |
+| Search | `search_deep.rs` + `endgame.rs` | Deeper bitmask PIMC search + exact alpha-beta endgame | Default 150ms cap |
 
 Key bot modules:
 - **`tracker.rs`**: Tracks unseen cards, void inference, belief-state sampling
@@ -154,7 +154,7 @@ mdhearts --explain-json <seed> <seat> output.json hard
 ```bash
 MDH_BOT_DIFFICULTY=normal          # easy | normal | hard | search
 MDH_DEBUG_LOGS=1                   # Enable detailed AI logging
-MDH_HARD_TIME_CAP_MS=50            # Hard AI wall-clock think cap in ms (default: 50ms)
+MDH_HARD_TIME_CAP_MS=40            # Hard/Search wall-clock think cap override in ms (defaults: 40ms Hard, 150ms Search)
 MDH_HARD_DETERMINISTIC=1           # Use step budget instead of wall-clock
 MDH_HARD_TEST_STEPS=120            # Step budget when deterministic
 ```

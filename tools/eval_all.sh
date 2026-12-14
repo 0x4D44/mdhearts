@@ -43,7 +43,7 @@ count_rows() {
   local total=0
   for f in designs/tuning/stage1/compare_release/${pattern}; do
     local n
-    n=$(wc -l < "$f" | tr -d '[:space:]')
+    n=$(awk 'END{print NR}' "$f")
     # subtract header
     if [ "$n" -gt 1 ]; then
       total=$(( total + (n - 1) ))
@@ -52,7 +52,7 @@ count_rows() {
   echo "$total"
 }
 
-SMALL_DISAG=$(count_rows 'compare_*_s*')
+SMALL_DISAG=$(count_rows "compare_hard_*_s${SEED_START}_n${SMALL_COUNT}.csv")
 
 {
   echo "# Eval Summary (${STAMP})"

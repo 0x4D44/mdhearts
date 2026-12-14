@@ -8,7 +8,7 @@
 - **Language:** Rust (2024 edition)
 - **Architecture:** 3-crate Cargo workspace (`hearts-core`, `hearts-app`, `hearts-wasm`)
 - **UI:** Native Windows (Win32 API + Direct2D) with hardware acceleration, plus static WebAssembly UI in `web/` built via `tools/build-web.sh`.
-- **AI:** 4 levels, including Search (MCTS-like) and Hard (Shallow Search). Deterministic replay support.
+- **AI:** 4 levels (`easy`, `normal`, `hard`, `search`), with Hard and Search powered by bitmask PIMC (Perfect Information Monte Carlo) search and an exact alpha-beta endgame solver (40ms Hard / 150ms Search default caps). Deterministic replay support.
 - **Tooling:** Extensive CLI for batch evaluation, regression testing, and AI tuning.
 
 ## 2. Directory Structure
@@ -60,7 +60,7 @@ The project relies heavily on CLI tools for AI development.
 | **Env Vars** | |
 | `MDH_BOT_DIFFICULTY` | `easy` \| `normal` \| `hard` \| `search` |
 | `MDH_DEBUG_LOGS` | `1` to enable detailed AI logging. |
-| `MDH_HARD_TIME_CAP_MS` | Max think time for Hard AI (default: 50ms). |
+| `MDH_HARD_TIME_CAP_MS` | Wall-clock think cap override in ms (defaults: 40ms Hard, 150ms Search). |
 
 ## 5. Architecture Highlights
 

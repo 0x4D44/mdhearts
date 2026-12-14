@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s nullglob
 
 SRC_DIR=${1:-designs/tuning/stage1/smoke_release}
 OUT="$SRC_DIR/INDEX.md"

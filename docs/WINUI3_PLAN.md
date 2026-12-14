@@ -1,5 +1,7 @@
 ﻿# WinUI 3 Implementation Plan
 
+> **Superseded:** This historical design plan was not adopted. MDHearts ships with a native Win32/Direct2D UI (`crates/hearts-app/src/platform/win32.rs`) and a WebAssembly browser UI (`crates/hearts-wasm/` + `web/`). Kept for historical reference only.
+
 ## Stage 1. Project Bootstrapping
 - **Goal:** Replace the placeholder WinUI stub with a functioning WinUI 3 window.
 - **Workstreams:**
