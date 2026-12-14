@@ -198,7 +198,6 @@ pub(crate) fn public_position_seed(ctx: &BotContext<'_>) -> u64 {
 pub(crate) struct MatchEvalContext {
     pub base_scores: [u32; 4],
     pub min_player: u8,
-    pub max_player: u8,
     pub has_strict_leader: bool,
     pub bust_relevant: bool,
     pub moon_threat_opponent: Option<u8>,
@@ -221,7 +220,6 @@ impl MatchEvalContext {
         Self {
             base_scores,
             min_player: snap.min_player.index() as u8,
-            max_player: snap.max_player.index() as u8,
             has_strict_leader: snap.has_strict_leader,
             bust_relevant,
             moon_threat_opponent,
@@ -246,26 +244,13 @@ pub(crate) fn apply_moon_scoring(penalties: [u8; 4]) -> [u8; 4] {
 /// Primary: `-100 * my_eff_pts`.
 /// Secondary: `+15 * leader_eff_pts` for `min_player` when `has_strict_leader && min_player != seat`
 /// (suppressed if `min_player` is an active moon threat).
-/// Moon-defense anti-feed: when `moon_threat_opponent == Some(threat)` and `threat` remains the sole
-/// penalty taker, strongly penalize feeding them points so we never hand them Q♠/hearts.
-/// Bust bonus: `+25 * bust_pts` when `seat == min_player && max_player >= 100` and we still win.
+/// Bust bonus: `+25 * max_opp_bust_pts` when ANY opponent reaches `>= 100` and `seat` strictly wins.
+/// Kingmaker penalty: `-300` when `seat != min_player` and an opponent's bust ends the match with
+/// someone else winning.
 #[inline]
 pub(crate) fn utility_for_seat(eff: [u8; 4], seat: u8, mctx: &MatchEvalContext) -> i32 {
     let s = seat as usize;
     let mut u = -(eff[s] as i32) * 100;
-
-    if let Some(threat) = mctx.moon_threat_opponent
-        && seat != threat
-        && eff[threat as usize] > 0
-    {
-        let others_zero = eff
-            .iter()
-            .enumerate()
-            .all(|(i, &p)| i == threat as usize || p == 0);
-        if others_zero {
-            u -= (eff[threat as usize] as i32) * 150;
-        }
-    }
 
     if mctx.has_strict_leader
         && mctx.min_player != seat
@@ -274,22 +259,33 @@ pub(crate) fn utility_for_seat(eff: [u8; 4], seat: u8, mctx: &MatchEvalContext) 
         u += (eff[mctx.min_player as usize] as i32) * 15;
     }
 
-    if mctx.min_player == seat && mctx.max_player != seat {
-        let mp = mctx.max_player as usize;
-        let max_new = mctx.base_scores[mp].saturating_add(eff[mp] as u32);
-        if max_new >= 100 {
-            let my_new = mctx.base_scores[s].saturating_add(eff[s] as u32);
-            let mut we_win = true;
-            for (i, &base) in mctx.base_scores.iter().enumerate() {
-                if i != s && base.saturating_add(eff[i] as u32) <= my_new {
-                    we_win = false;
-                    break;
-                }
+    // Match-ending bust check: does ANY opponent reach >= 100?
+    let mut max_opp_bust_pts = 0i32;
+    let mut any_opp_busted = false;
+    for (i, &base) in mctx.base_scores.iter().enumerate() {
+        if i != s && base.saturating_add(eff[i] as u32) >= 100 {
+            any_opp_busted = true;
+            let pts = (eff[i] as i32).clamp(1, 10);
+            if pts > max_opp_bust_pts {
+                max_opp_bust_pts = pts;
             }
-            if we_win {
-                let bust_pts = (eff[mp] as i32).clamp(1, 10);
-                u += 25 * bust_pts;
+        }
+    }
+
+    if any_opp_busted {
+        let my_new = mctx.base_scores[s].saturating_add(eff[s] as u32);
+        let mut we_win = true;
+        for (i, &base) in mctx.base_scores.iter().enumerate() {
+            if i != s && base.saturating_add(eff[i] as u32) <= my_new {
+                we_win = false;
+                break;
             }
+        }
+        if we_win {
+            u += 25 * max_opp_bust_pts;
+        } else if mctx.min_player != seat {
+            // Kingmaker penalty: busting an opponent hands the match to another player
+            u -= 300;
         }
     }
 
@@ -299,6 +295,21 @@ pub(crate) fn utility_for_seat(eff: [u8; 4], seat: u8, mctx: &MatchEvalContext) 
 // ============================================================================
 // Compact Zero-Allocation BitState
 // ============================================================================
+
+/// Extract public 4-bit suit void masks per seat from `UnseenTracker`.
+pub(crate) fn tracker_known_voids(tracker: &super::UnseenTracker) -> [u8; 4] {
+    let mut voids = [0u8; 4];
+    for seat in PlayerPosition::LOOP {
+        let mut mask = 0u8;
+        for suit in Suit::ALL {
+            if tracker.is_void(seat, suit) {
+                mask |= 1u8 << (suit as u8);
+            }
+        }
+        voids[seat.index()] = mask;
+    }
+    voids
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BitState {
@@ -313,13 +324,27 @@ pub(crate) struct BitState {
     pub hearts_broken: bool,
     pub is_first_trick: bool,
     pub penalties: [u8; 4],
+    /// Public 4-bit suit void mask per seat (`(known_voids[seat] & (1 << suit)) != 0`).
+    /// Excluded from `EndgameTT` Zobrist hash (exact double-dummy Max^n is invariant to it).
+    pub known_voids: [u8; 4],
 }
 
 impl BitState {
     /// Construct a fair `BitState` from pre-sampled `[u64; 4]` hand masks + public round metadata.
     /// NEVER reads `round.hand(opponent)`.
+    #[allow(dead_code)]
     pub(crate) fn from_masks_and_round(hands: [u64; 4], round: &RoundState) -> Self {
-        Self::with_hands_and_round_meta(hands, round)
+        Self::from_masks_round_and_voids(hands, round, [0u8; 4])
+    }
+
+    /// Construct a fair `BitState` with pre-populated public `known_voids` from `UnseenTracker`.
+    /// NEVER reads `round.hand(opponent)`.
+    pub(crate) fn from_masks_round_and_voids(
+        hands: [u64; 4],
+        round: &RoundState,
+        known_voids: [u8; 4],
+    ) -> Self {
+        Self::with_hands_and_round_meta(hands, round, known_voids)
     }
 
     /// Construct a double-dummy `BitState` directly from exact hands (for unit tests only).
@@ -329,13 +354,22 @@ impl BitState {
         for seat in PlayerPosition::LOOP {
             hands[seat.index()] = hand_to_mask(round.hand(seat));
         }
-        Self::with_hands_and_round_meta(hands, round)
+        Self::with_hands_and_round_meta(hands, round, [0u8; 4])
     }
 
-    fn with_hands_and_round_meta(hands: [u64; 4], round: &RoundState) -> Self {
+    fn with_hands_and_round_meta(
+        hands: [u64; 4],
+        round: &RoundState,
+        mut known_voids: [u8; 4],
+    ) -> Self {
         let trick = round.current_trick();
         let leader = trick.leader().index() as u8;
         let plays = trick.plays();
+        debug_assert!(
+            plays.len() < 4,
+            "BitState expects an in-progress trick with < 4 plays, got {}",
+            plays.len()
+        );
         let mut trick_cards = [(0u8, 0u8); 4];
         let mut trick_len = 0u8;
         let mut trick_lead_suit = 0u8;
@@ -353,9 +387,13 @@ impl BitState {
                 trick_lead_suit = suit;
                 trick_winner = seat;
                 trick_win_rank = rank;
-            } else if suit == trick_lead_suit && rank > trick_win_rank {
-                trick_winner = seat;
-                trick_win_rank = rank;
+            } else {
+                if suit != trick_lead_suit {
+                    known_voids[seat as usize] |= 1u8 << trick_lead_suit;
+                } else if rank > trick_win_rank {
+                    trick_winner = seat;
+                    trick_win_rank = rank;
+                }
             }
             trick_pts = trick_pts.saturating_add(card_penalty(bit));
             trick_len += 1;
@@ -376,6 +414,7 @@ impl BitState {
             hearts_broken: round.hearts_broken(),
             is_first_trick,
             penalties,
+            known_voids,
         }
     }
 
@@ -470,7 +509,9 @@ impl BitState {
             next.trick_cards[idx] = (seat, card_bit);
             next.trick_len += 1;
             next.trick_pts = next.trick_pts.saturating_add(pts);
-            if suit == next.trick_lead_suit && rank > next.trick_win_rank {
+            if suit != next.trick_lead_suit {
+                next.known_voids[seat as usize] |= 1u8 << next.trick_lead_suit;
+            } else if rank > next.trick_win_rank {
                 next.trick_winner = seat;
                 next.trick_win_rank = rank;
             }
@@ -697,53 +738,98 @@ fn hash_bit_state(state: &BitState, bust_relevant: bool) -> u64 {
 const ENDGAME_TT_BITS: usize = 16;
 const ENDGAME_TT_SIZE: usize = 1 << ENDGAME_TT_BITS; // 65,536 entries
 const ENDGAME_TT_MASK: usize = ENDGAME_TT_SIZE - 1;
+const NO_MOVE: u8 = 255;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct EndgameTTEntry {
     key: u64,
     remaining_penalties: [u8; 4],
-    generation: u32,
+    best_move: u8,
+    world_gen: u32,
+    search_gen: u32,
+}
+
+impl Default for EndgameTTEntry {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            remaining_penalties: [0; 4],
+            best_move: NO_MOVE,
+            world_gen: 0,
+            search_gen: 0,
+        }
+    }
+}
+
+enum TTProbe {
+    Exact([u8; 4]),
+    Hint(u8),
+    Miss,
 }
 
 struct EndgameTT {
     entries: Vec<EndgameTTEntry>,
-    generation: u32,
+    world_gen: u32,
+    search_gen: u32,
 }
 
 impl EndgameTT {
     fn new() -> Self {
         Self {
             entries: vec![EndgameTTEntry::default(); ENDGAME_TT_SIZE],
-            generation: 1,
+            world_gen: 1,
+            search_gen: 1,
         }
+    }
+
+    /// Start a new independent `solve_pimc` / `solve_exact_state` call so no PV hints leak across
+    /// separate search calls (preserves 100% deterministic node counts across calls).
+    fn begin_search(&mut self) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        if self.search_gen == 0 {
+            for e in &mut self.entries {
+                e.search_gen = 0;
+                e.world_gen = 0;
+            }
+            self.search_gen = 1;
+        }
+        self.world_gen = 0;
     }
 
     fn reset_generation(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
+        self.world_gen = self.world_gen.wrapping_add(1);
+        if self.world_gen == 0 {
             for e in &mut self.entries {
-                e.generation = 0;
+                e.world_gen = 0;
             }
-            self.generation = 1;
+            self.world_gen = 1;
         }
     }
 
     #[inline]
-    fn probe(&self, key: u64) -> Option<[u8; 4]> {
+    fn probe(&self, key: u64) -> TTProbe {
         let slot = &self.entries[(key as usize) & ENDGAME_TT_MASK];
-        if slot.generation == self.generation && slot.key == key {
-            Some(slot.remaining_penalties)
+        if slot.search_gen == self.search_gen && slot.key == key {
+            if slot.world_gen == self.world_gen {
+                TTProbe::Exact(slot.remaining_penalties)
+            } else if slot.best_move < 52 {
+                TTProbe::Hint(slot.best_move)
+            } else {
+                TTProbe::Miss
+            }
         } else {
-            None
+            TTProbe::Miss
         }
     }
 
     #[inline]
-    fn store(&mut self, key: u64, remaining_penalties: [u8; 4]) {
+    fn store(&mut self, key: u64, remaining_penalties: [u8; 4], best_move: u8) {
         let slot = &mut self.entries[(key as usize) & ENDGAME_TT_MASK];
         slot.key = key;
         slot.remaining_penalties = remaining_penalties;
-        slot.generation = self.generation;
+        slot.best_move = best_move;
+        slot.world_gen = self.world_gen;
+        slot.search_gen = self.search_gen;
     }
 }
 
@@ -756,24 +842,38 @@ thread_local! {
 // ============================================================================
 
 #[inline]
-fn order_endgame_moves(state: &BitState, seat: u8, pruned_mask: u64, out: &mut [u8; 13]) -> usize {
+fn order_endgame_moves(
+    state: &BitState,
+    seat: u8,
+    pruned_mask: u64,
+    pv_move: u8,
+    killer_move: u8,
+    out: &mut [u8; 13],
+) -> usize {
     let mut scored = [(0i16, 0u8); 13];
     let mut len = 0usize;
     let mut m = pruned_mask;
 
     if state.trick_len == 0 {
-        // Leading: try low non-penalty cards first, then low hearts, then high cards
+        // Leading: try PV/killer first, then low non-penalty cards, low hearts, high cards
         while m != 0 {
             let b = m.trailing_zeros() as u8;
             m &= m - 1;
-            let rank = (b % 13) as i16;
-            let suit = b / 13;
-            let mut key = rank;
-            if b == QUEEN_OF_SPADES_BIT {
-                key += 100;
-            } else if suit == 3 {
-                key += 20;
-            }
+            let key = if b == pv_move {
+                -500
+            } else if b == killer_move {
+                -400
+            } else {
+                let rank = (b % 13) as i16;
+                let suit = b / 13;
+                let mut k = rank;
+                if b == QUEEN_OF_SPADES_BIT {
+                    k += 100;
+                } else if suit == 3 {
+                    k += 20;
+                }
+                k
+            };
             scored[len] = (key, b);
             len += 1;
         }
@@ -786,26 +886,32 @@ fn order_endgame_moves(state: &BitState, seat: u8, pruned_mask: u64, out: &mut [
             while m != 0 {
                 let b = m.trailing_zeros() as u8;
                 m &= m - 1;
-                let rank = (b % 13) as i16;
-                let key = if is_fourth && state.trick_pts == 0 {
-                    // Clean 4th-seat trick: dump highest card first (avoid winning with Q♠)
-                    if b == QUEEN_OF_SPADES_BIT { 50 } else { -rank }
-                } else if rank < win_rank {
-                    // Duck with highest card below current winner first (especially Q♠ under K♠/A♠!)
-                    if b == QUEEN_OF_SPADES_BIT {
-                        -100
-                    } else {
-                        -20 - rank
-                    }
+                let key = if b == pv_move {
+                    -500
+                } else if b == killer_move {
+                    -400
                 } else {
-                    // Overtaking: try lowest winning card first (avoid Q♠)
-                    if b == QUEEN_OF_SPADES_BIT { 80 } else { rank }
+                    let rank = (b % 13) as i16;
+                    if is_fourth && state.trick_pts == 0 {
+                        // Clean 4th-seat trick: dump highest card first (avoid winning with Q♠)
+                        if b == QUEEN_OF_SPADES_BIT { 50 } else { -rank }
+                    } else if rank < win_rank {
+                        // Duck with highest card below current winner first (especially Q♠ under K♠/A♠!)
+                        if b == QUEEN_OF_SPADES_BIT {
+                            -100
+                        } else {
+                            -20 - rank
+                        }
+                    } else {
+                        // Overtaking: try lowest winning card first (avoid Q♠)
+                        if b == QUEEN_OF_SPADES_BIT { 80 } else { rank }
+                    }
                 };
                 scored[len] = (key, b);
                 len += 1;
             }
         } else {
-            // Void in lead suit: try dumping Q♠, then highest hearts, then high off-suit honors
+            // Void in lead suit: try PV/killer, then dumping Q♠, highest hearts, high off-suit honors
             let sole_self_moon = state.penalties[seat as usize] >= 10
                 && state
                     .penalties
@@ -815,19 +921,25 @@ fn order_endgame_moves(state: &BitState, seat: u8, pruned_mask: u64, out: &mut [
             while m != 0 {
                 let b = m.trailing_zeros() as u8;
                 m &= m - 1;
-                let rank = (b % 13) as i16;
-                let suit = b / 13;
-                let key = if sole_self_moon {
-                    // Shooting moon: discard lowest non-penalty losers first
-                    if is_penalty_bit(b) { 50 + rank } else { rank }
-                } else if b == QUEEN_OF_SPADES_BIT {
-                    -200
-                } else if suit == 3 {
-                    -100 - rank
-                } else if b == ACE_OF_SPADES_BIT || b == KING_OF_SPADES_BIT {
-                    -80 - rank
+                let key = if b == pv_move {
+                    -500
+                } else if b == killer_move {
+                    -400
                 } else {
-                    -rank
+                    let rank = (b % 13) as i16;
+                    let suit = b / 13;
+                    if sole_self_moon {
+                        // Shooting moon: discard lowest non-penalty losers first
+                        if is_penalty_bit(b) { 50 + rank } else { rank }
+                    } else if b == QUEEN_OF_SPADES_BIT {
+                        -200
+                    } else if suit == 3 {
+                        -100 - rank
+                    } else if b == ACE_OF_SPADES_BIT || b == KING_OF_SPADES_BIT {
+                        -80 - rank
+                    } else {
+                        -rank
+                    }
                 };
                 scored[len] = (key, b);
                 len += 1;
@@ -873,6 +985,7 @@ struct WorldSolverCtx<'a> {
     node_cap: usize,
     tt_hits: usize,
     aborted: bool,
+    killers: [u8; 40],
 }
 
 impl<'a> WorldSolverCtx<'a> {
@@ -907,6 +1020,7 @@ fn solve_maxn(
     state: &BitState,
     sctx: &mut WorldSolverCtx<'_>,
     tt: &mut EndgameTT,
+    ply: usize,
 ) -> Option<[u8; 4]> {
     if sctx.check_abort() {
         return None;
@@ -924,17 +1038,21 @@ fn solve_maxn(
         return Some(state.penalties);
     }
 
-    // Transposition table lookup (stores remaining penalties from this node to end of round)
+    // Transposition table lookup (stores remaining penalties + PV move from this node)
     let key = hash_bit_state(state, sctx.mctx.bust_relevant);
-    if let Some(rem) = tt.probe(key) {
-        sctx.tt_hits += 1;
-        return Some([
-            state.penalties[0].saturating_add(rem[0]),
-            state.penalties[1].saturating_add(rem[1]),
-            state.penalties[2].saturating_add(rem[2]),
-            state.penalties[3].saturating_add(rem[3]),
-        ]);
-    }
+    let pv_move = match tt.probe(key) {
+        TTProbe::Exact(rem) => {
+            sctx.tt_hits += 1;
+            return Some([
+                state.penalties[0].saturating_add(rem[0]),
+                state.penalties[1].saturating_add(rem[1]),
+                state.penalties[2].saturating_add(rem[2]),
+                state.penalties[3].saturating_add(rem[3]),
+            ]);
+        }
+        TTProbe::Hint(mv) => mv,
+        TTProbe::Miss => NO_MOVE,
+    };
 
     let legal = state.legal_mask(to_play);
     if legal == 0 {
@@ -947,18 +1065,18 @@ fn solve_maxn(
     if pruned.count_ones() == 1 {
         let card_bit = lowest_bit(pruned);
         let (next_state, _) = state.play_card(to_play, card_bit);
-        let final_raw = solve_maxn(&next_state, sctx, tt)?;
+        let final_raw = solve_maxn(&next_state, sctx, tt, ply + 1)?;
         let rem = [
             final_raw[0].saturating_sub(state.penalties[0]),
             final_raw[1].saturating_sub(state.penalties[1]),
             final_raw[2].saturating_sub(state.penalties[2]),
             final_raw[3].saturating_sub(state.penalties[3]),
         ];
-        tt.store(key, rem);
+        tt.store(key, rem, card_bit);
         return Some(final_raw);
     }
 
-    // Compute upper bound for `to_play` when moon is no longer achievable by anyone
+    // Compute strictly sound upper bound for `to_play` whenever Shoot-the-Moon is no longer achievable
     let moon_possible = state.penalties.iter().enumerate().any(|(i, &p)| {
         let others_zero = state
             .penalties
@@ -968,49 +1086,97 @@ fn solve_maxn(
         others_zero && p.saturating_add(rem_pts) >= 26
     });
 
-    let upper_bound = if !moon_possible && sctx.mctx.moon_threat_opponent.is_none() {
-        let mut best_case = state.penalties;
-        if sctx.mctx.has_strict_leader && sctx.mctx.min_player != to_play {
-            best_case[sctx.mctx.min_player as usize] =
-                best_case[sctx.mctx.min_player as usize].saturating_add(rem_pts);
-        } else if sctx.mctx.min_player == to_play && sctx.mctx.max_player != to_play {
-            best_case[sctx.mctx.max_player as usize] =
-                best_case[sctx.mctx.max_player as usize].saturating_add(rem_pts);
+    let upper_bound = if !moon_possible {
+        let s = to_play as usize;
+        // Cheap 4th-seat forced-capture lower bound on points `to_play` must take this trick
+        let forced_pts: u8 = if state.trick_len == 3 {
+            let follow = legal & SUIT_MASKS[state.trick_lead_suit as usize];
+            if follow != 0 && (lowest_bit(follow) % 13) > state.trick_win_rank {
+                let min_card_pen = if state.trick_lead_suit == 3 {
+                    1u8
+                } else if follow == QS_MASK {
+                    13u8
+                } else {
+                    0u8
+                };
+                state.trick_pts.saturating_add(min_card_pen).min(rem_pts)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let rem_for_others = rem_pts.saturating_sub(forced_pts);
+        let mut ub = -(state.penalties[s].saturating_add(forced_pts) as i32) * 100;
+
+        if sctx.mctx.has_strict_leader
+            && sctx.mctx.min_player != to_play
+            && sctx.mctx.moon_threat_opponent != Some(sctx.mctx.min_player)
+        {
+            let mp = sctx.mctx.min_player as usize;
+            ub += (state.penalties[mp].saturating_add(rem_for_others) as i32) * 15;
         }
-        Some(utility_for_seat(best_case, to_play, &sctx.mctx))
+
+        // Optimistic bust upper bound WITHOUT checking `we_win`: if ANY opponent can reach >= 100
+        // with `rem_for_others`, add the maximum possible win-lock bust bonus. Kingmaker penalty is
+        // <= 0 so omitting it here is strictly sound.
+        if sctx.mctx.bust_relevant {
+            let mut max_bust_pts = 0i32;
+            for (i, &base) in sctx.mctx.base_scores.iter().enumerate() {
+                if i != s {
+                    let max_opp_pen = state.penalties[i].saturating_add(rem_for_others);
+                    if base.saturating_add(max_opp_pen as u32) >= 100 {
+                        let bp = (max_opp_pen as i32).clamp(1, 10);
+                        if bp > max_bust_pts {
+                            max_bust_pts = bp;
+                        }
+                    }
+                }
+            }
+            if max_bust_pts > 0 {
+                ub += 25 * max_bust_pts;
+            }
+        }
+
+        Some(ub)
     } else {
         None
     };
 
+    let killer_move = sctx.killers[ply.min(sctx.killers.len() - 1)];
     let mut moves = [0u8; 13];
-    let n_moves = order_endgame_moves(state, to_play, pruned, &mut moves);
+    let n_moves = order_endgame_moves(state, to_play, pruned, pv_move, killer_move, &mut moves);
 
     let mut best_raw = [0u8; 4];
     let mut best_util = i32::MIN;
+    let mut best_move = moves[0];
 
     for &card_bit in &moves[..n_moves] {
         let (next_state, _) = state.play_card(to_play, card_bit);
-        let child_raw = solve_maxn(&next_state, sctx, tt)?;
+        let child_raw = solve_maxn(&next_state, sctx, tt, ply + 1)?;
         let eff = apply_moon_scoring(child_raw);
         let u = utility_for_seat(eff, to_play, &sctx.mctx);
         if u > best_util {
             best_util = u;
             best_raw = child_raw;
+            best_move = card_bit;
             if let Some(ub) = upper_bound
                 && best_util >= ub
             {
+                sctx.killers[ply.min(sctx.killers.len() - 1)] = card_bit;
                 break;
             }
         }
     }
 
+    sctx.killers[ply.min(sctx.killers.len() - 1)] = best_move;
     let rem = [
         best_raw[0].saturating_sub(state.penalties[0]),
         best_raw[1].saturating_sub(state.penalties[1]),
         best_raw[2].saturating_sub(state.penalties[2]),
         best_raw[3].saturating_sub(state.penalties[3]),
     ];
-    tt.store(key, rem);
+    tt.store(key, rem, best_move);
     Some(best_raw)
 }
 
@@ -1053,11 +1219,19 @@ impl EndgameSolver {
             BotDifficulty::SearchLookahead => 200u32,
             _ => 40u32,
         };
-        let cap_ms = std::env::var("MDH_SEARCH_TIME_MS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(default_cap_ms)
-            .clamp(5, 10_000);
+        let cap_ms = if let Ok(raw) = std::env::var("MDH_SEARCH_TIME_MS")
+            && let Ok(v) = raw.trim().parse::<u32>()
+        {
+            v
+        } else if matches!(ctx.difficulty, BotDifficulty::FutureHard)
+            && let Ok(raw) = std::env::var("MDH_HARD_TIME_CAP_MS")
+            && let Ok(v) = raw.trim().parse::<u32>()
+        {
+            v
+        } else {
+            default_cap_ms
+        }
+        .clamp(5, 10_000);
 
         let deadline = if deterministic {
             // In deterministic mode, honor only an explicit external cancel/deadline if provided
@@ -1076,16 +1250,17 @@ impl EndgameSolver {
         let node_cap_per_world = match ctx.difficulty {
             BotDifficulty::SearchLookahead => {
                 if ctx.hand().len() >= 6 {
-                    15_000usize
+                    60_000usize
                 } else {
-                    30_000usize
+                    40_000usize
                 }
             }
-            _ => 20_000usize,
+            _ => 25_000usize,
         };
 
         let mctx = MatchEvalContext::from_ctx(ctx);
         let root_seat = ctx.seat.index() as u8;
+        let known_voids = tracker_known_voids(ctx.tracker);
         let seed = public_position_seed(ctx) ^ 0xE1D6_A3E5_0000_0001;
         let mut rng = SmallRng::seed_from_u64(seed);
 
@@ -1100,6 +1275,7 @@ impl EndgameSolver {
 
         ENDGAME_TT.with(|cell| {
             let mut tt = cell.borrow_mut();
+            tt.begin_search();
 
             for _ in 0..world_count {
                 if let Some(c) = cancel
@@ -1114,7 +1290,8 @@ impl EndgameSolver {
                 }
 
                 let hands = sampler.sample_masks(&mut rng);
-                let root_state = BitState::from_masks_and_round(hands, ctx.round);
+                let root_state =
+                    BitState::from_masks_round_and_voids(hands, ctx.round, known_voids);
 
                 tt.reset_generation();
                 let mut sctx = WorldSolverCtx {
@@ -1125,6 +1302,7 @@ impl EndgameSolver {
                     node_cap: node_cap_per_world,
                     tt_hits: 0,
                     aborted: false,
+                    killers: [NO_MOVE; 40],
                 };
 
                 // Equivalence-class representatives for this sampled world
@@ -1139,7 +1317,7 @@ impl EndgameSolver {
                         continue;
                     }
                     let (next_state, _) = root_state.play_card(root_seat, rep);
-                    match solve_maxn(&next_state, &mut sctx, &mut tt) {
+                    match solve_maxn(&next_state, &mut sctx, &mut tt, 0) {
                         Some(final_raw) => {
                             let eff = apply_moon_scoring(final_raw);
                             let u = utility_for_seat(eff, root_seat, &mctx);
@@ -1195,10 +1373,10 @@ impl EndgameSolver {
             return None;
         }
 
-        // Small heuristic tie-breaker from PlayPlanner (at most ±5 centipoints so it only breaks
-        // exact or near-exact endgame ties, never overriding a real penalty difference).
+        // Keep exact double-dummy `avg` untouched as primary sort key; use PlayPlanner `base`
+        // strictly as secondary tie-breaker so heuristic noise can NEVER flip a real score gap.
         let base_map: Vec<(Card, i32)> = PlayPlanner::explain_candidates(legal, ctx);
-        let mut candidates: Vec<(Card, i32)> = Vec::with_capacity(legal.len());
+        let mut ranked: Vec<(Card, i32, i32)> = Vec::with_capacity(legal.len());
         for (idx, &card) in legal.iter().enumerate() {
             let avg = (score_sums[idx] / (worlds_solved as i64)) as i32;
             let base = base_map
@@ -1206,15 +1384,16 @@ impl EndgameSolver {
                 .find(|(c, _)| *c == card)
                 .map(|(_, s)| *s)
                 .unwrap_or(0);
-            let tie = (base / 200).clamp(-5, 5);
-            candidates.push((card, avg + tie));
+            ranked.push((card, avg, base));
         }
 
-        candidates.sort_by(|a, b| {
+        ranked.sort_by(|a, b| {
             b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| super::card_sort_key(a.0).cmp(&super::card_sort_key(b.0)))
         });
 
+        let candidates: Vec<(Card, i32)> = ranked.into_iter().map(|(c, avg, _)| (c, avg)).collect();
         let best_move = candidates[0].0;
         Some(EndgamePimcResult {
             best_move,
@@ -1241,7 +1420,7 @@ impl EndgameSolver {
         }
         let pruned = prune_equivalent_mask(legal, state);
         let mut moves = [0u8; 13];
-        let n_moves = order_endgame_moves(state, to_play, pruned, &mut moves);
+        let n_moves = order_endgame_moves(state, to_play, pruned, NO_MOVE, NO_MOVE, &mut moves);
 
         let mut best_card = bit_to_card(moves[0]);
         let mut best_raw = [0u8; 4];
@@ -1250,6 +1429,7 @@ impl EndgameSolver {
 
         let ok = ENDGAME_TT.with(|cell| {
             let mut tt = cell.borrow_mut();
+            tt.begin_search();
             tt.reset_generation();
             let mut sctx = WorldSolverCtx {
                 mctx,
@@ -1259,11 +1439,12 @@ impl EndgameSolver {
                 node_cap: 500_000,
                 tt_hits: 0,
                 aborted: false,
+                killers: [NO_MOVE; 40],
             };
 
             for &bit in &moves[..n_moves] {
                 let (next_state, _) = state.play_card(to_play, bit);
-                let Some(final_raw) = solve_maxn(&next_state, &mut sctx, &mut tt) else {
+                let Some(final_raw) = solve_maxn(&next_state, &mut sctx, &mut tt, 0) else {
                     return false;
                 };
                 let eff = apply_moon_scoring(final_raw);
@@ -1527,7 +1708,6 @@ mod tests {
         let mctx = MatchEvalContext {
             base_scores: [20, 20, 20, 20],
             min_player: 0,
-            max_player: 0,
             has_strict_leader: false,
             bust_relevant: false,
             moon_threat_opponent: None,
@@ -1620,7 +1800,6 @@ mod tests {
         let mctx = MatchEvalContext {
             base_scores: [20, 20, 20, 20],
             min_player: 0,
-            max_player: 0,
             has_strict_leader: false,
             bust_relevant: false,
             moon_threat_opponent: None,
@@ -1721,7 +1900,6 @@ mod tests {
         let mctx = MatchEvalContext {
             base_scores: [10, 10, 10, 10],
             min_player: 0,
-            max_player: 0,
             has_strict_leader: false,
             bust_relevant: false,
             moon_threat_opponent: None,
@@ -1790,5 +1968,213 @@ mod tests {
             cancel: Some(&cancel),
         };
         assert!(EndgameSolver::solve_pimc(&legal, &ctx, Some(&limit)).is_none());
+    }
+
+    /// Brute-force unpruned Max^n reference solver (no upper-bound pruning, no TT) for verifying
+    /// that `solve_maxn` + TT + upper-bound pruning + 4th-seat forced-capture bound are 100% sound.
+    fn solve_maxn_unpruned(state: &BitState, mctx: &MatchEvalContext) -> [u8; 4] {
+        let to_play = state.to_play();
+        if state.hands[to_play as usize] == 0 || state.remaining_penalty_points() == 0 {
+            return state.penalties;
+        }
+        let legal = state.legal_mask(to_play);
+        if legal == 0 {
+            return state.penalties;
+        }
+        let pruned = prune_equivalent_mask(legal, state);
+        let mut moves = [0u8; 13];
+        let n_moves = order_endgame_moves(state, to_play, pruned, NO_MOVE, NO_MOVE, &mut moves);
+
+        let mut best_raw = [0u8; 4];
+        let mut best_util = i32::MIN;
+        for &bit in &moves[..n_moves] {
+            let (next_state, _) = state.play_card(to_play, bit);
+            let child_raw = solve_maxn_unpruned(&next_state, mctx);
+            let eff = apply_moon_scoring(child_raw);
+            let u = utility_for_seat(eff, to_play, mctx);
+            if u > best_util {
+                best_util = u;
+                best_raw = child_raw;
+            }
+        }
+        best_raw
+    }
+
+    #[test]
+    fn upper_bound_bust_counterexample_never_prunes_better_child_or_poisons_tt() {
+        // Exact counterexample from P0.2:
+        // base_scores = [20, 21, 95, 50], penalties = [3, 0, 0, 1], rem_pts = 10.
+        // North (seat 0) is min_player (20), South (seat 2) is max_player (95).
+        // Under the old unsound upper_bound, giving all 10 remaining points to South left East
+        // at 21 <= 23 (`we_win == false`), so old ub = -300. Any child achieving `we_win == true`
+        // (e.g. final [3, 4, 6, 1] -> u = -150 >= -300) immediately pruned Child 2 even when
+        // Child 2 achieved a strictly higher bust bonus (e.g. [3, 3, 7, 1] -> u = -125)!
+        let mctx = MatchEvalContext {
+            base_scores: [20, 21, 95, 50],
+            min_player: 0,
+            has_strict_leader: true,
+            bust_relevant: true,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+
+        // Construct a 4-trick state with penalties = [3, 0, 0, 1] and exactly 10 hearts remaining.
+        // North leads with two distinct lines:
+        // - 2♣ (ordered first): East wins A♣, forced split yields bust bonus with smaller South pts
+        // - 3♦ (ordered second): South wins A♦, forced split yields larger South bust bonus
+        let hands = [
+            cards_to_mask(&[
+                Card::new(Rank::Two, Suit::Clubs),
+                Card::new(Rank::Three, Suit::Diamonds),
+                Card::new(Rank::Two, Suit::Hearts),
+                Card::new(Rank::Three, Suit::Hearts),
+            ]),
+            cards_to_mask(&[
+                Card::new(Rank::Ace, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Diamonds),
+                Card::new(Rank::Ace, Suit::Hearts),
+                Card::new(Rank::Six, Suit::Hearts),
+            ]),
+            cards_to_mask(&[
+                Card::new(Rank::Ace, Suit::Diamonds),
+                Card::new(Rank::King, Suit::Hearts),
+                Card::new(Rank::Queen, Suit::Hearts),
+                Card::new(Rank::Jack, Suit::Hearts),
+            ]),
+            cards_to_mask(&[
+                Card::new(Rank::Three, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Hearts),
+                Card::new(Rank::Seven, Suit::Hearts),
+                Card::new(Rank::Eight, Suit::Hearts),
+            ]),
+        ];
+        let state = BitState {
+            hands,
+            trick_cards: [(0, 0); 4],
+            trick_len: 0,
+            trick_leader: 0,
+            trick_lead_suit: 0,
+            trick_winner: 0,
+            trick_win_rank: 0,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [3, 0, 0, 1],
+            known_voids: [0; 4],
+        };
+        assert_eq!(state.remaining_penalty_points(), 10);
+
+        // Verify exact equivalence with unpruned reference on root AND on both children,
+        // and verify TT lookup after solving matches unpruned result (no TT poisoning!).
+        let ref_raw = solve_maxn_unpruned(&state, &mctx);
+        let ref_u = utility_for_seat(apply_moon_scoring(ref_raw), 0, &mctx);
+
+        let (_best_card, solved_raw, _) =
+            EndgameSolver::solve_exact_state(&state, mctx, None, None).expect("solves");
+        let solved_u = utility_for_seat(apply_moon_scoring(solved_raw), 0, &mctx);
+        assert_eq!(
+            solved_u, ref_u,
+            "solve_maxn must match unpruned utility exactly (got {solved_raw:?} vs ref {ref_raw:?})"
+        );
+        assert_eq!(solved_raw, ref_raw);
+
+        // Also test a direct internal solve_maxn call (where upper_bound pruning runs AT the root)
+        // and verify a second call hitting the TT returns the identical exact result.
+        ENDGAME_TT.with(|cell| {
+            let mut tt = cell.borrow_mut();
+            tt.begin_search();
+            tt.reset_generation();
+            let mut sctx = WorldSolverCtx {
+                mctx,
+                deadline: None,
+                cancel: None,
+                nodes: 0,
+                node_cap: 500_000,
+                tt_hits: 0,
+                aborted: false,
+                killers: [NO_MOVE; 40],
+            };
+            let first = solve_maxn(&state, &mut sctx, &mut tt, 0).expect("first solve");
+            let second = solve_maxn(&state, &mut sctx, &mut tt, 0).expect("TT hit solve");
+            assert_eq!(first, ref_raw, "direct solve_maxn must match unpruned");
+            assert_eq!(second, ref_raw, "TT entry must not be poisoned");
+            assert!(sctx.tt_hits >= 1, "second call must hit TT");
+        });
+
+        // Explicitly verify the exact utility numbers on the counterexample splits:
+        // Child 1 split [3, 5, 5, 1] -> u = -175 > -300 (old buggy ub!)
+        // Child 2 split [3, 3, 7, 1] -> u = -125 > -175 (strictly better!)
+        let u_child1 = utility_for_seat([3, 5, 5, 1], 0, &mctx);
+        let u_child2 = utility_for_seat([3, 3, 7, 1], 0, &mctx);
+        assert_eq!(u_child1, -175);
+        assert_eq!(u_child2, -125);
+        assert!(u_child2 > u_child1);
+    }
+
+    #[test]
+    fn utility_for_seat_multi_opp_bust_and_kingmaker_penalty() {
+        // Base scores: North=20 (min_player), East=40, South=95 (max_player), West=92.
+        let mctx = MatchEvalContext {
+            base_scores: [20, 40, 95, 92],
+            min_player: 0,
+            has_strict_leader: true,
+            bust_relevant: true,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+
+        // West (not max_player!) busts with 8 pts (92 + 8 = 100); North (0 pts) strictly wins!
+        let u_north_west_bust = utility_for_seat([0, 0, 0, 8], 0, &mctx);
+        assert_eq!(
+            u_north_west_bust,
+            25 * 8,
+            "North must get win-lock bust bonus when ANY opponent (even non-max_player West) busts"
+        );
+
+        // Same bust from East's perspective (seat 1 != min_player): West busts -> North wins match!
+        // East gets kingmaker penalty (-300).
+        let u_east_kingmaker = utility_for_seat([0, 0, 0, 8], 1, &mctx);
+        let u_east_no_bust = utility_for_seat([0, 0, 0, 7], 1, &mctx);
+        assert_eq!(u_east_no_bust, 0);
+        assert_eq!(
+            u_east_kingmaker, -300,
+            "East must receive kingmaker penalty when opponent bust ends match with North winning"
+        );
+    }
+
+    #[test]
+    fn bitstate_tracks_known_voids_on_slough() {
+        let prev = completed_trick(
+            PlayerPosition::North,
+            [
+                Card::new(Rank::Two, Suit::Clubs),
+                Card::new(Rank::Three, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Clubs),
+            ],
+        );
+        let round = make_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Six, Suit::Clubs)],
+                vec![Card::new(Rank::Queen, Suit::Spades)],
+                vec![Card::new(Rank::Seven, Suit::Clubs)],
+                vec![Card::new(Rank::Eight, Suit::Clubs)],
+            ],
+            vec![prev],
+            Trick::new(PlayerPosition::North),
+            false,
+        );
+        let s0 = BitState::from_round_perfect(&round);
+        assert_eq!(s0.known_voids, [0, 0, 0, 0]);
+        let (s1, _) = s0.play_card(0, card_to_bit(Card::new(Rank::Six, Suit::Clubs)));
+        assert_eq!(s1.known_voids, [0, 0, 0, 0]);
+        let (s2, _) = s1.play_card(1, QUEEN_OF_SPADES_BIT);
+        assert_eq!(
+            s2.known_voids[1],
+            1u8 << 0,
+            "East sloughing Q♠ on clubs must mark East void in clubs"
+        );
+        assert_eq!(s2.known_voids[0], 0);
     }
 }

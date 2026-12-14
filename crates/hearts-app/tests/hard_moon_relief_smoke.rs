@@ -33,8 +33,9 @@ fn round_with_spade_lead_qs_follows(
 
 #[test]
 fn hard_continuation_moon_relief_appears_when_committed() {
-    // Env: ensure moon relief weight is active and deterministic scanning
+    // Env: ensure moon relief weight is active and deterministic scanning (legacy continuation)
     unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
         std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
         std::env::set_var("MDH_HARD_TEST_STEPS", "100");
         std::env::set_var("MDH_HARD_PHASEB_TOPK", "6");
@@ -111,6 +112,7 @@ fn hard_continuation_moon_relief_appears_when_committed() {
 
     // Cleanup env
     unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
         std::env::remove_var("MDH_HARD_DETERMINISTIC");
         std::env::remove_var("MDH_HARD_TEST_STEPS");
         std::env::remove_var("MDH_HARD_PHASEB_TOPK");

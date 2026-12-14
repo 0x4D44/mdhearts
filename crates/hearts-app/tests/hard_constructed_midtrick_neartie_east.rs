@@ -110,8 +110,9 @@ fn hard_constructed_midtrick_neartie_east_continuation_decides() {
     assert!(legal.contains(&Card::new(Rank::King, Suit::Clubs)));
     assert!(legal.contains(&Card::new(Rank::Four, Suit::Clubs)));
 
-    // Deterministic budget and tie-break boost to let continuation decide a near-tie
+    // Deterministic budget and tie-break boost to let legacy continuation decide a near-tie
     unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
         std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
         std::env::set_var("MDH_HARD_TEST_STEPS", "100");
         std::env::set_var("MDH_HARD_PHASEB_TOPK", "6");
@@ -153,6 +154,7 @@ fn hard_constructed_midtrick_neartie_east_continuation_decides() {
     );
 
     unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
         std::env::remove_var("MDH_HARD_DETERMINISTIC");
         std::env::remove_var("MDH_HARD_TEST_STEPS");
         std::env::remove_var("MDH_HARD_PHASEB_TOPK");

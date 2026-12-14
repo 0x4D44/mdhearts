@@ -7,9 +7,7 @@ use hearts_core::model::card::Card;
 use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::round::{PlayOutcome, RoundState};
 use hearts_core::model::suit::Suit;
-use once_cell::sync::Lazy;
-use std::cell::Cell;
-use std::sync::Mutex;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use web_time::Instant;
 
@@ -673,12 +671,13 @@ impl PlayPlannerHard {
         ctx: &BotContext<'_>,
         limit: Option<&DecisionLimit<'_>>,
     ) -> Vec<(Card, i32)> {
+        if limit.is_some_and(|l| l.expired()) {
+            return Vec::new();
+        }
         if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
             record_pimc_stats(ctx, &res);
             let mut out = res.candidate_scores;
-            if let Ok(raw) = std::env::var("MDH_HARD_BRANCH_LIMIT")
-                && let Ok(cap) = raw.trim().parse::<usize>()
-            {
+            if let Some(cap) = pimc_branch_cap() {
                 out.truncate(cap);
             }
             return out;
@@ -700,7 +699,13 @@ impl PlayPlannerHard {
         let boost_factor = parse_env_i32("MDH_HARD_CONT_BOOST_FACTOR").unwrap_or(1);
         let snapshot = snapshot_scores(ctx.scores);
         let start = Instant::now();
-        let mut budget = Budget::new(cfg.time_cap_ms, deterministic, step_cap, None, None);
+        let mut budget = Budget::new(
+            cfg.time_cap_ms,
+            deterministic,
+            step_cap,
+            limit.and_then(|l| l.deadline),
+            limit.and_then(|l| l.cancel),
+        );
         let mut out = Vec::new();
         let (tier, leverage_score, limits) = effective_limits(ctx);
         let phaseb_topk = limits.phaseb_topk;
@@ -794,23 +799,13 @@ impl PlayPlannerHard {
     ) -> Vec<(Card, i32, i32, i32)> {
         if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, None) {
             record_pimc_stats(ctx, &res);
-            let branch_cap = std::env::var("MDH_HARD_BRANCH_LIMIT")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok());
+            let best_total = res.candidate_scores.first().map(|&(_, t)| t).unwrap_or(0);
             let mut out: Vec<(Card, i32, i32, i32)> = res
                 .candidate_scores
                 .iter()
-                .map(|&(card, total)| {
-                    let base = res
-                        .base_scores
-                        .iter()
-                        .find(|(c, _)| *c == card)
-                        .map(|(_, s)| *s)
-                        .unwrap_or(0);
-                    (card, base, total.saturating_sub(base), total)
-                })
+                .map(|&(card, total)| (card, best_total, total.saturating_sub(best_total), total))
                 .collect();
-            if let Some(cap) = branch_cap {
+            if let Some(cap) = pimc_branch_cap() {
                 out.truncate(cap);
             }
             return out;
@@ -910,31 +905,23 @@ impl PlayPlannerHard {
         ctx: &BotContext<'_>,
         limit: Option<&DecisionLimit<'_>>,
     ) -> Vec<(Card, i32, ContParts, i32)> {
+        if limit.is_some_and(|l| l.expired()) {
+            return Vec::new();
+        }
         if let Some(res) = Self::evaluate_with_deep_search(legal, ctx, limit) {
             record_pimc_stats(ctx, &res);
-            let moon_active = matches!(
-                ctx.tracker.moon_state(ctx.seat),
-                MoonState::Considering | MoonState::Committed
-            );
+            let best_total = res.candidate_scores.first().map(|&(_, t)| t).unwrap_or(0);
             let mut out = Vec::with_capacity(res.candidate_scores.len());
             for &(card, total) in &res.candidate_scores {
-                let base = res
-                    .base_scores
-                    .iter()
-                    .find(|(c, _)| *c == card)
-                    .map(|(_, s)| *s)
-                    .unwrap_or(0);
-                let delta = total.saturating_sub(base);
-                let mut parts = ContParts {
+                let delta = total.saturating_sub(best_total);
+                let parts = ContParts {
                     next_probe: delta,
                     ..ContParts::default()
                 };
-                if moon_active && weights().moon_relief_perpen > 0 {
-                    // Populate moon_relief telemetry when a moon attempt is active
-                    let relief = weights().moon_relief_perpen.max(1);
-                    parts.moon_relief = relief;
-                }
-                out.push((card, base, parts, total));
+                out.push((card, best_total, parts, total));
+            }
+            if let Some(cap) = pimc_branch_cap() {
+                out.truncate(cap);
             }
             return out;
         }
@@ -951,7 +938,13 @@ impl PlayPlannerHard {
         v.sort_by_key(|a| std::cmp::Reverse(a.1));
         let snapshot = snapshot_scores(ctx.scores);
         let start = Instant::now();
-        let mut budget = Budget::new(cfg.time_cap_ms, deterministic, step_cap, None, None);
+        let mut budget = Budget::new(
+            cfg.time_cap_ms,
+            deterministic,
+            step_cap,
+            limit.and_then(|l| l.deadline),
+            limit.and_then(|l| l.cancel),
+        );
         let mut out = Vec::new();
         let (_, _, limits) = effective_limits(ctx);
         let phaseb_topk = limits.phaseb_topk;
@@ -1644,7 +1637,7 @@ struct HardWeights {
     ctrl_handoff_pen: i32,
     cont_cap: i32,
     moon_relief_perpen: i32,
-    // Adaptive scaling (perÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Ëœmille per penalty; defaults 0):
+    // Adaptive scaling (per-mille per penalty; defaults 0):
     scale_feed_permil: i32,
     scale_self_permil: i32,
 }
@@ -1722,12 +1715,21 @@ pub struct Stats {
     pub controller_bias_delta: Option<i32>,
 }
 
-static LAST_STATS: Lazy<Mutex<Option<Stats>>> = Lazy::new(|| Mutex::new(None));
+fn pimc_branch_cap() -> Option<usize> {
+    std::env::var("MDH_HARD_BRANCH_LIMIT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|cap| cap.max(1))
+}
+
+thread_local! {
+    static LAST_STATS: RefCell<Option<Stats>> = const { RefCell::new(None) };
+}
 
 fn set_last_stats(s: Stats) {
-    if let Ok(mut slot) = LAST_STATS.lock() {
-        *slot = Some(s);
-    }
+    LAST_STATS.with(|slot| {
+        *slot.borrow_mut() = Some(s);
+    });
 }
 
 fn record_pimc_stats(ctx: &BotContext<'_>, res: &super::search_deep::DeepSearchResult) {
@@ -1759,7 +1761,7 @@ fn record_pimc_stats(ctx: &BotContext<'_>, res: &super::search_deep::DeepSearchR
 
 #[allow(dead_code)]
 pub fn last_stats() -> Option<Stats> {
-    LAST_STATS.lock().ok().and_then(|g| g.clone())
+    LAST_STATS.with(|slot| slot.borrow().clone())
 }
 
 fn next_trick_probe(

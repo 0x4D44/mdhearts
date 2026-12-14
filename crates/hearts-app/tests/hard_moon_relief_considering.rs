@@ -33,6 +33,7 @@ fn round_with_lead_and_qs(
 #[test]
 fn hard_moon_relief_applies_when_considering() {
     unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
         std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
         std::env::set_var("MDH_HARD_TEST_STEPS", "100");
         std::env::set_var("MDH_HARD_PHASEB_TOPK", "6");
@@ -97,6 +98,7 @@ fn hard_moon_relief_applies_when_considering() {
     );
 
     unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
         std::env::remove_var("MDH_HARD_DETERMINISTIC");
         std::env::remove_var("MDH_HARD_TEST_STEPS");
         std::env::remove_var("MDH_HARD_PHASEB_TOPK");

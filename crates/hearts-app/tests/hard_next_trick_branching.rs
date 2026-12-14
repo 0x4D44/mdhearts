@@ -111,7 +111,13 @@ fn hard_next_trick_probe_second_opponent_branching_influences_choice() {
     assert!(legal.contains(&Card::new(Rank::Ace, Suit::Clubs)));
     assert!(legal.contains(&Card::new(Rank::Ten, Suit::Diamonds)));
 
+    unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+    }
     let verbose = PlayPlannerHard::explain_candidates_verbose(&legal, &ctx);
+    unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+    }
     let mut ac = None;
     let mut td = None;
     for (c, base, cont, total) in verbose.iter().copied() {

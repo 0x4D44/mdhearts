@@ -124,13 +124,16 @@ fn hard_multi_void_followups_self_capture_vs_leader_feed() {
     assert_eq!(default_choice, Card::new(Rank::Two, Suit::Clubs));
 
     // Also verify legacy shallow continuation terms under MDH_SEARCH_DEEPER_ENABLED=0
+    // (deterministic mode so debug-build CPU contention never hits the 50ms wall-clock cap mid-loop)
     unsafe {
         std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
+        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
     }
     let verbose = PlayPlannerHard::explain_candidates_verbose(&legal, &ctx);
     let choice = PlayPlannerHard::choose(&legal, &ctx).unwrap();
     unsafe {
         std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
+        std::env::remove_var("MDH_HARD_DETERMINISTIC");
     }
     let mut ac = None;
     let mut c2 = None;

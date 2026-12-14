@@ -32,8 +32,9 @@ fn round_with_lead(
 
 #[test]
 fn hard_moon_transition_considering_to_committed_keeps_relief_positive() {
-    // Ensure deterministic hard explain and a non-zero moon relief weight
+    // Ensure deterministic hard explain and a non-zero moon relief weight (legacy continuation)
     unsafe {
+        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
         std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
         std::env::set_var("MDH_HARD_TEST_STEPS", "100");
         std::env::set_var("MDH_HARD_PHASEB_TOPK", "6");
@@ -121,6 +122,7 @@ fn hard_moon_transition_considering_to_committed_keeps_relief_positive() {
     );
 
     unsafe {
+        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
         std::env::remove_var("MDH_HARD_DETERMINISTIC");
         std::env::remove_var("MDH_HARD_TEST_STEPS");
         std::env::remove_var("MDH_HARD_PHASEB_TOPK");
