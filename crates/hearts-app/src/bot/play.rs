@@ -1,51 +1,16 @@
 use super::{
-    BotContext, BotStyle, DecisionLimit, MoonState, card_sort_key, count_cards_in_suit,
-    detect_moon_pressure, determine_style, snapshot_scores,
+    BotContext, BotStyle, DecisionLimit, ScoreSnapshot, card_sort_key, determine_style,
+    opponent_moon_threat, snapshot_scores,
 };
 use crate::debug::debug_enabled;
 use hearts_core::model::card::Card;
 use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::rank::Rank;
-use hearts_core::model::round::{PlayOutcome, RoundState};
 use hearts_core::model::suit::Suit;
-use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-fn test_trace_followup_enabled() -> bool {
-    std::env::var("MDH_TEST_TRACE_FOLLOWUP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(false)
-}
-
-// Feature flags to allow working on main behind runtime toggles.
-fn hard_stage1_enabled() -> bool {
-    let v1 = std::env::var("MDH_FEATURE_HARD_STAGE1").unwrap_or_default();
-    let v12 = std::env::var("MDH_FEATURE_HARD_STAGE12").unwrap_or_default();
-    let v = if !v1.is_empty() { v1 } else { v12 };
-    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
-}
-
-fn hard_stage2_enabled() -> bool {
-    // Stage 2 is now enabled by default - only disable if explicitly set to 0/false/off
-    let v2 = std::env::var("MDH_FEATURE_HARD_STAGE2").unwrap_or_default();
-    let v12 = std::env::var("MDH_FEATURE_HARD_STAGE12").unwrap_or_default();
-    let v = if !v2.is_empty() { v2 } else { v12 };
-    // Return true unless explicitly disabled
-    if v.is_empty() {
-        return true; // Default enabled
-    }
-    let v_lower = v.trim().to_ascii_lowercase();
-    !matches!(v_lower.as_str(), "0" | "false" | "off")
-}
-
-thread_local! {
-    static HARD_NUDGE_HITS: Cell<usize> = const { Cell::new(0) };
-    static HARD_NUDGE_TRACE: RefCell<BTreeMap<&'static str, usize>> =
-        const { RefCell::new(BTreeMap::new()) };
-}
-
+/// Legacy telemetry struct kept for compatibility with `search.rs` and `telemetry.rs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MixHintBiasStats {
     pub snnh_feed_bonus_hits: u32,
@@ -54,165 +19,17 @@ pub struct MixHintBiasStats {
     pub shsh_capture_guard_hits: u32,
 }
 
-impl MixHintBiasStats {
-    fn is_empty(&self) -> bool {
-        self.snnh_feed_bonus_hits == 0
-            && self.snnh_capture_guard_hits == 0
-            && self.shsh_feed_bonus_hits == 0
-            && self.shsh_capture_guard_hits == 0
-    }
-}
-
-#[derive(Clone, Copy)]
-enum MixHintBiasCounter {
-    SnnhFeed,
-    SnnhCapture,
-    ShshFeed,
-    ShshCapture,
-}
-
-thread_local! {
-    static MIX_HINT_BIAS: RefCell<MixHintBiasStats> = RefCell::new(MixHintBiasStats::default());
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MixTag {
-    Snnh,
-    Shsh,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct MixSeatHint {
-    mix: MixTag,
-    seat: Option<PlayerPosition>,
-}
-
-fn mix_hint_for_play() -> Option<MixSeatHint> {
-    fn parse_seat(label: &str) -> Option<PlayerPosition> {
-        match label {
-            "north" | "n" => Some(PlayerPosition::North),
-            "east" | "e" => Some(PlayerPosition::East),
-            "south" | "s" => Some(PlayerPosition::South),
-            "west" | "w" => Some(PlayerPosition::West),
-            _ => None,
-        }
-    }
-    fn parse_mix(label: &str) -> Option<MixTag> {
-        match label {
-            "snnh" => Some(MixTag::Snnh),
-            "shsh" => Some(MixTag::Shsh),
-            _ => None,
-        }
-    }
-    let raw = std::env::var("MDH_SEARCH_MIX_HINT").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.splitn(2, ':');
-    let mix_part = parts.next()?.trim().to_ascii_lowercase();
-    let seat_part = parts
-        .next()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let mix = parse_mix(&mix_part)?;
-    let seat = seat_part
-        .as_deref()
-        .and_then(|label| parse_seat(label.trim()));
-    Some(MixSeatHint { mix, seat })
-}
-
-pub(crate) fn reset_hard_nudge_hits() {
-    HARD_NUDGE_HITS.with(|cell| cell.set(0));
-}
-
-pub(crate) fn record_hard_nudge_hit() {
-    HARD_NUDGE_HITS.with(|cell| cell.set(cell.get().saturating_add(1)));
-}
-
 pub(crate) fn take_hard_nudge_hits() -> usize {
-    HARD_NUDGE_HITS.with(|cell| {
-        let value = cell.get();
-        cell.set(0);
-        value
-    })
-}
-
-fn nudge_trace_enabled() -> bool {
-    std::env::var("MDH_HARD_PLANNER_NUDGE_TRACE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(false)
-}
-
-pub(crate) fn reset_mix_hint_bias_stats() {
-    MIX_HINT_BIAS.with(|cell| *cell.borrow_mut() = MixHintBiasStats::default());
-}
-
-fn record_mix_hint_bias(counter: MixHintBiasCounter) {
-    MIX_HINT_BIAS.with(|cell| {
-        let mut stats = cell.borrow_mut();
-        match counter {
-            MixHintBiasCounter::SnnhFeed => {
-                stats.snnh_feed_bonus_hits = stats.snnh_feed_bonus_hits.saturating_add(1);
-            }
-            MixHintBiasCounter::SnnhCapture => {
-                stats.snnh_capture_guard_hits = stats.snnh_capture_guard_hits.saturating_add(1);
-            }
-            MixHintBiasCounter::ShshFeed => {
-                stats.shsh_feed_bonus_hits = stats.shsh_feed_bonus_hits.saturating_add(1);
-            }
-            MixHintBiasCounter::ShshCapture => {
-                stats.shsh_capture_guard_hits = stats.shsh_capture_guard_hits.saturating_add(1);
-            }
-        }
-    });
+    0
 }
 
 pub(crate) fn take_mix_hint_bias_stats() -> Option<MixHintBiasStats> {
-    MIX_HINT_BIAS.with(|cell| {
-        let mut stats = cell.borrow_mut();
-        if stats.is_empty() {
-            return None;
-        }
-        let snapshot = *stats;
-        *stats = MixHintBiasStats::default();
-        Some(snapshot)
-    })
-}
-
-pub(crate) fn reset_hard_nudge_trace() {
-    if !nudge_trace_enabled() {
-        return;
-    }
-    HARD_NUDGE_TRACE.with(|cell| cell.borrow_mut().clear());
-}
-
-fn record_hard_nudge_guard(reason: &'static str) {
-    if !nudge_trace_enabled() {
-        return;
-    }
-    HARD_NUDGE_TRACE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        *map.entry(reason).or_insert(0) += 1;
-    });
+    None
 }
 
 #[allow(dead_code)]
 pub(crate) fn take_hard_nudge_trace_summary() -> Option<Vec<(String, usize)>> {
-    if !nudge_trace_enabled() {
-        return None;
-    }
-    HARD_NUDGE_TRACE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.is_empty() {
-            return None;
-        }
-        let mut out: Vec<(String, usize)> =
-            map.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        map.clear();
-        Some(out)
-    })
+    None
 }
 
 pub struct PlayPlanner;
@@ -230,21 +47,14 @@ impl PlayPlanner {
         if legal.is_empty() {
             return None;
         }
-
         if let Some(limit) = limit
             && limit.expired()
         {
             return None;
         }
 
-        reset_hard_nudge_hits();
-        reset_hard_nudge_trace();
-        reset_mix_hint_bias_stats();
-
         let style = determine_style(ctx);
-        let limit_ms = limit.and_then(|lim| lim.remaining_millis());
-        let snapshot = snapshot_scores(ctx.scores);
-        let lead_suit = ctx.round.current_trick().lead_suit();
+        let info = PublicTrickInfo::build(ctx);
         let mut best: Option<(Card, i32)> = None;
 
         for &card in legal {
@@ -253,127 +63,7 @@ impl PlayPlanner {
             {
                 break;
             }
-            let (winner, penalties) = simulate_trick(card, ctx, style, snapshot.max_player);
-            let will_capture = winner == ctx.seat;
-            let mut score = base_score(
-                ctx,
-                card,
-                winner,
-                will_capture,
-                penalties,
-                lead_suit,
-                style,
-                &snapshot,
-                limit_ms,
-            );
-            let mut dbg = DebugParts::maybe_new(card, style, lead_suit, score);
-
-            // Void creation bonus.
-            let suit_remaining = count_cards_in_suit(ctx.hand(), card.suit);
-            if suit_remaining <= 1 {
-                let bonus = weights().void_creation_bonus;
-                score += bonus;
-                dbg.add("void_creation", bonus);
-            }
-
-            // Prefer dumping high cards when following suit.
-            if let Some(lead) = lead_suit {
-                if card.suit == lead {
-                    let d = -((card.rank.value() as i32) * weights().follow_high_rank_multiplier);
-                    score += d;
-                    dbg.add("follow_high_rank_penalty", d);
-                } else {
-                    let d = card.penalty_value() as i32 * weights().off_suit_dump_bonus;
-                    score += d;
-                    dbg.add("off_suit_dump_bonus", d);
-                }
-            } else {
-                // We are leading.
-                let d = -((card.rank.value() as i32) * weights().lead_rank_bias_multiplier);
-                score += d;
-                dbg.add("lead_rank_bias", d);
-                if card.suit == Suit::Hearts
-                    && !ctx.round.hearts_broken()
-                    && style != BotStyle::HuntLeader
-                {
-                    let penalty = -weights().lead_unbroken_hearts_penalty;
-                    score += penalty;
-                    dbg.add("lead_unbroken_hearts_penalty", penalty);
-                }
-                // Early-round caution: even if hearts are broken, avoid leading hearts too early in Cautious style
-                if style == BotStyle::Cautious
-                    && card.suit == Suit::Hearts
-                    && ctx.round.hearts_broken()
-                    && ctx.cards_played() < 16
-                {
-                    let p = -weights().early_hearts_lead_caution;
-                    score += p;
-                    dbg.add("early_round_lead_hearts_caution", p);
-                }
-                if style == BotStyle::HuntLeader && card.penalty_value() > 0 {
-                    let d = weights().hunt_leader_lead_base
-                        + (card.penalty_value() as i32 * weights().hunt_leader_lead_perpen);
-                    score += d;
-                    dbg.add("hunt_leader_lead_dump", d);
-                }
-                if style == BotStyle::AggressiveMoon && card.suit == Suit::Hearts {
-                    let bonus = weights().moon_lead_hearts_bonus;
-                    score += bonus;
-                    dbg.add("moon_lead_hearts_bonus", bonus);
-                }
-            }
-
-            // Late-round urgency to shed penalties if we are at risk.
-            if snapshot.max_player == ctx.seat && snapshot.max_score >= 90 {
-                if will_capture {
-                    let d = -(penalties as i32 * 1200);
-                    score += d;
-                    dbg.add("near100_self_capture_penalty", d);
-                } else {
-                    let d = penalties as i32 * 300;
-                    score += d;
-                    dbg.add("near100_shed_bonus", d);
-                }
-            }
-
-            if matches!(ctx.difficulty, super::BotDifficulty::FutureHard) && penalties > 0 {
-                let round_totals = ctx.round.penalty_totals();
-                let mut projected = [0i32; 4];
-                for seat in PlayerPosition::LOOP.iter().copied() {
-                    projected[seat.index()] = round_totals[seat.index()] as i32;
-                }
-                projected[winner.index()] =
-                    projected[winner.index()].saturating_add(penalties as i32);
-                if will_capture {
-                    let projected_self = projected[ctx.seat.index()];
-                    let mut best_other = i32::MIN;
-                    for seat in PlayerPosition::LOOP.iter().copied() {
-                        if seat == ctx.seat {
-                            continue;
-                        }
-                        best_other = best_other.max(projected[seat.index()]);
-                    }
-                    if projected_self > best_other {
-                        let projected_gap = projected_self - best_other;
-                        let d = -((penalties as i32) * 600 + projected_gap * 120);
-                        score += d;
-                        dbg.add("round_leader_self_capture_penalty", d);
-                    }
-                }
-            }
-
-            // Tracker-based pacing: fewer unseen cards => accelerate shedding points.
-            let cards_played = ctx.cards_played() as i32;
-            let d = cards_played * weights().cards_played_bias;
-            score += d;
-            dbg.add("cards_played_bias", d);
-            if ctx.tracker.is_unseen(card) {
-                score += 20;
-                dbg.add("unseen_card_bonus", 20);
-            }
-
-            dbg.finish(score);
-
+            let score = score_candidate(card, ctx, style, &info);
             match best {
                 None => best = Some((card, score)),
                 Some((best_card, best_score)) => {
@@ -397,70 +87,18 @@ impl PlayPlanner {
     pub fn explain_candidates_with_limit(
         legal: &[Card],
         ctx: &BotContext<'_>,
-        limit_ms: Option<u32>,
+        _limit_ms: Option<u32>,
     ) -> Vec<(Card, i32)> {
         if legal.is_empty() {
             return Vec::new();
         }
-        reset_mix_hint_bias_stats();
         let style = determine_style(ctx);
-        let snapshot = snapshot_scores(ctx.scores);
-        let lead_suit = ctx.round.current_trick().lead_suit();
-        let mut out: Vec<(Card, i32)> = Vec::new();
-        for &card in legal {
-            let (winner, penalties) = simulate_trick(card, ctx, style, snapshot.max_player);
-            let will_capture = winner == ctx.seat;
-            let mut score = base_score(
-                ctx,
-                card,
-                winner,
-                will_capture,
-                penalties,
-                lead_suit,
-                style,
-                &snapshot,
-                limit_ms,
-            );
-            let suit_remaining = count_cards_in_suit(ctx.hand(), card.suit);
-            if suit_remaining <= 1 {
-                score += weights().void_creation_bonus;
-            }
-            if let Some(lead) = lead_suit {
-                if card.suit == lead {
-                    score -= (card.rank.value() as i32) * weights().follow_high_rank_multiplier;
-                } else {
-                    score += card.penalty_value() as i32 * weights().off_suit_dump_bonus;
-                }
-            } else {
-                score -= (card.rank.value() as i32) * weights().lead_rank_bias_multiplier;
-                if card.suit == Suit::Hearts
-                    && !ctx.round.hearts_broken()
-                    && style != BotStyle::HuntLeader
-                {
-                    score -= weights().lead_unbroken_hearts_penalty;
-                }
-                if style == BotStyle::HuntLeader && card.penalty_value() > 0 {
-                    score += weights().hunt_leader_lead_base
-                        + (card.penalty_value() as i32 * weights().hunt_leader_lead_perpen);
-                }
-                if style == BotStyle::AggressiveMoon && card.suit == Suit::Hearts {
-                    score += weights().moon_lead_hearts_bonus;
-                }
-            }
-            if snapshot.max_player == ctx.seat && snapshot.max_score >= 90 {
-                if will_capture {
-                    score -= penalties as i32 * 1_200;
-                } else {
-                    score += penalties as i32 * 300;
-                }
-            }
-            let cards_played = ctx.cards_played() as i32;
-            score += cards_played * weights().cards_played_bias;
-            if ctx.tracker.is_unseen(card) {
-                score += 20;
-            }
-            out.push((card, score));
-        }
+        let info = PublicTrickInfo::build(ctx);
+        let mut out: Vec<(Card, i32)> = legal
+            .iter()
+            .copied()
+            .map(|card| (card, score_candidate(card, ctx, style, &info)))
+            .collect();
         out.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| card_sort_key(a.0).cmp(&card_sort_key(b.0)))
@@ -469,722 +107,856 @@ impl PlayPlanner {
     }
 }
 
-struct DebugParts {
-    on: bool,
-    msg: String,
-}
-
-impl DebugParts {
-    fn maybe_new(card: Card, style: BotStyle, lead: Option<Suit>, base: i32) -> Self {
-        if debug_enabled() {
-            let s = format!(
-                "mdhearts: cand {} {:?} lead={:?} base={} parts:",
-                card, style, lead, base
-            );
-            Self { on: true, msg: s }
-        } else {
-            Self {
-                on: false,
-                msg: String::new(),
-            }
-        }
-    }
-    fn add(&mut self, name: &str, delta: i32) {
-        if self.on {
-            use std::fmt::Write as _;
-            let _ = write!(&mut self.msg, " {}={}", name, delta);
-        }
-    }
-    fn finish(self, total: i32) {
-        if self.on {
-            eprintln!("{} total={}", self.msg, total);
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn score_candidate_for_tests(card: Card, ctx: &BotContext<'_>, style: BotStyle) -> i32 {
-    let snapshot = snapshot_scores(ctx.scores);
-    let lead_suit = ctx.round.current_trick().lead_suit();
-    let (winner, penalties) = simulate_trick(card, ctx, style, snapshot.max_player);
-    let will_capture = winner == ctx.seat;
-    let mut score = base_score(
-        ctx,
-        card,
-        winner,
-        will_capture,
-        penalties,
-        lead_suit,
-        style,
-        &snapshot,
-        None,
-    );
-
-    let suit_remaining = count_cards_in_suit(ctx.hand(), card.suit);
-    if suit_remaining <= 1 {
-        score += weights().void_creation_bonus;
-    }
-
-    if let Some(lead) = lead_suit {
-        if card.suit == lead {
-            score -= (card.rank.value() as i32) * weights().follow_high_rank_multiplier;
-        } else {
-            score += card.penalty_value() as i32 * weights().off_suit_dump_bonus;
-        }
-    } else {
-        score -= (card.rank.value() as i32) * weights().lead_rank_bias_multiplier;
-        if card.suit == Suit::Hearts && !ctx.round.hearts_broken() && style != BotStyle::HuntLeader
-        {
-            score -= weights().lead_unbroken_hearts_penalty;
-        }
-        if style == BotStyle::HuntLeader && card.penalty_value() > 0 {
-            score += weights().hunt_leader_lead_base
-                + (card.penalty_value() as i32 * weights().hunt_leader_lead_perpen);
-        }
-        if style == BotStyle::AggressiveMoon && card.suit == Suit::Hearts {
-            score += weights().moon_lead_hearts_bonus;
-        }
-    }
-
-    if snapshot.max_player == ctx.seat && snapshot.max_score >= 90 {
-        if will_capture {
-            score -= penalties as i32 * 1_200;
-        } else {
-            score += penalties as i32 * 300;
-        }
-    }
-
-    let cards_played = ctx.cards_played() as i32;
-    score += cards_played * 8;
-    if ctx.tracker.is_unseen(card) {
-        score += 20;
-    }
-
-    score
+    let info = PublicTrickInfo::build(ctx);
+    score_candidate(card, ctx, style, &info)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HardPlannerNudgeConfig {
-    per_penalty: i32,
-    max_base_for_nudge: i32,
-    near_100_guard: u32,
-    min_gap: u32,
-    self_guard_gap: u32,
-    round_leader_cap: u32,
-}
-
-fn hard_planner_nudge_config() -> HardPlannerNudgeConfig {
-    let per_penalty = parse_env_i32("MDH_HARD_PLANNER_LEADER_FEED_NUDGE").unwrap_or(12);
-    let max_base_for_nudge = parse_env_i32("MDH_HARD_PLANNER_MAX_BASE_FOR_NUDGE").unwrap_or(220);
-    let near_100_guard = parse_env_i32("MDH_HARD_PLANNER_NUDGE_NEAR100")
-        .unwrap_or(90)
-        .clamp(0, 100) as u32;
-    let min_gap = parse_env_i32("MDH_HARD_PLANNER_NUDGE_GAP_MIN")
-        .unwrap_or(4)
-        .max(0) as u32;
-    let self_guard_gap = parse_env_i32("MDH_HARD_PLANNER_NUDGE_SELF_GAP")
-        .unwrap_or(6)
-        .max(0) as u32;
-    let round_leader_cap = parse_env_i32("MDH_HARD_PLANNER_NUDGE_ROUND_CAP")
-        .unwrap_or(6)
-        .max(0) as u32;
-    HardPlannerNudgeConfig {
-        per_penalty,
-        max_base_for_nudge,
-        near_100_guard,
-        min_gap,
-        self_guard_gap,
-        round_leader_cap,
+#[inline]
+fn suit_index(suit: Suit) -> usize {
+    match suit {
+        Suit::Clubs => 0,
+        Suit::Diamonds => 1,
+        Suit::Hearts => 2,
+        Suit::Spades => 3,
     }
 }
 
-fn stage2_round_gap_cap() -> u32 {
-    if !hard_stage2_enabled() {
-        return 0;
-    }
-    parse_env_i32("MDH_STAGE2_ROUND_GAP_CAP")
-        .unwrap_or(6)
-        .max(0) as u32
-}
-
-fn stage2_avoid_dump_gap() -> u32 {
-    if !hard_stage2_enabled() {
-        // Use a huge value to effectively disable the avoidance logic when Stage 2 is off.
-        return u32::MAX;
-    }
-    parse_env_i32("MDH_STAGE2_AVOID_DUMP_GAP")
-        .unwrap_or(3)
-        .max(0) as u32
-}
-
+#[inline]
 fn queen_of_spades() -> Card {
     Card::new(Rank::Queen, Suit::Spades)
 }
 
-fn trick_contains_qs(trick: &hearts_core::model::trick::Trick) -> bool {
-    let target = queen_of_spades();
-    trick.plays().iter().any(|p| p.card == target)
+/// Strictly public game state + our own hand + our own pass memory.
+/// NEVER inspects `ctx.round.hand(other)` for any opponent.
+struct PublicTrickInfo {
+    snapshot: ScoreSnapshot,
+    moon_threat: Option<PlayerPosition>,
+    lead_suit: Option<Suit>,
+    table_penalties: u8,
+    prov_winner: Option<PlayerPosition>,
+    prov_rank: u8,
+    seats_after: [PlayerPosition; 3],
+    after_count: usize,
+    unseen_by_suit: [usize; 4],
+    unseen_mask_by_suit: [u16; 4],
+    qs_unseen_outside_hand: bool,
+    qs_known_holder: Option<PlayerPosition>,
+    unseen_hearts_outside_hand: usize,
+    my_suit_counts: [usize; 4],
+    my_spade_guards: usize,
+    my_has_qs: bool,
+    my_has_as: bool,
+    my_has_ks: bool,
+    my_max_heart_rank: u8,
+    my_min_rank_by_suit: [u8; 4],
+    my_max_rank_by_suit: [u8; 4],
+    my_low_card_count: usize,
+    cards_left: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn base_score(
-    ctx: &BotContext<'_>,
-    card: Card,
-    winner: PlayerPosition,
-    will_capture: bool,
-    penalties: u8,
-    lead_suit: Option<Suit>,
-    style: BotStyle,
-    snapshot: &super::ScoreSnapshot,
-    limit_ms: Option<u32>,
+impl PublicTrickInfo {
+    fn build(ctx: &BotContext<'_>) -> Self {
+        let snapshot = snapshot_scores(ctx.scores);
+        let moon_threat = opponent_moon_threat(ctx);
+        let trick = ctx.round.current_trick();
+        let lead_suit = trick.lead_suit();
+        let plays = trick.plays();
+
+        let table_penalties: u8 = plays.iter().map(|p| p.card.penalty_value()).sum();
+        let (prov_winner, prov_rank) = if let Some(lead) = lead_suit {
+            plays
+                .iter()
+                .filter(|p| p.card.suit == lead)
+                .max_by_key(|p| p.card.rank.value())
+                .map(|p| (Some(p.position), p.card.rank.value()))
+                .unwrap_or((None, 0))
+        } else {
+            (None, 0)
+        };
+
+        let after_count = 3usize.saturating_sub(plays.len());
+        let mut seats_after = [ctx.seat; 3];
+        let mut cur = ctx.seat.next();
+        for slot in seats_after.iter_mut().take(after_count) {
+            *slot = cur;
+            cur = cur.next();
+        }
+
+        let hand = ctx.hand();
+        let mut my_suit_counts = [0usize; 4];
+        let mut my_spade_guards = 0usize;
+        let mut my_has_qs = false;
+        let mut my_has_as = false;
+        let mut my_has_ks = false;
+        let mut my_max_heart_rank = 0u8;
+        let mut my_min_rank_by_suit = [u8::MAX; 4];
+        let mut my_max_rank_by_suit = [0u8; 4];
+        let mut my_low_card_count = 0usize;
+
+        for &card in hand.iter() {
+            let s_idx = suit_index(card.suit);
+            let r = card.rank.value();
+            my_suit_counts[s_idx] += 1;
+            my_min_rank_by_suit[s_idx] = my_min_rank_by_suit[s_idx].min(r);
+            my_max_rank_by_suit[s_idx] = my_max_rank_by_suit[s_idx].max(r);
+            if card.rank <= Rank::Five {
+                my_low_card_count += 1;
+            }
+            if card.suit == Suit::Spades {
+                match card.rank {
+                    Rank::Queen => my_has_qs = true,
+                    Rank::Ace => my_has_as = true,
+                    Rank::King => my_has_ks = true,
+                    _ => my_spade_guards += 1,
+                }
+            } else if card.suit == Suit::Hearts {
+                my_max_heart_rank = my_max_heart_rank.max(r);
+            }
+        }
+
+        let mut unseen_by_suit = [0usize; 4];
+        let mut unseen_mask_by_suit = [0u16; 4];
+        for suit in Suit::ALL {
+            let s_idx = suit_index(suit);
+            for rank in Rank::ORDERED {
+                let card = Card::new(rank, suit);
+                if ctx.tracker.is_unseen(card) && !hand.contains(card) {
+                    unseen_by_suit[s_idx] += 1;
+                    unseen_mask_by_suit[s_idx] |= 1u16 << rank.value();
+                }
+            }
+        }
+
+        let qs = queen_of_spades();
+        let qs_unseen_outside_hand = ctx.tracker.is_unseen(qs) && !my_has_qs;
+        let qs_known_holder = if qs_unseen_outside_hand {
+            ctx.tracker.known_holder(ctx.seat, qs)
+        } else {
+            None
+        };
+        let unseen_hearts_outside_hand = unseen_by_suit[suit_index(Suit::Hearts)];
+
+        Self {
+            snapshot,
+            moon_threat,
+            lead_suit,
+            table_penalties,
+            prov_winner,
+            prov_rank,
+            seats_after,
+            after_count,
+            unseen_by_suit,
+            unseen_mask_by_suit,
+            qs_unseen_outside_hand,
+            qs_known_holder,
+            unseen_hearts_outside_hand,
+            my_suit_counts,
+            my_spade_guards,
+            my_has_qs,
+            my_has_as,
+            my_has_ks,
+            my_max_heart_rank,
+            my_min_rank_by_suit,
+            my_max_rank_by_suit,
+            my_low_card_count,
+            cards_left: hand.len(),
+        }
+    }
+
+    #[inline]
+    fn higher_unseen(&self, suit: Suit, rank_val: u8) -> usize {
+        let mask = self.unseen_mask_by_suit[suit_index(suit)];
+        let high_mask = !((1u16 << (rank_val + 1)) - 1);
+        (mask & high_mask).count_ones() as usize
+    }
+
+    #[inline]
+    fn void_after_us(&self, ctx: &BotContext<'_>, suit: Suit) -> usize {
+        self.seats_after[..self.after_count]
+            .iter()
+            .filter(|&&s| ctx.tracker.is_void(s, suit))
+            .count()
+    }
+
+    #[inline]
+    fn non_void_opponents_total(&self, ctx: &BotContext<'_>, suit: Suit) -> usize {
+        PlayerPosition::LOOP
+            .iter()
+            .filter(|&&s| s != ctx.seat && !ctx.tracker.is_void(s, suit))
+            .count()
+    }
+
+    #[inline]
+    fn void_opponents_total(&self, ctx: &BotContext<'_>, suit: Suit) -> usize {
+        3usize.saturating_sub(self.non_void_opponents_total(ctx, suit))
+    }
+
+    #[inline]
+    fn is_seat_after_us(&self, seat: PlayerPosition) -> bool {
+        self.seats_after[..self.after_count].contains(&seat)
+    }
+}
+
+/// Probability (0..=100) that a card of `suit` with `higher_unseen` higher opponent cards
+/// will remain the highest card after `non_void_after` non-void opponents play.
+fn prob_win_trick(
+    higher_unseen: usize,
+    unseen_in_suit: usize,
+    non_void_after: usize,
+    total_non_void_opponents: usize,
 ) -> i32 {
-    let penalties_i32 = penalties as i32;
-    let mut score: i32 = 0;
-    // Current trick penalties already on table before our play
-    let penalties_on_table_now: i32 = ctx
-        .round
-        .current_trick()
-        .plays()
-        .iter()
-        .map(|p| p.card.penalty_value() as i32)
-        .sum();
-    let limit_ms = limit_ms.unwrap_or(0);
-    let mix_hint = mix_hint_for_play();
-
-    if will_capture {
-        score -= weights().base_capture_penalty;
-        score -= penalties_i32 * weights().base_capture_perpen;
-    } else {
-        score += weights().base_shed_bonus;
-        score += penalties_i32 * weights().base_shed_perpen;
+    if higher_unseen == 0 || non_void_after == 0 {
+        return 100;
     }
-
-    if penalties == 0 && will_capture {
-        // Winning a clean trick is still mildly negative to keep low profile.
-        score -= (card.rank.value() as i32) * weights().clean_trick_rank_multiplier;
+    if unseen_in_suit == 0 || higher_unseen >= unseen_in_suit {
+        return 8;
     }
+    let avg_len = (unseen_in_suit as f64 / total_non_void_opponents.max(1) as f64).clamp(1.0, 5.0);
+    let frac_lower = (unseen_in_suit - higher_unseen) as f64 / unseen_in_suit as f64;
+    let p = frac_lower.powf(avg_len * non_void_after as f64);
+    (p.clamp(0.05, 0.98) * 100.0).round() as i32
+}
 
-    if let Some(lead) = lead_suit
-        && card.suit != lead
-        && !ctx.round.current_trick().plays().is_empty()
-    {
-        score += weights().off_suit_play_bonus;
+/// Value of feeding `points` penalty points to an opponent `winner != ctx.seat`.
+fn feed_value(
+    winner: PlayerPosition,
+    points: i32,
+    ctx: &BotContext<'_>,
+    style: BotStyle,
+    info: &PublicTrickInfo,
+) -> i32 {
+    if points <= 0 {
+        return 0;
     }
-
-    match style {
-        BotStyle::AggressiveMoon => {
-            if will_capture {
-                score +=
-                    weights().moon_capture_bonus + penalties_i32 * weights().moon_capture_perpen;
-            } else {
-                score -= penalties_i32 * weights().moon_shed_perpen;
-            }
+    if style == BotStyle::AggressiveMoon {
+        // Any penalty going to an opponent immediately kills our moon run!
+        return -(points * 4_500 + 8_000);
+    }
+    if let Some(shooter) = info.moon_threat {
+        if winner == shooter {
+            return -(points * 4_000 + 6_000);
         }
-        BotStyle::HuntLeader => {
-            if !will_capture && penalties > 0 && winner == snapshot.max_player {
-                score += penalties_i32 * weights().hunt_feed_perpen;
-            }
-            if will_capture {
-                score -= 1_000;
-            }
+        // Giving even 1 penalty point to someone other than the shooter breaks the moon!
+        return points * 1_500 + 8_000;
+    }
+
+    let w = weights();
+    let mut val = points * w.base_shed_perpen.max(800);
+
+    if style == BotStyle::HuntLeader {
+        // We are in 1st place and max_player is near 100: push max_player over 100 to win!
+        if winner == info.snapshot.max_player {
+            val += points * w.hunt_feed_perpen.max(1_000);
         }
-        BotStyle::Cautious => {}
-    }
-
-    let leader_gap = snapshot
-        .max_score
-        .saturating_sub(ctx.scores.score(ctx.seat));
-    let moon_state = ctx.tracker.moon_state(ctx.seat);
-    let under_moon_pressure = matches!(moon_state, MoonState::Considering | MoonState::Committed);
-    let gap_units = (leader_gap.min(30) / 10) as i32; // 0..=3
-    let leader_feed_per = weights().leader_feed_base + gap_units * weights().leader_feed_gap_per10;
-    // Planner-level leader targeting: small positive even before near-100 scenarios.
-    if snapshot.max_player != ctx.seat
-        && !will_capture
-        && penalties > 0
-        && ctx.scores.score(winner) == snapshot.max_score
-        && snapshot.leader_gap > 0
-    {
-        score += penalties_i32 * leader_feed_per;
-    }
-
-    if under_moon_pressure && will_capture && penalties > 0 {
-        score -= penalties_i32 * 90;
-    }
-
-    if matches!(
-        ctx.seat,
-        PlayerPosition::East | PlayerPosition::South | PlayerPosition::West
-    ) {
-        let leader_gap = snapshot
+    } else if info.snapshot.has_strict_leader && info.snapshot.min_player != ctx.seat {
+        // Target the ACTUAL match leader (`min_player`, lowest score)!
+        let my_score = ctx.scores.score(ctx.seat);
+        let gap_units = (my_score.saturating_sub(info.snapshot.min_score).min(40) / 10) as i32;
+        if winner == info.snapshot.min_player {
+            val += points * (450 + gap_units * 150);
+        } else if info
+            .snapshot
             .max_score
-            .saturating_sub(ctx.scores.score(ctx.seat))
-            .min(60) as i32;
-        if !will_capture && penalties > 0 {
-            let leader_weight = if winner == snapshot.max_player {
-                260
-            } else {
-                110
-            };
-            let pursuit = leader_gap.max(1) * 45;
-            score += penalties_i32 * (leader_weight + pursuit);
-        }
-        if will_capture && penalties > 0 {
-            let lead_margin = ctx
-                .scores
-                .score(ctx.seat)
-                .saturating_sub(snapshot.min_score)
-                .min(60) as i32;
-            let malus = 250 + lead_margin * 25;
-            score -= penalties_i32 * malus;
-        }
-    }
-
-    if let Some(hint) = mix_hint {
-        let target_seat = hint.seat.unwrap_or(ctx.seat);
-        let mid_limit = limit_ms >= 12_000;
-        let high_limit = limit_ms >= 15_000;
-        let ultra_limit = limit_ms >= 18_000;
-        match hint.mix {
-            MixTag::Snnh => {
-                if matches!(target_seat, PlayerPosition::North | PlayerPosition::East) && mid_limit
-                {
-                    if !will_capture && penalties > 0 {
-                        let leader_bonus = if winner == snapshot.max_player {
-                            250
-                        } else {
-                            60
-                        };
-                        let mut bonus = if high_limit { 520 } else { 360 };
-                        if ultra_limit {
-                            bonus += 140;
-                        }
-                        score += penalties_i32 * (bonus + leader_bonus);
-                        record_mix_hint_bias(MixHintBiasCounter::SnnhFeed);
-                    }
-                    if will_capture && penalties > 0 {
-                        let malus = if ultra_limit {
-                            420
-                        } else if high_limit {
-                            360
-                        } else {
-                            280
-                        };
-                        if snapshot.max_player == ctx.seat {
-                            score -= penalties_i32 * 120;
-                        }
-                        score -= penalties_i32 * malus;
-                        record_mix_hint_bias(MixHintBiasCounter::SnnhCapture);
-                    }
-                }
-            }
-            MixTag::Shsh => {
-                if matches!(
-                    target_seat,
-                    PlayerPosition::East | PlayerPosition::South | PlayerPosition::West
-                ) && (mid_limit || high_limit)
-                {
-                    if !will_capture && penalties > 0 {
-                        let leader_bonus = if winner == snapshot.max_player {
-                            240
-                        } else {
-                            90
-                        };
-                        let mut bonus = if high_limit { 420 } else { 300 };
-                        if ultra_limit {
-                            bonus += 110;
-                        }
-                        let chase_gap = snapshot
-                            .max_score
-                            .saturating_sub(ctx.scores.score(ctx.seat))
-                            .min(25) as i32;
-                        let chase_bonus = chase_gap * 45;
-                        score += penalties_i32 * (bonus + leader_bonus + chase_bonus);
-                        if snapshot.leader_gap > 0 {
-                            let gap_units = (snapshot.leader_gap.min(40) / 5) as i32 + 1;
-                            score += penalties_i32 * gap_units * 80;
-                        }
-                        if under_moon_pressure && snapshot.max_player != ctx.seat {
-                            score += penalties_i32 * 120;
-                        }
-                        record_mix_hint_bias(MixHintBiasCounter::ShshFeed);
-                    }
-                    if will_capture && penalties > 0 {
-                        let malus = if ultra_limit {
-                            320
-                        } else if high_limit {
-                            260
-                        } else {
-                            210
-                        };
-                        if snapshot.max_player == ctx.seat {
-                            score -= penalties_i32 * 160;
-                        }
-                        if snapshot.leader_gap <= 2 && snapshot.leader_gap > 0 {
-                            score -= penalties_i32 * 140;
-                        }
-                        if under_moon_pressure {
-                            score -= penalties_i32 * 120;
-                        }
-                        score -= penalties_i32 * malus;
-                        record_mix_hint_bias(MixHintBiasCounter::ShshCapture);
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(hint) = mix_hint
-        && matches!(hint.mix, MixTag::Shsh)
-        && matches!(
-            hint.seat.unwrap_or(ctx.seat),
-            PlayerPosition::East | PlayerPosition::South | PlayerPosition::West
-        )
-        && limit_ms >= 12_000
-    {
-        let trailing_gap = snapshot
-            .max_score
-            .saturating_sub(ctx.scores.score(ctx.seat))
-            .min(40) as i32;
-        if !will_capture && penalties > 0 {
-            let pressure = trailing_gap.max(1) * 35;
-            let leader_weight = if snapshot.max_player == ctx.seat {
-                40
-            } else {
-                120
-            };
-            score += penalties_i32 * (pressure + leader_weight);
-        }
-        if will_capture {
-            let self_gap = ctx
-                .scores
-                .score(ctx.seat)
-                .saturating_sub(snapshot.min_score)
-                .min(50) as i32;
-            let malus = 210 + self_gap * 20;
-            score -= penalties_i32 * malus.max(210);
-        }
-    }
-
-    // Hard-specific leader-feed nudge (wide-tier-inspired) with strict guards.
-    let nudge_cfg = hard_planner_nudge_config();
-    let leader_gap = snapshot.leader_gap;
-    if matches!(ctx.difficulty, super::BotDifficulty::FutureHard) && hard_stage1_enabled() {
-        let round_penalties = ctx.round.penalty_totals();
-        let mut round_max: u8 = 0;
-        let mut round_second: u8 = 0;
-        let mut round_leader = snapshot.max_player;
-        let mut round_unique = false;
-        let mut round_penalty_leads = [0i32; 4];
-        for seat in PlayerPosition::LOOP.iter().copied() {
-            let value = round_penalties[seat.index()];
-            if value > round_max {
-                round_second = round_max;
-                round_max = value;
-                round_leader = seat;
-                round_unique = value > 0;
-            } else if value == round_max && value > 0 {
-                round_unique = false;
-            } else if value > round_second {
-                round_second = value;
-            }
-            round_penalty_leads[seat.index()] = value as i32;
-        }
-        if round_max == 0 {
-            round_unique = false;
-        }
-        let round_gap: u32 = if round_unique {
-            (round_max.saturating_sub(round_second)) as u32
-        } else {
-            0
-        };
-        let mut effective_leader: Option<PlayerPosition> = None;
-        let mut effective_gap = leader_gap;
-        let mut leader_is_self = false;
-        let scores_flat = snapshot.max_score == snapshot.min_score;
-        if leader_gap > 0 {
-            effective_leader = Some(snapshot.max_player);
-            leader_is_self = snapshot.max_player == ctx.seat;
-        } else if scores_flat && round_gap > 0 {
-            effective_leader = Some(round_leader);
-            effective_gap = round_gap;
-            leader_is_self = round_leader == ctx.seat;
-        }
-        let hearts_ready = ctx.round.hearts_broken()
-            || trick_contains_qs(ctx.round.current_trick())
-            || card == queen_of_spades();
-        let base_guard_blocked =
-            nudge_cfg.max_base_for_nudge > 0 && leader_feed_per >= nudge_cfg.max_base_for_nudge;
-        let mut round_leader_saturated = false;
-        if nudge_cfg.round_leader_cap > 0 && penalties > 0 {
-            let mut projected_round = [0i32; 4];
-            for seat in PlayerPosition::LOOP.iter().copied() {
-                projected_round[seat.index()] = round_penalties[seat.index()] as i32;
-            }
-            projected_round[winner.index()] =
-                projected_round[winner.index()].saturating_add(penalties as i32);
-            let projected_winner = projected_round[winner.index()];
-            let mut best_other = i32::MIN;
-            for seat in PlayerPosition::LOOP.iter().copied() {
-                if seat == winner {
-                    continue;
-                }
-                best_other = best_other.max(projected_round[seat.index()]);
-            }
-            let projected_gap = projected_winner.saturating_sub(best_other.max(0));
-            if projected_gap as u32 >= nudge_cfg.round_leader_cap {
-                round_leader_saturated = true;
-            }
-        }
-        let winner_is_leader = effective_leader == Some(winner);
-        let winner_is_effective_leader = winner_is_leader || round_leader_saturated;
-        let safe_to_feed_nonleader = leader_is_self && effective_gap > 0;
-        let gap_guard_min = if scores_flat {
-            let adjusted = (nudge_cfg.min_gap as i32 - 2).max(1);
-            adjusted as u32
-        } else {
-            nudge_cfg.min_gap
-        };
-        if scores_flat && penalties > 0 && !will_capture {
-            if safe_to_feed_nonleader {
-                let bonus = penalties_i32 * (leader_feed_per + 600);
-                score += bonus;
-            } else if winner_is_effective_leader {
-                let d = -(penalties_i32 * (leader_feed_per + 600));
-                score += d;
-            }
-        }
-        if scores_flat
-            && penalties == 0
-            && !will_capture
-            && (winner_is_effective_leader || safe_to_feed_nonleader)
-            && effective_gap >= gap_guard_min
+            .saturating_sub(info.snapshot.min_score)
+            >= 15
         {
-            let d = -((effective_gap as i32 + 1) * 500);
-            score += d;
-        }
-        let reason = if penalties == 0 {
-            "no_penalties"
-        } else if will_capture {
-            "would_capture_self"
-        } else if effective_leader.is_none() {
-            "leader_undefined"
-        } else if !winner_is_effective_leader && !safe_to_feed_nonleader {
-            "not_leader_target"
-        } else if leader_is_self
-            && effective_gap >= nudge_cfg.self_guard_gap
-            && !safe_to_feed_nonleader
-        {
-            "leader_is_self"
-        } else if scores_flat && effective_gap == gap_guard_min && penalties > 0 {
-            "gap_tie_soft"
-        } else if scores_flat && effective_gap == gap_guard_min && penalties == 0 {
-            "gap_zero_tie"
-        } else if effective_gap < gap_guard_min {
-            "gap_below_min"
-        } else if round_leader_saturated && !safe_to_feed_nonleader {
-            "round_leader_saturated"
-        } else if snapshot.max_score >= nudge_cfg.near_100_guard {
-            "leader_near_100_guard"
-        } else if ctx.round.is_first_trick() {
-            "first_trick"
-        } else if nudge_cfg.per_penalty == 0 {
-            "per_penalty_zero"
-        } else if !hearts_ready {
-            "hearts_not_ready"
-        } else if base_guard_blocked {
-            "base_guard_blocked"
-        } else {
-            score += penalties_i32 * nudge_cfg.per_penalty;
-            record_hard_nudge_hit();
-            "applied"
-        };
-        record_hard_nudge_guard(reason);
-        if debug_enabled() {
-            let totals = ctx.scores.standings();
-            let our_score = ctx.scores.score(ctx.seat);
-            let winner_score = ctx.scores.score(winner);
-            eprintln!(
-                "mdhearts: hard nudge seat={:?} card={} reason={} penalties={} table_pen={} winner={:?} leader_gap={} effective_gap={} leader_score={} our_score={} winner_score={} feed_per={} hearts_ready={} scores_flat={} base_guard_blocked={} self_gap_cfg={} min_gap_cfg={} near_guard={} match_totals={:?} round_totals={:?}",
-                ctx.seat,
-                card,
-                reason,
-                penalties,
-                penalties_on_table_now,
-                winner,
-                leader_gap,
-                effective_gap,
-                snapshot.max_score,
-                our_score,
-                winner_score,
-                leader_feed_per,
-                hearts_ready,
-                scores_flat,
-                base_guard_blocked,
-                nudge_cfg.self_guard_gap,
-                gap_guard_min,
-                nudge_cfg.near_100_guard,
-                totals,
-                round_penalties
-            );
+            val -= points * 120;
         }
     }
 
-    if penalties > 0 && will_capture && hard_stage2_enabled() {
-        let round_totals = ctx.round.penalty_totals();
-        let mut best_other = 0u32;
-        for seat in PlayerPosition::LOOP.iter().copied() {
-            if seat == ctx.seat {
-                continue;
-            }
-            best_other = best_other.max(round_totals[seat.index()] as u32);
-        }
-        let current_self = round_totals[ctx.seat.index()] as u32;
-        let projected_self = current_self + penalties as u32;
-        let projected_gap = projected_self.saturating_sub(best_other);
-        let cap = stage2_round_gap_cap();
-        if cap > 0 {
-            let current_gap = current_self.saturating_sub(best_other);
-            if penalties == 0 && current_gap >= cap {
-                let clean_penalty = -((current_gap as i32) * 1_200 + 18_000);
-                score += clean_penalty;
-            }
-            if projected_gap >= cap {
-                let round_penalty = -((penalties as i32) * 2_200 + (projected_gap as i32) * 1_000);
-                score += round_penalty;
-            }
-        }
-    }
-    if matches!(ctx.difficulty, super::BotDifficulty::FutureHard)
-        && will_capture
-        && penalties == 0
-        && hard_stage2_enabled()
-    {
-        let round_totals = ctx.round.penalty_totals();
-        let mut best_other = 0u32;
-        for seat in PlayerPosition::LOOP.iter().copied() {
-            if seat == ctx.seat {
-                continue;
-            }
-            best_other = best_other.max(round_totals[seat.index()] as u32);
-        }
-        let my_round = round_totals[ctx.seat.index()] as u32;
-        let projected_gap = my_round.saturating_sub(best_other);
-        let cap = stage2_round_gap_cap();
-        if cap > 0 && projected_gap >= cap {
-            let clean_penalty = -((projected_gap as i32) * 1_200 + 18_000);
-            score += clean_penalty;
-        } else if cap > 0 {
-            let threshold = cap.saturating_sub(1).max(1);
-            if projected_gap >= threshold {
-                let near_cap_penalty = -((projected_gap as i32) * 800 + 12_000);
-                score += near_cap_penalty;
-            }
-        }
-    }
-    // Downweight feeding penalties to a non-leader (prevents blindly dumping QS to second place).
-    if snapshot.max_player != ctx.seat
-        && !will_capture
-        && penalties > 0
-        && winner != snapshot.max_player
-        && penalties_on_table_now > 0
-    {
-        score -= penalties_i32 * weights().nonleader_feed_perpen;
-        if card.is_queen_of_spades() {
-            score -= 15_000;
-        }
+    if ctx.scores.score(ctx.seat) >= 85 {
+        val += points * w.near100_shed_perpen.max(300);
     }
 
-    // Endgame nuance
+    val
+}
+
+/// Value (usually negative, unless mooning or stopping a moon) of capturing `points` ourselves.
+fn capture_value(
+    points: i32,
+    ctx: &BotContext<'_>,
+    style: BotStyle,
+    info: &PublicTrickInfo,
+) -> i32 {
+    if style == BotStyle::AggressiveMoon {
+        return weights().moon_capture_bonus + points * weights().moon_capture_perpen.max(1_600);
+    }
+
+    if let Some(shooter) = info.moon_threat {
+        let shooter_pts = ctx.round.penalty_totals()[shooter.index()];
+        if points == 0 {
+            return 300;
+        }
+        if points <= 4 {
+            // Capturing 1..=4 hearts breaks a 26-point moon run!
+            return 18_000 - points * 500;
+        }
+        if points <= 12 && shooter_pts >= 10 {
+            return 10_000 - points * 400;
+        }
+        if points >= 13 && shooter_pts >= 10 {
+            return 4_000;
+        }
+        return -points * 600;
+    }
+
+    if points == 0 {
+        return 0;
+    }
+
+    let w = weights();
     let my_score = ctx.scores.score(ctx.seat);
-    let cards_left = ctx.hand().len() as i32;
-    // If someone else is near 100 and we can feed them, mildly prefer it in all styles.
-    if snapshot.max_player != ctx.seat
-        && snapshot.max_score >= 90
-        && !will_capture
-        && penalties > 0
-        && winner == snapshot.max_player
-    {
-        score += penalties_i32 * (400 + (20 * (10 - cards_left.max(1))))
-    }
-    // If we are near 100, avoid captures even more.
+    let mut val = -(w.base_capture_penalty.min(3_000) + points * w.base_capture_perpen.max(1_600));
+
     if my_score >= 85 {
-        if will_capture {
-            score -= weights().near100_self_capture_base + penalties_i32 * 900;
-        } else {
-            score += penalties_i32 * weights().near100_shed_perpen;
-        }
+        val -= w.near100_self_capture_base + points * 800;
     }
-    let moon_pressure = detect_moon_pressure(ctx, snapshot);
-    if moon_pressure {
-        let trick_pen = ctx.round.current_trick().penalty_total() as i32;
-        let leader_pressure = (snapshot.max_score as i32).saturating_sub(70).max(0);
-        let moon_base = 1500 + leader_pressure * 20 + trick_pen * 15;
-        if will_capture {
-            // Strongly discourage taking penalty tricks while others threaten to shoot.
-            score -= moon_base + penalties_i32 * 700;
-        } else if penalties > 0 && winner == snapshot.max_player {
-            // Feeding the leader is preferred to avoid holding penalties.
-            score += moon_base / 2 + penalties_i32 * 600;
-        } else if penalties > 0 {
-            // Still reward shedding to non-leaders during moon threats.
-            score += penalties_i32 * 250;
-        }
+    if my_score + (points as u32) >= 100 {
+        val -= 8_000;
     }
-    // Phase B (Hard-only default): tiny extra penalty when near 100 and we would capture points now.
-    if matches!(ctx.difficulty, super::BotDifficulty::FutureHard)
-        && my_score >= 85
-        && will_capture
-        && penalties_on_table_now > 0
-        && !ctx.round.is_first_trick()
-    {
-        score -= penalties_i32 * 30;
-        if snapshot.max_score >= 90 {
-            score -= penalties_i32 * 20;
-        }
+    if style == BotStyle::HuntLeader {
+        val -= 1_000;
+    }
+
+    val
+}
+
+fn score_candidate(
+    card: Card,
+    ctx: &BotContext<'_>,
+    style: BotStyle,
+    info: &PublicTrickInfo,
+) -> i32 {
+    let score = match info.lead_suit {
+        None => score_lead(card, ctx, style, info),
+        Some(lead) if card.suit == lead => score_follow(card, lead, ctx, style, info),
+        Some(lead) => score_slough(card, lead, ctx, style, info),
+    };
+
+    if debug_enabled() {
+        eprintln!(
+            "mdhearts: play cand={} style={:?} lead={:?} score={}",
+            card, style, info.lead_suit, score
+        );
     }
 
     score
 }
 
-fn simulate_trick(
+/// Situation A: Sloughing off-suit (`card.suit != lead`). We are guaranteed NOT to win.
+fn score_slough(
     card: Card,
+    lead: Suit,
     ctx: &BotContext<'_>,
     style: BotStyle,
-    leader_target: PlayerPosition,
-) -> (PlayerPosition, u8) {
-    let mut sim = ctx.round.clone();
-    let seat = ctx.seat;
-    let mut outcome = match sim.play_card(seat, card) {
-        Ok(result) => result,
-        Err(_) => return (seat, 0),
+    info: &PublicTrickInfo,
+) -> i32 {
+    let rank_val = card.rank.value() as i32;
+    let s_idx = suit_index(card.suit);
+    let suit_count = info.my_suit_counts[s_idx];
+    let card_pen = card.penalty_value() as i32;
+
+    // Moon offense: keep winners/hearts/Q♠, dump lowest non-heart loser, NEVER dump penalties!
+    if style == BotStyle::AggressiveMoon {
+        let mut score = -(rank_val * 500);
+        if card_pen > 0 {
+            score -= 14_000 + card_pen * 2_000;
+        }
+        if card.rank >= Rank::Queen {
+            score -= 5_000;
+        }
+        if suit_count == 1 && card.suit != Suit::Hearts && card.rank <= Rank::Nine {
+            score += 1_500;
+        }
+        return score;
+    }
+
+    let mut score: i32 = 0;
+
+    // Estimate certainty that `prov_winner` wins the trick.
+    let prov_certainty_pct = if info.after_count == 0
+        || info.higher_unseen(lead, info.prov_rank) == 0
+        || info.void_after_us(ctx, lead) == info.after_count
+    {
+        100
+    } else if info.prov_rank >= Rank::Queen.value() {
+        70
+    } else if info.prov_rank >= Rank::Nine.value() {
+        45
+    } else {
+        25
     };
 
-    while !matches!(outcome, PlayOutcome::TrickCompleted { .. }) {
-        let next_seat = next_to_play(&sim);
-        let response = choose_followup_card(
-            &sim,
-            next_seat,
-            style,
-            Some(ctx.tracker),
-            ctx.seat,
-            Some(leader_target),
-            true,
-        );
-        outcome = match sim.play_card(next_seat, response) {
-            Ok(result) => result,
-            Err(_) => break,
-        };
+    // 1. Target feed adjustment (includes moon-defense refusal to feed shooter!).
+    if let Some(pw) = info.prov_winner
+        && card_pen > 0
+    {
+        let fv = feed_value(pw, card_pen, ctx, style, info);
+        score += (fv * prov_certainty_pct) / 100;
     }
 
-    match outcome {
-        PlayOutcome::TrickCompleted { winner, penalties } => (winner, penalties),
-        _ => (seat, 0),
+    // 2. Moon defense stopper protection: keep our highest heart when stopping a shooter.
+    if info.moon_threat.is_some()
+        && card.suit == Suit::Hearts
+        && card.rank.value() == info.my_max_heart_rank
+        && card.rank >= Rank::Ten
+    {
+        score -= 4_000;
     }
+
+    // 3. Base card danger value (what we MOST want to shed off-suit):
+    if card.is_queen_of_spades() {
+        // Dump Q♠ urgently (unless moon-defense feeding shooter, already heavily penalized above!)
+        score += 22_000;
+    } else if card.suit == Suit::Spades
+        && info.qs_unseen_outside_hand
+        && matches!(card.rank, Rank::Ace | Rank::King)
+    {
+        // Dumping A♠/K♠ when Q♠ is still unseen is critical!
+        let base = if card.rank == Rank::Ace {
+            14_800
+        } else {
+            13_800
+        };
+        let guard_urgency = if info.my_spade_guards <= 2 { 2_400 } else { 0 };
+        score += base + guard_urgency;
+    } else if card.suit == Suit::Hearts {
+        // Always dump HIGHEST hearts first (A♥ > K♥ > Q♥ > ... > 2♥).
+        score += 2_000 + rank_val * 650;
+        // Preserve low escape hearts (2♥..=5♥) when we also hold high hearts.
+        if card.rank <= Rank::Five && info.my_max_heart_rank >= Rank::Ten.value() {
+            score -= 1_600;
+        }
+    } else {
+        // Dangerous minor honors (and spades after Q♠ is gone): A > K > Q > J > 10 > low.
+        let honor_val = match card.rank {
+            Rank::Ace => 4_800,
+            Rank::King => 3_900,
+            Rank::Queen => 3_000,
+            Rank::Jack => 2_100,
+            Rank::Ten => 1_300,
+            _ => rank_val * 90,
+        };
+        score += honor_val;
+
+        // Extra urgency to dump an unguarded high card with no low escape card in that suit.
+        if card.rank >= Rank::Ten && info.my_min_rank_by_suit[s_idx] >= Rank::Nine.value() {
+            score += 1_200;
+        }
+        // Protect low escape cards when we hold a high card in the same suit.
+        if card.rank <= Rank::Five
+            && suit_count >= 2
+            && info.my_max_rank_by_suit[s_idx] >= Rank::Jack.value()
+        {
+            score -= 1_600;
+        }
+    }
+
+    // 4. Void creation bonus (tapered in endgame so we don't discard our last exit card).
+    if suit_count == 1 && card.suit != Suit::Hearts {
+        let void_bonus = if info.cards_left >= 8 {
+            2_800
+        } else if info.cards_left >= 6 {
+            2_000
+        } else if info.cards_left >= 4 {
+            600
+        } else {
+            0
+        };
+        score += void_bonus;
+    }
+
+    score
+}
+
+/// Situation B: Following suit (`card.suit == lead`).
+fn score_follow(
+    card: Card,
+    lead: Suit,
+    ctx: &BotContext<'_>,
+    style: BotStyle,
+    info: &PublicTrickInfo,
+) -> i32 {
+    let rank_val = card.rank.value() as i32;
+    let will_beat_current = card.rank.value() > info.prov_rank;
+    let immediate_penalties = (info.table_penalties + card.penalty_value()) as i32;
+
+    // Subcase B1: Ducking (`!will_beat_current`) — guaranteed NOT to win the trick!
+    if !will_beat_current {
+        let mut score: i32 = 0;
+
+        // Dropping Q♠ under an already-played K♠ or A♠ is a jackpot play!
+        if card.is_queen_of_spades() && style != BotStyle::AggressiveMoon {
+            score += 24_000;
+        }
+
+        // Duck with the HIGHEST safe card below current winning rank (K♦ under A♦, J♠ under Q♠)!
+        if style == BotStyle::AggressiveMoon {
+            // In moon mode, if forced to duck, shed lowest card to preserve winners.
+            score -= rank_val * 120;
+        } else {
+            score += rank_val * 140;
+            if immediate_penalties == 0 {
+                score += weights().base_shed_bonus.max(1_200);
+            }
+        }
+
+        if let Some(pw) = info.prov_winner {
+            let certainty = if info.after_count == 0
+                || info.higher_unseen(lead, info.prov_rank) == 0
+                || info.void_after_us(ctx, lead) == info.after_count
+            {
+                100
+            } else {
+                65
+            };
+            if immediate_penalties > 0 {
+                let fv = feed_value(pw, immediate_penalties, ctx, style, info);
+                score += (fv * certainty) / 100;
+            } else if style == BotStyle::AggressiveMoon {
+                // Losing a trick while mooning costs control.
+                score -= 2_000;
+            }
+        }
+
+        return score;
+    }
+
+    // Subcase B2: Taking the lead on the trick (`will_beat_current`).
+    // 4th seat (`after_count == 0`): 100% deterministic capture!
+    if info.after_count == 0 {
+        let mut score = capture_value(immediate_penalties, ctx, style, info);
+
+        if style == BotStyle::AggressiveMoon {
+            // Save highest stoppers when a lower winning card suffices in 4th seat.
+            score -= rank_val * 30;
+        } else if immediate_penalties == 0 {
+            // Clean 4th-seat win: win with our HIGHEST card (A♦ over 8♦, A♠ over 8♠ when Q♠ isn't on table)
+            // to safely eliminate future losers!
+            score += rank_val * 160;
+        } else {
+            // Forced to eat penalties in 4th seat: still shed our HIGHEST card in suit (except never
+            // voluntarily play Q♠ when another spade wins cleanly — already handled by `immediate_penalties`).
+            score += rank_val * 120;
+        }
+
+        return score;
+    }
+
+    // 2nd or 3rd seat (`after_count == 1` or `2`): opponents act behind us!
+    let void_after = info.void_after_us(ctx, lead);
+    let non_void_after = info.after_count.saturating_sub(void_after);
+    let higher_unseen = info.higher_unseen(lead, card.rank.value());
+    let unseen_suit = info.unseen_by_suit[suit_index(lead)];
+    let total_non_void = info.non_void_opponents_total(ctx, lead);
+
+    let p_win = prob_win_trick(higher_unseen, unseen_suit, non_void_after, total_non_void);
+
+    // Estimate expected additional penalties dumped by seats acting after us.
+    let expected_extra_pen: i32 = if ctx.round.is_first_trick() {
+        0
+    } else if lead == Suit::Hearts {
+        non_void_after as i32
+    } else {
+        let mut extra = 0i32;
+
+        // Playing A♠/K♠ in 2nd/3rd seat while Q♠ is unseen behind us is lethal!
+        if lead == Suit::Spades && info.qs_unseen_outside_hand && card.rank > Rank::Queen {
+            let qs_behind = match info.qs_known_holder {
+                Some(holder) => info.is_seat_after_us(holder),
+                None => non_void_after > 0,
+            };
+            if qs_behind {
+                extra += 11;
+            }
+        }
+
+        // Known-void opponents acting behind us will slough!
+        if void_after > 0 {
+            let qs_void_behind = info
+                .qs_known_holder
+                .is_some_and(|h| info.is_seat_after_us(h) && ctx.tracker.is_void(h, lead));
+            if qs_void_behind {
+                extra += 13;
+            } else if info.qs_unseen_outside_hand {
+                extra += (void_after as i32) * 5;
+            } else if info.unseen_hearts_outside_hand > 0 {
+                extra += void_after as i32;
+            }
+        }
+
+        // Hidden-void danger on round 2/3 of a minor suit when few unseen cards remain.
+        if lead != Suit::Spades && unseen_suit <= 4 && non_void_after > 0 {
+            let scarcity = (5 - unseen_suit as i32).max(1);
+            if info.qs_unseen_outside_hand {
+                extra += (scarcity * (non_void_after as i32) + 1) / 2;
+            } else if info.unseen_hearts_outside_hand > 0 {
+                extra += (scarcity * (non_void_after as i32)) / 3;
+            }
+        }
+
+        extra
+    };
+
+    let expected_total_pen = immediate_penalties + expected_extra_pen;
+
+    if style == BotStyle::AggressiveMoon {
+        let win_val = capture_value(expected_total_pen, ctx, style, info);
+        let lose_val = if expected_total_pen > 0 {
+            -(expected_total_pen * 3_500 + 6_000)
+        } else {
+            -1_800
+        };
+        return (p_win * win_val + (100 - p_win) * lose_val) / 100 + rank_val * 50;
+    }
+
+    if info.moon_threat.is_some() {
+        let win_val = capture_value(expected_total_pen, ctx, style, info);
+        let lose_val = if let Some(shooter) = info.moon_threat
+            && info.prov_winner == Some(shooter)
+            && immediate_penalties > 0
+        {
+            -(immediate_penalties * 3_500)
+        } else {
+            0
+        };
+        return (p_win * win_val + (100 - p_win) * lose_val) / 100;
+    }
+
+    // Standard Cautious / HuntLeader 2nd/3rd seat overtaking:
+    let mut score = (p_win * capture_value(expected_total_pen, ctx, style, info)) / 100;
+
+    // Explicit extra penalty for throwing A♠/K♠ into unseen Q♠ behind us.
+    if lead == Suit::Spades && info.qs_unseen_outside_hand && card.rank > Rank::Queen {
+        let qs_behind = match info.qs_known_holder {
+            Some(holder) => info.is_seat_after_us(holder),
+            None => non_void_after > 0,
+        };
+        if qs_behind {
+            score -= 10_000;
+        }
+    }
+
+    if ctx.round.is_first_trick() {
+        // Trick 1 is penalty-free: shedding high clubs (A♣/K♣) cleanly is strong!
+        score += rank_val * 180;
+    } else if expected_total_pen == 0 {
+        // Clean mid-trick play: avoid casually taking the lead with a middle card when
+        // opponents act behind us, especially if void danger looms.
+        score -= p_win * 14;
+        if void_after > 0 {
+            score -= (void_after as i32) * 1_200;
+        }
+        // When overtaking in 2nd/3rd seat on a clean trick, prefer either safely shedding a
+        // high honor on round 1 (plenty of unseen cards, no known voids) or staying low.
+        if unseen_suit >= 7 && void_after == 0 && card.rank >= Rank::Queen && lead != Suit::Spades {
+            score += rank_val * 60;
+        } else {
+            score -= rank_val * 40;
+        }
+    } else {
+        // Risky penalty trick: prefer playing lower if forced to overtake so someone behind can cover us!
+        score -= rank_val * 80;
+    }
+
+    score
+}
+
+/// Situation C: Leading a trick (`lead_suit == None`). All 3 opponents act after us.
+fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTrickInfo) -> i32 {
+    let rank_val = card.rank.value() as i32;
+    let s_idx = suit_index(card.suit);
+    let suit_count = info.my_suit_counts[s_idx];
+    let higher_unseen = info.higher_unseen(card.suit, card.rank.value());
+    let unseen_suit = info.unseen_by_suit[s_idx];
+    let void_opps = info.void_opponents_total(ctx, card.suit);
+    let non_void_opps = 3usize.saturating_sub(void_opps);
+    let p_win = prob_win_trick(higher_unseen, unseen_suit, non_void_opps, non_void_opps);
+
+    // 1. AggressiveMoon leading: run master winners, draw hearts, avoid losing control!
+    if style == BotStyle::AggressiveMoon {
+        let mut score: i32 = 0;
+        if higher_unseen == 0 {
+            score += 12_000 + rank_val * 250;
+        } else {
+            score -= (higher_unseen as i32) * 1_100 + rank_val * 80;
+            // If forced to duck a loser, duck in a non-heart suit (0 penalties).
+            if card.suit == Suit::Hearts {
+                score -= 6_000;
+            }
+        }
+        score += (suit_count as i32) * 550;
+        if card.suit == Suit::Hearts {
+            score += weights().moon_lead_hearts_bonus;
+        }
+        return score;
+    }
+
+    // 2. Moon defense leading: force shooter to lose control; win a heart trick if guaranteed!
+    if let Some(shooter) = info.moon_threat {
+        let mut score: i32 = 0;
+        if card.suit == Suit::Hearts && higher_unseen == 0 {
+            // Guaranteed to capture a heart trick ourselves and break the moon!
+            return 14_000 + rank_val * 100;
+        }
+        if ctx.tracker.is_void(shooter, card.suit) {
+            // Don't give the shooter a free discard!
+            score -= 4_000;
+        }
+        if card.suit == Suit::Hearts && card.rank >= Rank::Ten {
+            // Keep high heart stoppers unless guaranteed to win.
+            score -= 3_000;
+        }
+        // Lead a low card in a suit where shooter must follow to test/strip their winners.
+        score += (100 - p_win) * 35 - rank_val * 80;
+        return score;
+    }
+
+    // 3. Standard Cautious / HuntLeader leading:
+    let mut score: i32 = 0;
+
+    // (a) Q♠ flushing & spade lead safety
+    if card.is_queen_of_spades() {
+        // Leading Q♠ is almost always terrible: if A♠/K♠ are out they can duck, if gone we eat Q♠!
+        return if higher_unseen == 0 { -25_000 } else { -16_000 };
+    }
+
+    if card.suit == Suit::Spades && info.qs_unseen_outside_hand {
+        if matches!(card.rank, Rank::Ace | Rank::King) {
+            // Leading A♠/K♠ into unseen Q♠ is catastrophic!
+            return -17_000;
+        }
+        if !info.my_has_as && !info.my_has_ks && !info.my_has_qs {
+            // Classic Hearts Q♠ flush: we hold none of {Q♠, K♠, A♠}, so lead our HIGHEST spade <= J♠!
+            // High-mid spades (9♠..J♠) actively flush Q♠; very low spades (2♠..7♠) barely apply pressure.
+            let qs_holder_void = info
+                .qs_known_holder
+                .is_some_and(|h| ctx.tracker.is_void(h, Suit::Spades));
+            if !qs_holder_void && void_opps <= 1 {
+                let flush_bonus = match card.rank {
+                    Rank::Jack => 2_800,
+                    Rank::Ten => 2_200,
+                    Rank::Nine => 1_600,
+                    Rank::Eight => 900,
+                    _ => 200,
+                };
+                score += flush_bonus;
+                if info.qs_known_holder.is_some() && card.rank >= Rank::Eight {
+                    score += 900;
+                }
+                if void_opps == 1 && card.rank >= Rank::Eight {
+                    score -= 900;
+                }
+            }
+        } else if info.my_has_as || info.my_has_ks {
+            // Leading a low spade strips our own guards for A♠/K♠!
+            score -= if info.my_spade_guards <= 2 {
+                3_600
+            } else {
+                900
+            };
+        }
+    }
+
+    // (b) Guaranteed self-capture (`higher_unseen == 0` or all opponents void)
+    if higher_unseen == 0 || non_void_opps == 0 {
+        if card.suit == Suit::Hearts {
+            // Never lead a guaranteed-winning Heart (fixes HuntLeader A♥ suicide lead!).
+            score -= 11_000 + rank_val * 100;
+        } else if void_opps > 0
+            && (info.qs_unseen_outside_hand || info.unseen_hearts_outside_hand > 0)
+        {
+            let per_void = if info.qs_unseen_outside_hand {
+                7_000
+            } else {
+                2_600
+            };
+            score -= (void_opps as i32) * per_void;
+        } else if unseen_suit <= 3
+            && (info.qs_unseen_outside_hand || info.unseen_hearts_outside_hand > 0)
+        {
+            score -= 4_500;
+        } else {
+            score -= 1_800 + rank_val * 50;
+        }
+    } else {
+        // Duckable lead (`higher_unseen > 0`): reward low probability of winning!
+        score += (100 - p_win) * 45;
+
+        // General low-lead preference (skipped for Q♠-flushing spades 8♠..=J♠ which want J♠ over 8♠!)
+        let is_qs_flush = card.suit == Suit::Spades
+            && info.qs_unseen_outside_hand
+            && !info.my_has_as
+            && !info.my_has_ks
+            && !info.my_has_qs
+            && card.rank >= Rank::Eight
+            && card.rank <= Rank::Jack;
+        if !is_qs_flush {
+            score -= rank_val * 110;
+        }
+
+        // Known-void opponents can dump Q♠/hearts if we accidentally win our lead!
+        if void_opps > 0
+            && p_win > 20
+            && (info.qs_unseen_outside_hand || info.unseen_hearts_outside_hand > 0)
+        {
+            let mult = if info.qs_unseen_outside_hand { 55 } else { 22 };
+            score -= p_win * (void_opps as i32) * mult;
+        }
+
+        // Suit safety: prefer leading suits with plenty of unseen cards remaining (lower hidden-void risk).
+        if card.suit != Suit::Hearts {
+            if unseen_suit >= 6 && void_opps == 0 {
+                score += 900;
+            } else if unseen_suit <= 3 && p_win > 25 {
+                score -= 1_500;
+            }
+        }
+    }
+
+    // (c) Heart lead specifics
+    if card.suit == Suit::Hearts {
+        if !ctx.round.hearts_broken() && style != BotStyle::HuntLeader {
+            score -= weights().lead_unbroken_hearts_penalty;
+        }
+        if style == BotStyle::Cautious && ctx.round.hearts_broken() && ctx.cards_played() < 16 {
+            score -= weights().early_hearts_lead_caution;
+        }
+        if style == BotStyle::HuntLeader && higher_unseen >= 1 && p_win <= 45 {
+            // Safe duckable heart lead in HuntLeader puts points in play without self-capture!
+            score += 1_500;
+        }
+    }
+
+    // (d) Void creation on lead (tapered in endgame) + exit-card preservation
+    if suit_count == 1 && card.suit != Suit::Hearts && p_win <= 40 {
+        let void_bonus = if info.cards_left >= 5 {
+            weights().void_creation_bonus
+        } else if info.cards_left == 4 {
+            300
+        } else {
+            0
+        };
+        score += void_bonus;
+    }
+
+    // Endgame exit-card preservation (`cards_left <= 5`): avoid burning our only low exit card
+    // when we still have stranded high honors to escape later.
+    if info.cards_left <= 5
+        && card.rank <= Rank::Five
+        && info.my_low_card_count == 1
+        && suit_count >= 2
+        && info.my_max_rank_by_suit[s_idx] >= Rank::Jack.value()
+    {
+        score -= 900;
+    }
+
+    score
 }
 
 struct Weights {
-    // Existing weights
     off_suit_dump_bonus: i32,
     cards_played_bias: i32,
     early_hearts_lead_caution: i32,
@@ -1195,7 +967,6 @@ struct Weights {
     nonleader_feed_perpen: i32,
     leader_feed_gap_per10: i32,
     endgame_feed_cap_perpen: i32,
-    // Newly exposed weights (previously hardcoded)
     void_creation_bonus: i32,
     follow_high_rank_multiplier: i32,
     lead_rank_bias_multiplier: i32,
@@ -1221,34 +992,32 @@ fn parse_env_i32(key: &str) -> Option<i32> {
 fn weights() -> &'static Weights {
     static CACHED: OnceLock<Weights> = OnceLock::new();
     CACHED.get_or_init(|| Weights {
-        // Existing weights
-        off_suit_dump_bonus: parse_env_i32("MDH_W_OFFSUIT_BONUS").unwrap_or(600),
-        cards_played_bias: parse_env_i32("MDH_W_CARDS_PLAYED").unwrap_or(10),
-        early_hearts_lead_caution: parse_env_i32("MDH_W_EARLY_HEARTS_LEAD").unwrap_or(600),
-        near100_self_capture_base: parse_env_i32("MDH_W_NEAR100_SELF_CAPTURE_BASE").unwrap_or(1300),
-        near100_shed_perpen: parse_env_i32("MDH_W_NEAR100_SHED_PERPEN").unwrap_or(250),
-        hunt_feed_perpen: parse_env_i32("MDH_W_HUNT_FEED_PERPEN").unwrap_or(800),
-        leader_feed_base: parse_env_i32("MDH_W_LEADER_FEED_BASE").unwrap_or(120),
-        nonleader_feed_perpen: parse_env_i32("MDH_W_NONLEADER_FEED_PERPEN").unwrap_or(2000),
-        leader_feed_gap_per10: parse_env_i32("MDH_W_LEADER_FEED_GAP_PER10").unwrap_or(40),
+        off_suit_dump_bonus: parse_env_i32("MDH_W_OFFSUIT_BONUS").unwrap_or(650),
+        cards_played_bias: parse_env_i32("MDH_W_CARDS_PLAYED").unwrap_or(0),
+        early_hearts_lead_caution: parse_env_i32("MDH_W_EARLY_HEARTS_LEAD").unwrap_or(700),
+        near100_self_capture_base: parse_env_i32("MDH_W_NEAR100_SELF_CAPTURE_BASE").unwrap_or(1500),
+        near100_shed_perpen: parse_env_i32("MDH_W_NEAR100_SHED_PERPEN").unwrap_or(350),
+        hunt_feed_perpen: parse_env_i32("MDH_W_HUNT_FEED_PERPEN").unwrap_or(1100),
+        leader_feed_base: parse_env_i32("MDH_W_LEADER_FEED_BASE").unwrap_or(450),
+        nonleader_feed_perpen: parse_env_i32("MDH_W_NONLEADER_FEED_PERPEN").unwrap_or(120),
+        leader_feed_gap_per10: parse_env_i32("MDH_W_LEADER_FEED_GAP_PER10").unwrap_or(150),
         endgame_feed_cap_perpen: parse_env_i32("MDH_W_ENDGAME_FEED_CAP").unwrap_or(0),
-        // Newly exposed weights (previously hardcoded)
-        void_creation_bonus: parse_env_i32("MDH_W_VOID_CREATION_BONUS").unwrap_or(750),
-        follow_high_rank_multiplier: parse_env_i32("MDH_W_FOLLOW_HIGH_RANK_MULT").unwrap_or(24),
-        lead_rank_bias_multiplier: parse_env_i32("MDH_W_LEAD_RANK_BIAS_MULT").unwrap_or(10),
-        lead_unbroken_hearts_penalty: parse_env_i32("MDH_W_LEAD_UNBROKEN_HEARTS").unwrap_or(1100),
-        hunt_leader_lead_base: parse_env_i32("MDH_W_HUNT_LEADER_LEAD_BASE").unwrap_or(10000),
-        hunt_leader_lead_perpen: parse_env_i32("MDH_W_HUNT_LEADER_LEAD_PERPEN").unwrap_or(400),
+        void_creation_bonus: parse_env_i32("MDH_W_VOID_CREATION_BONUS").unwrap_or(900),
+        follow_high_rank_multiplier: parse_env_i32("MDH_W_FOLLOW_HIGH_RANK_MULT").unwrap_or(140),
+        lead_rank_bias_multiplier: parse_env_i32("MDH_W_LEAD_RANK_BIAS_MULT").unwrap_or(110),
+        lead_unbroken_hearts_penalty: parse_env_i32("MDH_W_LEAD_UNBROKEN_HEARTS").unwrap_or(1200),
+        hunt_leader_lead_base: parse_env_i32("MDH_W_HUNT_LEADER_LEAD_BASE").unwrap_or(1500),
+        hunt_leader_lead_perpen: parse_env_i32("MDH_W_HUNT_LEADER_LEAD_PERPEN").unwrap_or(0),
         moon_lead_hearts_bonus: parse_env_i32("MDH_W_MOON_LEAD_HEARTS_BONUS").unwrap_or(1300),
-        base_capture_penalty: parse_env_i32("MDH_W_BASE_CAPTURE_PENALTY").unwrap_or(4800),
-        base_capture_perpen: parse_env_i32("MDH_W_BASE_CAPTURE_PERPEN").unwrap_or(700),
-        base_shed_bonus: parse_env_i32("MDH_W_BASE_SHED_BONUS").unwrap_or(600),
-        base_shed_perpen: parse_env_i32("MDH_W_BASE_SHED_PERPEN").unwrap_or(500),
-        clean_trick_rank_multiplier: parse_env_i32("MDH_W_CLEAN_TRICK_RANK_MULT").unwrap_or(18),
+        base_capture_penalty: parse_env_i32("MDH_W_BASE_CAPTURE_PENALTY").unwrap_or(2500),
+        base_capture_perpen: parse_env_i32("MDH_W_BASE_CAPTURE_PERPEN").unwrap_or(1800),
+        base_shed_bonus: parse_env_i32("MDH_W_BASE_SHED_BONUS").unwrap_or(1200),
+        base_shed_perpen: parse_env_i32("MDH_W_BASE_SHED_PERPEN").unwrap_or(900),
+        clean_trick_rank_multiplier: parse_env_i32("MDH_W_CLEAN_TRICK_RANK_MULT").unwrap_or(160),
         off_suit_play_bonus: parse_env_i32("MDH_W_OFF_SUIT_PLAY_BONUS").unwrap_or(200),
-        moon_capture_bonus: parse_env_i32("MDH_W_MOON_CAPTURE_BONUS").unwrap_or(5500),
-        moon_capture_perpen: parse_env_i32("MDH_W_MOON_CAPTURE_PERPEN").unwrap_or(900),
-        moon_shed_perpen: parse_env_i32("MDH_W_MOON_SHED_PERPEN").unwrap_or(800),
+        moon_capture_bonus: parse_env_i32("MDH_W_MOON_CAPTURE_BONUS").unwrap_or(6000),
+        moon_capture_perpen: parse_env_i32("MDH_W_MOON_CAPTURE_PERPEN").unwrap_or(1800),
+        moon_shed_perpen: parse_env_i32("MDH_W_MOON_SHED_PERPEN").unwrap_or(4500),
     })
 }
 
@@ -1285,816 +1054,19 @@ pub fn debug_weights_string() -> String {
     )
 }
 
-fn next_to_play(round: &RoundState) -> PlayerPosition {
-    let trick = round.current_trick();
-    trick
-        .plays()
-        .last()
-        .map(|play| play.position.next())
-        .unwrap_or(trick.leader())
-}
-
-fn choose_followup_card(
-    round: &RoundState,
+#[cfg(test)]
+fn legal_moves_for(
+    round: &hearts_core::model::round::RoundState,
     seat: PlayerPosition,
-    style: BotStyle,
-    tracker: Option<&crate::bot::tracker::UnseenTracker>,
-    origin: PlayerPosition,
-    leader_target: Option<PlayerPosition>,
-    allow_sim: bool,
-) -> Card {
-    let legal = legal_moves_for(round, seat);
-    if test_trace_followup_enabled() {
-        eprintln!(
-            "mdhearts:test_followup entry seat={:?} hand_len={} legal_len={} lead_suit={:?}",
-            seat,
-            round.hand(seat).len(),
-            legal.len(),
-            round.current_trick().lead_suit()
-        );
-    }
-    // Defensive: if legality probing fails (e.g., strict opening rules vs. crafted tests),
-    // fall back to a simple in-hand choice to avoid panics in simulations/tests.
-    if legal.is_empty()
-        && let Some(card) = round
-            .hand(seat)
-            .iter()
-            .copied()
-            .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-    {
-        return card;
-    }
-    let lead_suit = round.current_trick().lead_suit();
-    let penalties_on_table: u8 = round
-        .current_trick()
-        .plays()
-        .iter()
-        .map(|p| p.card.penalty_value())
-        .sum();
-    let round_totals = round.penalty_totals();
-    let my_round_total = round_totals[seat.index()] as u32;
-    let mut best_other_round = 0u32;
-    let mut others_have_penalties = false;
-    for other in PlayerPosition::LOOP.iter().copied() {
-        if other == seat {
-            continue;
-        }
-        let value = round_totals[other.index()] as u32;
-        if value > 0 {
-            others_have_penalties = true;
-        }
-        if value > best_other_round {
-            best_other_round = value;
-        }
-    }
-    let round_gap = my_round_total.saturating_sub(best_other_round);
-    let committed_moon = tracker
-        .map(|t| t.moon_state(seat) == MoonState::Committed)
-        .unwrap_or(false);
-    let round_gap_cap = stage2_round_gap_cap();
-    let mut avoid_heavy_dump = false;
-    if hard_stage2_enabled() {
-        if round_gap == 0 {
-            if round_gap_cap > 0 && best_other_round >= round_gap_cap {
-                avoid_heavy_dump = true;
-            }
-            if others_have_penalties {
-                let cautious_gap = stage2_avoid_dump_gap();
-                if best_other_round >= cautious_gap {
-                    avoid_heavy_dump = true;
-                }
-            }
-            if round_gap_cap > 0 {
-                let near_cap = best_other_round >= round_gap_cap.saturating_sub(1).max(1);
-                if near_cap {
-                    avoid_heavy_dump = true;
-                }
-            }
-        }
-        if committed_moon
-            && !(others_have_penalties
-                || (round_gap_cap > 0 && round_gap >= round_gap_cap)
-                || (round_gap_cap > 0 && round_gap >= round_gap_cap.saturating_sub(1).max(1)))
-        {
-            avoid_heavy_dump = false;
-        }
-        if test_trace_followup_enabled() {
-            eprintln!(
-                "mdhearts:test_followup stage2 ctx seat={seat:?} round_gap={} best_other={} others_have_penalties={} avoid_heavy_dump={}",
-                round_gap, best_other_round, others_have_penalties, avoid_heavy_dump
-            );
-        }
-    }
-
-    if let Some(lead) = lead_suit {
-        let trick = round.current_trick();
-        let current_lead_rank = trick
-            .plays()
-            .iter()
-            .filter(|p| p.card.suit == lead)
-            .map(|p| p.card.rank.value())
-            .max()
-            .unwrap_or(0);
-        let can_overcall = legal
-            .iter()
-            .any(|c| c.suit == lead && c.rank.value() > current_lead_rank);
-        if can_overcall
-            && hard_stage2_enabled()
-            && let Some(current_winner) = provisional_winner(round)
-            && current_winner != seat
-        {
-            let round_totals = round.penalty_totals();
-            let leader_total = round_totals[current_winner.index()] as u32;
-            let mut best_other_total = 0u32;
-            for other in PlayerPosition::LOOP.iter().copied() {
-                if other == current_winner {
-                    continue;
-                }
-                best_other_total = best_other_total.max(round_totals[other.index()] as u32);
-            }
-            let round_gap = leader_total.saturating_sub(best_other_total);
-            let cap = stage2_round_gap_cap();
-            let near_threshold = cap > 0 && round_gap >= cap.saturating_sub(1).max(1);
-            let over_threshold = cap > 0 && leader_total >= cap;
-            let runaway = over_threshold || near_threshold;
-            if runaway
-                && round_totals[seat.index()] as u32 <= leader_total
-                && let Some(card) = legal
-                    .iter()
-                    .copied()
-                    .filter(|c| c.suit == lead && c.rank.value() > current_lead_rank)
-                    .min_by_key(|c| c.rank.value())
-            {
-                return card;
-            }
-        }
-
-        let follow_cards: Vec<Card> = legal.iter().copied().filter(|c| c.suit == lead).collect();
-        if !follow_cards.is_empty() {
-            if follow_cards.len() > 1 && hard_stage2_enabled() && allow_sim {
-                let simulated: Vec<(Card, SimOutcome)> = follow_cards
-                    .iter()
-                    .copied()
-                    .filter_map(|card| {
-                        simulate_lead_outcome(
-                            round,
-                            tracker,
-                            seat,
-                            card,
-                            style,
-                            origin,
-                            leader_target,
-                        )
-                        .map(|outcome| (card, outcome))
-                    })
-                    .collect();
-
-                if !simulated.is_empty() {
-                    if let Some((card, outcome)) = simulated
-                        .iter()
-                        .filter(|(_, outcome)| outcome.winner != seat)
-                        .min_by_key(|(card, outcome)| {
-                            (
-                                outcome.trick_penalties as u32,
-                                card.penalty_value() as u32,
-                                card.rank.value() as u32,
-                            )
-                        })
-                    {
-                        if debug_enabled() {
-                            eprintln!(
-                                "mdhearts: followup_sim_dodge seat={seat:?} card={card} penalties={} seat_run={}",
-                                outcome.trick_penalties, outcome.seat_penalty_run
-                            );
-                        }
-                        return *card;
-                    }
-
-                    if let Some((card, outcome)) = simulated.iter().min_by_key(|(card, outcome)| {
-                        (
-                            outcome.seat_penalty_run,
-                            outcome.trick_penalties as u32,
-                            card.penalty_value() as u32,
-                            card.rank.value() as u32,
-                        )
-                    }) {
-                        if debug_enabled() {
-                            eprintln!(
-                                "mdhearts: followup_sim_limit seat={seat:?} card={card} seat_run={} trick_pen={}",
-                                outcome.seat_penalty_run, outcome.trick_penalties
-                            );
-                        }
-                        return *card;
-                    }
-                }
-            }
-
-            if let Some(card) = follow_cards
-                .iter()
-                .copied()
-                .min_by_key(|card| card.rank.value())
-            {
-                return card;
-            }
-        }
-        // Can't follow: dump strategy.
-        // Bias towards dumping hearts if broken; otherwise queen of spades, then max penalty.
-        let hearts_void = !legal.iter().any(|c| c.suit == Suit::Hearts);
-        let provisional = provisional_winner(round);
-        let giving_to_origin = provisional == Some(origin);
-        // Avoid giving points to origin (the player we are simulating for) to prevent self-dump skew
-        if giving_to_origin {
-            // choose lowest non-penalty if possible
-            if let Some(card) = legal
-                .iter()
-                .copied()
-                .filter(|c| c.penalty_value() == 0)
-                .min_by_key(|c| c.rank.value())
-            {
-                return card;
-            }
-        }
-        if round_gap > 0
-            && !hearts_void
-            && !avoid_heavy_dump
-            && let Some(card) = legal
-                .iter()
-                .copied()
-                .filter(|c| c.suit == Suit::Hearts)
-                .max_by_key(|c| c.rank.value())
-        {
-            return card;
-        }
-        // If provisional winner is the scoreboard leader, prefer to dump QS or hearts to them
-        if let (Some(pw), Some(leader)) = (provisional, leader_target)
-            && pw == leader
-            && !avoid_heavy_dump
-        {
-            if let Some(qs) = legal.iter().copied().find(|c| c.is_queen_of_spades()) {
-                return qs;
-            }
-            if !hearts_void
-                && let Some(card) = legal
-                    .iter()
-                    .copied()
-                    .filter(|c| c.suit == Suit::Hearts)
-                    .max_by_key(|c| c.rank.value())
-            {
-                return card;
-            }
-        }
-        // If the provisional winner is not the leader and there are already penalties on table, avoid feeding big penalties.
-        if round_gap == 0
-            && let (Some(pw), Some(leader)) = (provisional, leader_target)
-            && pw != leader
-            && penalties_on_table > 0
-        {
-            if let Some(card) = legal
-                .iter()
-                .copied()
-                .filter(|c| c.penalty_value() == 0)
-                .min_by_key(|c| c.rank.value())
-            {
-                return card;
-            }
-            if let Some(card) = legal
-                .iter()
-                .copied()
-                .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-            {
-                return card;
-            }
-        }
-        if !hearts_void
-            && !avoid_heavy_dump
-            && let Some(card) = legal
-                .iter()
-                .copied()
-                .filter(|c| c.suit == Suit::Hearts)
-                .max_by_key(|c| c.rank.value())
-        {
-            return card;
-        }
-        // Avoid generic QS fallback when feeding a non-leader with existing penalties
-        if (leader_target.is_none() || provisional == leader_target || penalties_on_table == 0)
-            && let Some(qs) = legal.iter().copied().find(|c| c.is_queen_of_spades())
-        {
-            return qs;
-        }
-
-        if !committed_moon && !legal.is_empty() && allow_sim {
-            let simulated: Vec<(Card, SimOutcome)> = legal
-                .iter()
-                .copied()
-                .filter_map(|card| {
-                    simulate_lead_outcome(round, tracker, seat, card, style, origin, leader_target)
-                        .map(|outcome| (card, outcome))
-                })
-                .collect();
-            if !simulated.is_empty() {
-                if let Some((card, outcome)) = simulated
-                    .iter()
-                    .filter(|(_, outcome)| outcome.winner != seat)
-                    .min_by_key(|(card, outcome)| {
-                        (
-                            outcome.trick_penalties as u32,
-                            card.penalty_value() as u32,
-                            card.rank.value() as u32,
-                        )
-                    })
-                {
-                    if debug_enabled() {
-                        eprintln!(
-                            "mdhearts: followup_sim_dodge seat={seat:?} card={card} penalties={} seat_run={}",
-                            outcome.trick_penalties, outcome.seat_penalty_run
-                        );
-                    }
-                    return *card;
-                }
-                if let Some((card, outcome)) = simulated.iter().min_by_key(|(card, outcome)| {
-                    (
-                        outcome.seat_penalty_run,
-                        outcome.trick_penalties as u32,
-                        card.penalty_value() as u32,
-                        card.rank.value() as u32,
-                    )
-                }) {
-                    if debug_enabled() {
-                        eprintln!(
-                            "mdhearts: followup_sim_limit seat={seat:?} card={card} seat_run={} trick_pen={}",
-                            outcome.seat_penalty_run, outcome.trick_penalties
-                        );
-                    }
-                    return *card;
-                }
-            }
-        }
-    }
-
-    let over_cap = round_gap_cap > 0 && round_gap >= round_gap_cap;
-    let near_cap = round_gap_cap > 0 && round_gap >= round_gap_cap.saturating_sub(1).max(1);
-
-    let dp_enabled = std::env::var("MDH_HARD_ENDGAME_DP_ENABLE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(false);
-
-    if hard_stage2_enabled()
-        && lead_suit.is_none()
-        && !legal.is_empty()
-        && !committed_moon
-        && !dp_enabled
-        && allow_sim
-        && (round_gap > 0
-            || others_have_penalties
-            || penalties_on_table > 0
-            || near_cap
-            || over_cap)
-    {
-        if test_trace_followup_enabled() {
-            eprintln!(
-                "mdhearts:test_followup lead_sim branch seat={:?} round_gap={} others_have_penalties={} penalties_on_table={}",
-                seat, round_gap, others_have_penalties, penalties_on_table
-            );
-        }
-        let simulated: Vec<(Card, SimOutcome)> = legal
-            .iter()
-            .copied()
-            .filter_map(|card| {
-                simulate_lead_outcome(round, tracker, seat, card, style, origin, leader_target)
-                    .map(|outcome| (card, outcome))
-            })
-            .collect();
-
-        if !simulated.is_empty() {
-            if let Some((card, outcome)) = simulated
-                .iter()
-                .filter(|(_, outcome)| outcome.winner != seat)
-                .min_by_key(|(card, outcome)| {
-                    (
-                        outcome.trick_penalties as u32,
-                        card.penalty_value() as u32,
-                        card.rank.value() as u32,
-                    )
-                })
-            {
-                if debug_enabled() {
-                    eprintln!(
-                        "mdhearts: stage2_lead_sim_dodge seat={seat:?} card={card} penalties={}",
-                        outcome.trick_penalties
-                    );
-                }
-                return *card;
-            }
-
-            if let Some((card, outcome)) = simulated.iter().min_by_key(|(card, outcome)| {
-                (
-                    outcome.seat_penalty_run,
-                    outcome.trick_penalties as u32,
-                    card.penalty_value() as u32,
-                    card.rank.value() as u32,
-                )
-            }) {
-                if debug_enabled() {
-                    eprintln!(
-                        "mdhearts: stage2_lead_sim_limit seat={seat:?} card={card} seat_pen_run={} trick_pen={}",
-                        outcome.seat_penalty_run, outcome.trick_penalties
-                    );
-                }
-                return *card;
-            }
-        }
-    }
-
-    if hard_stage2_enabled()
-        && lead_suit.is_none()
-        && !committed_moon
-        && round_gap > 0
-        && !avoid_heavy_dump
-        && legal.iter().any(|c| c.is_queen_of_spades())
-    {
-        if test_trace_followup_enabled() {
-            eprintln!("mdhearts:test_followup qs_dump branch");
-        }
-        if let Some(qs) = legal.iter().copied().find(|c| c.is_queen_of_spades()) {
-            return qs;
-        }
-    }
-
-    if hard_stage2_enabled()
-        && lead_suit.is_none()
-        && !committed_moon
-        && round_gap > 0
-        && !avoid_heavy_dump
-        && round.hearts_broken()
-    {
-        if test_trace_followup_enabled() {
-            eprintln!("mdhearts:test_followup hearts_dump branch");
-        }
-        if let Some(card) = legal
-            .iter()
-            .copied()
-            .filter(|c| c.suit == Suit::Hearts && c.penalty_value() > 0)
-            .max_by_key(|c| c.rank.value())
-        {
-            return card;
-        }
-        if let Some(card) = legal.iter().copied().find(|c| c.is_queen_of_spades()) {
-            return card;
-        }
-    }
-
-    let near_cap_dump = if hard_stage2_enabled() && round_gap_cap > 0 {
-        let threshold = round_gap_cap.saturating_sub(1).max(1);
-        round_gap >= threshold && penalties_on_table == 0
-    } else {
-        false
-    };
-    if hard_stage2_enabled() && lead_suit.is_none() && near_cap_dump {
-        if test_trace_followup_enabled() {
-            eprintln!("mdhearts:test_followup near_cap_dump branch");
-        }
-        if debug_enabled() {
-            for candidate in legal.iter().copied() {
-                let overcall = opponents_can_overcall_on_lead(round, seat, candidate);
-                eprintln!(
-                    "mdhearts: near_cap_dump seat={:?} card={} overcall={}",
-                    seat, candidate, overcall
-                );
-            }
-        }
-        if let Some(card) = legal
-            .iter()
-            .copied()
-            .filter(|c| c.penalty_value() == 0 && opponents_can_overcall_on_lead(round, seat, *c))
-            .min_by_key(|c| c.rank.value())
-        {
-            return card;
-        }
-        if let Some(card) = legal
-            .iter()
-            .copied()
-            .filter(|c| opponents_can_overcall_on_lead(round, seat, *c))
-            .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-        {
-            return card;
-        }
-    }
-
-    if avoid_heavy_dump {
-        if test_trace_followup_enabled() {
-            eprintln!(
-                "mdhearts:test_followup avoid_heavy_dump branch legal_len={}",
-                legal.len()
-            );
-        }
-        if let Some(card) = legal
-            .iter()
-            .copied()
-            .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-        {
-            return card;
-        }
-        // Fallback if legality probing produced no candidates.
-        if let Some(card) = round
-            .hand(seat)
-            .iter()
-            .copied()
-            .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-        {
-            return card;
-        }
-    }
-
-    if let Some(card) = legal
-        .iter()
-        .copied()
-        .max_by(|a, b| compare_penalty_dump(*a, *b))
-    {
-        return card;
-    }
-    // Final safety: fall back to a minimal-penalty card from hand.
-    if test_trace_followup_enabled() {
-        eprintln!(
-            "mdhearts:test_followup final_fallback hand_len={} legal_len={}",
-            round.hand(seat).len(),
-            legal.len()
-        );
-    }
-    round
-        .hand(seat)
-        .iter()
-        .copied()
-        .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-        .expect("hand must contain at least one card")
-}
-
-fn play_card_with_tracker(
-    round: &mut RoundState,
-    mut tracker: Option<&mut crate::bot::tracker::UnseenTracker>,
-    seat: PlayerPosition,
-    card: Card,
-) -> Result<PlayOutcome, hearts_core::model::round::PlayError> {
-    if let Some(tracker) = tracker.as_mut() {
-        tracker.note_card_played(seat, card);
-    }
-    let outcome = round.play_card(seat, card)?;
-    if let PlayOutcome::TrickCompleted { winner, penalties } = outcome
-        && let Some(tracker) = tracker.as_mut()
-        && let Some(trick) = round.trick_history().last()
-    {
-        let plays: Vec<(PlayerPosition, Card)> =
-            trick.plays().iter().map(|p| (p.position, p.card)).collect();
-        tracker.note_trick_completion(&plays, winner, penalties, round.hearts_broken());
-    }
-    Ok(outcome)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SimOutcome {
-    winner: PlayerPosition,
-    trick_penalties: u8,
-    seat_penalty_run: u32,
-}
-
-fn stage2_sim_follow_limit() -> usize {
-    std::env::var("MDH_STAGE2_MUST_LOSE_MAXTRICKS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(4)
-}
-
-fn choose_sim_lead_card(round: &RoundState, seat: PlayerPosition) -> Option<Card> {
-    legal_moves_for(round, seat)
-        .into_iter()
-        .min_by_key(|c| (c.penalty_value(), c.rank.value()))
-}
-
-fn simulate_lead_outcome(
-    round: &RoundState,
-    tracker: Option<&crate::bot::tracker::UnseenTracker>,
-    seat: PlayerPosition,
-    card: Card,
-    style: BotStyle,
-    origin: PlayerPosition,
-    leader_target: Option<PlayerPosition>,
-) -> Option<SimOutcome> {
-    let saved_hits = take_hard_nudge_hits();
-    reset_hard_nudge_hits();
-    let mut sim_round = round.clone();
-    let mut sim_tracker = tracker.cloned();
-    let mut outcome = match play_card_with_tracker(&mut sim_round, sim_tracker.as_mut(), seat, card)
-    {
-        Ok(result) => result,
-        Err(err) => {
-            if test_trace_followup_enabled() {
-                eprintln!(
-                    "mdhearts:test_followup simulate_lead_outcome lead seat={seat:?} card={card} err={err:?}"
-                );
-            }
-            reset_hard_nudge_hits();
-            for _ in 0..saved_hits {
-                record_hard_nudge_hit();
-            }
-            return None;
-        }
-    };
-
-    let mut seat_penalty_run: u32 = 0;
-    let mut continued_wins: usize = 0;
-    let follow_limit = stage2_sim_follow_limit();
-
-    let result = loop {
-        match outcome {
-            PlayOutcome::TrickCompleted { winner, penalties } => {
-                if test_trace_followup_enabled() {
-                    if let Some(trick) = sim_round.trick_history().last() {
-                        let summary: Vec<String> = trick
-                            .plays()
-                            .iter()
-                            .map(|p| format!("{:?}:{:?}", p.position, p.card))
-                            .collect();
-                        eprintln!(
-                            "mdhearts:test_followup simulate_lead_outcome trick winner={winner:?} plays={:?}",
-                            summary
-                        );
-                    } else {
-                        eprintln!(
-                            "mdhearts:test_followup simulate_lead_outcome trick winner={winner:?} (history missing)"
-                        );
-                    }
-                }
-                if winner == seat {
-                    seat_penalty_run = seat_penalty_run.saturating_add(penalties as u32);
-                    let current = SimOutcome {
-                        winner,
-                        trick_penalties: penalties,
-                        seat_penalty_run,
-                    };
-                    if sim_round.hand(seat).is_empty() || continued_wins >= follow_limit {
-                        break Some(current);
-                    }
-                    continued_wins = continued_wins.saturating_add(1);
-                    let next_card = match choose_sim_lead_card(&sim_round, seat) {
-                        Some(card) => card,
-                        None => break Some(current),
-                    };
-                    if test_trace_followup_enabled() {
-                        eprintln!(
-                            "mdhearts:test_followup simulate_lead_outcome relaunch seat={seat:?} next_lead={next_card}"
-                        );
-                    }
-                    outcome = match play_card_with_tracker(
-                        &mut sim_round,
-                        sim_tracker.as_mut(),
-                        seat,
-                        next_card,
-                    ) {
-                        Ok(result) => result,
-                        Err(_) => break Some(current),
-                    };
-                } else {
-                    break Some(SimOutcome {
-                        winner,
-                        trick_penalties: penalties,
-                        seat_penalty_run,
-                    });
-                }
-            }
-            PlayOutcome::Played => {
-                let next_seat = next_to_play(&sim_round);
-                if sim_round.hand(next_seat).is_empty() {
-                    if test_trace_followup_enabled() {
-                        eprintln!(
-                            "mdhearts:test_followup simulate_lead_outcome abort empty_hand seat={next_seat:?} trick_len={} trick_history={}",
-                            sim_round.current_trick().plays().len(),
-                            sim_round.trick_history().len()
-                        );
-                    }
-                    // Crafted tests may exhaust a seat's tiny hand in simulation; abort safely.
-                    reset_hard_nudge_hits();
-                    for _ in 0..saved_hits {
-                        record_hard_nudge_hit();
-                    }
-                    return None;
-                }
-                let follow_card = {
-                    let tracker_ref = sim_tracker
-                        .as_ref()
-                        .map(|t| t as &crate::bot::tracker::UnseenTracker);
-                    let chosen = choose_followup_card(
-                        &sim_round,
-                        next_seat,
-                        style,
-                        tracker_ref,
-                        origin,
-                        leader_target,
-                        false,
-                    );
-                    if test_trace_followup_enabled() {
-                        eprintln!(
-                            "mdhearts:test_followup simulate_lead_outcome follow_choice seat={next_seat:?} card={chosen}"
-                        );
-                    }
-                    chosen
-                };
-                outcome = match play_card_with_tracker(
-                    &mut sim_round,
-                    sim_tracker.as_mut(),
-                    next_seat,
-                    follow_card,
-                ) {
-                    Ok(result) => result,
-                    Err(err) => {
-                        if test_trace_followup_enabled() {
-                            eprintln!(
-                                "mdhearts:test_followup simulate_lead_outcome follow seat={next_seat:?} card={follow_card} err={err:?}"
-                            );
-                        }
-                        reset_hard_nudge_hits();
-                        for _ in 0..saved_hits {
-                            record_hard_nudge_hit();
-                        }
-                        return None;
-                    }
-                };
-            }
-        }
-    };
-
-    reset_hard_nudge_hits();
-    for _ in 0..saved_hits {
-        record_hard_nudge_hit();
-    }
-
-    result
-}
-
-fn opponents_can_overcall_on_lead(round: &RoundState, seat: PlayerPosition, card: Card) -> bool {
-    let lead_suit = card.suit;
-    let lead_rank = card.rank.value();
-    for other in PlayerPosition::LOOP.iter().copied() {
-        if other == seat {
-            continue;
-        }
-        if round
-            .hand(other)
-            .iter()
-            .any(|candidate| candidate.suit == lead_suit && candidate.rank.value() > lead_rank)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn legal_moves_for(round: &RoundState, seat: PlayerPosition) -> Vec<Card> {
-    let legal: Vec<Card> = round
-        .hand(seat)
-        .iter()
-        .copied()
-        .filter(|card| {
-            let mut probe = round.clone();
-            probe.play_card(seat, *card).is_ok()
-        })
-        .collect();
-    if !legal.is_empty() {
-        return legal;
-    }
-    // Test-only escape hatch: allow permissive legality in crafted scenarios.
-    let permissive = std::env::var("MDH_TEST_PERMISSIVE_LEGAL")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
-        .unwrap_or(false);
-    if permissive {
-        return round.hand(seat).iter().copied().collect();
-    }
-    legal
-}
-
-fn compare_penalty_dump(a: Card, b: Card) -> Ordering {
-    let weight = |card: Card| -> (i32, i32) {
-        let penalty = card.penalty_value() as i32;
-        let rank = card.rank.value() as i32;
-        (penalty * 100 + rank, rank)
-    };
-    weight(a).cmp(&weight(b))
-}
-
-fn provisional_winner(round: &RoundState) -> Option<PlayerPosition> {
-    let trick = round.current_trick();
-    let lead = trick.lead_suit()?;
-    trick
-        .plays()
-        .iter()
-        .filter(|p| p.card.suit == lead)
-        .max_by_key(|p| p.card.rank.value())
-        .map(|p| p.position)
+) -> Vec<Card> {
+    round.legal_cards(seat)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bot::tracker::UnseenTracker;
-    use crate::bot::{BotContext, BotDifficulty, BotStyle};
+    use crate::bot::tracker::{MoonState, UnseenTracker};
+    use crate::bot::{BotContext, BotDifficulty};
     use hearts_core::model::card::Card;
     use hearts_core::model::hand::Hand;
     use hearts_core::model::passing::PassingDirection;
@@ -2104,13 +1076,6 @@ mod tests {
     use hearts_core::model::score::ScoreBoard;
     use hearts_core::model::suit::Suit;
     use hearts_core::model::trick::Trick;
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
-
-    fn env_lock() -> MutexGuard<'static, ()> {
-        ENV_GUARD.lock().unwrap()
-    }
 
     fn build_round(
         starting: PlayerPosition,
@@ -2122,7 +1087,6 @@ mod tests {
         for (idx, cards) in hands_vec.into_iter().enumerate() {
             hands[idx] = Hand::with_cards(cards);
         }
-        // Build a non-conflicting seed trick (cards not present in hands or current plays)
         let mut used: Vec<Card> = Vec::new();
         for h in &hands {
             used.extend(h.iter().copied());
@@ -2130,39 +1094,22 @@ mod tests {
         for &(_, card) in plays.iter() {
             used.push(card);
         }
-        let ranks = [
-            Rank::Two,
-            Rank::Three,
-            Rank::Four,
-            Rank::Five,
-            Rank::Six,
-            Rank::Seven,
-            Rank::Eight,
-            Rank::Nine,
-            Rank::Ten,
-            Rank::Jack,
-            Rank::Queen,
-            Rank::King,
-            Rank::Ace,
-        ];
-        let suits = [Suit::Clubs, Suit::Diamonds, Suit::Hearts, Suit::Spades];
         let mut candidates: Vec<Card> = Vec::new();
-        for &s in &suits {
-            for &r in &ranks {
+        for &s in &[Suit::Clubs, Suit::Diamonds, Suit::Hearts, Suit::Spades] {
+            for &r in &Rank::ORDERED {
                 let c = Card::new(r, s);
                 if !used.contains(&c) {
                     candidates.push(c);
                 }
             }
         }
-        let mut seed_trick = hearts_core::model::trick::Trick::new(starting);
+        let mut seed_trick = Trick::new(starting);
         let mut seat_iter = starting;
-        for i in 0..4 {
-            let card = candidates.get(i).copied().expect("enough seed cards");
+        for &card in candidates.iter().take(4) {
             seed_trick.play(seat_iter, card).unwrap();
             seat_iter = seat_iter.next();
         }
-        let mut current_trick = hearts_core::model::trick::Trick::new(starting);
+        let mut current_trick = Trick::new(starting);
         for &(seat, card) in plays {
             current_trick.play(seat, card).unwrap();
         }
@@ -2205,6 +1152,541 @@ mod tests {
     }
 
     #[test]
+    fn slough_prefers_ace_hearts_over_two_hearts() {
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Four, Suit::Clubs)],
+                vec![Card::new(Rank::Five, Suit::Clubs)],
+                vec![
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ],
+                vec![Card::new(Rank::Six, Suit::Clubs)],
+            ],
+            &[
+                (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
+                (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
+            ],
+            true,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, seat);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Ace, Suit::Hearts))
+        );
+    }
+
+    #[test]
+    fn slough_prefers_ace_spades_over_two_diamonds_when_qs_unseen() {
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Four, Suit::Clubs)],
+                vec![Card::new(Rank::Five, Suit::Clubs)],
+                vec![
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                ],
+                vec![Card::new(Rank::Six, Suit::Clubs)],
+            ],
+            &[
+                (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
+                (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
+            ],
+            false,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, seat);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Ace, Suit::Spades))
+        );
+    }
+
+    #[test]
+    fn follow_ducks_king_diamonds_under_ace_diamonds() {
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Four, Suit::Clubs)],
+                vec![Card::new(Rank::Five, Suit::Clubs)],
+                vec![
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ],
+                vec![Card::new(Rank::Six, Suit::Clubs)],
+            ],
+            &[
+                (PlayerPosition::North, Card::new(Rank::Ace, Suit::Diamonds)),
+                (PlayerPosition::East, Card::new(Rank::Four, Suit::Diamonds)),
+            ],
+            false,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, seat);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::King, Suit::Diamonds))
+        );
+    }
+
+    #[test]
+    fn fourth_seat_clean_win_uses_ace_diamonds_over_eight_diamonds() {
+        let seat = PlayerPosition::West;
+        let round = build_round(
+            PlayerPosition::North,
+            [
+                vec![Card::new(Rank::Four, Suit::Clubs)],
+                vec![Card::new(Rank::Five, Suit::Clubs)],
+                vec![Card::new(Rank::Six, Suit::Clubs)],
+                vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                ],
+            ],
+            &[
+                (
+                    PlayerPosition::North,
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ),
+                (PlayerPosition::East, Card::new(Rank::Five, Suit::Diamonds)),
+                (
+                    PlayerPosition::South,
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                ),
+            ],
+            false,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, seat);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Ace, Suit::Diamonds))
+        );
+    }
+
+    #[test]
+    fn leads_jack_spades_to_flush_unseen_qs() {
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            seat,
+            [
+                vec![Card::new(Rank::Ace, Suit::Spades)],
+                vec![Card::new(Rank::Queen, Suit::Spades)],
+                vec![
+                    Card::new(Rank::Jack, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Spades),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Clubs),
+                ],
+                vec![Card::new(Rank::King, Suit::Spades)],
+            ],
+            &[],
+            false,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, seat);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Jack, Suit::Spades))
+        );
+    }
+
+    #[test]
+    fn avoids_leading_ace_or_king_spades_when_qs_unseen() {
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            seat,
+            [
+                vec![Card::new(Rank::Two, Suit::Spades)],
+                vec![Card::new(Rank::Queen, Suit::Spades)],
+                vec![
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::King, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                ],
+                vec![Card::new(Rank::Three, Suit::Spades)],
+            ],
+            &[],
+            false,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, seat);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Six, Suit::Diamonds))
+        );
+    }
+
+    #[test]
+    fn moon_offense_captures_qs_and_hearts_after_six_points() {
+        // South has already taken 6 sole heart points across two tricks, holds A♠/2♠ and master hearts
+        let mut t1 = Trick::new(PlayerPosition::South);
+        t1.play(PlayerPosition::South, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        t1.play(PlayerPosition::West, Card::new(Rank::Two, Suit::Hearts))
+            .unwrap();
+        t1.play(PlayerPosition::North, Card::new(Rank::Three, Suit::Hearts))
+            .unwrap();
+        t1.play(PlayerPosition::East, Card::new(Rank::Four, Suit::Hearts))
+            .unwrap();
+
+        let mut t2 = Trick::new(PlayerPosition::South);
+        t2.play(PlayerPosition::South, Card::new(Rank::King, Suit::Hearts))
+            .unwrap();
+        t2.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Hearts))
+            .unwrap();
+        t2.play(PlayerPosition::North, Card::new(Rank::Six, Suit::Clubs))
+            .unwrap();
+        t2.play(PlayerPosition::East, Card::new(Rank::Seven, Suit::Clubs))
+            .unwrap();
+
+        let mut current = Trick::new(PlayerPosition::North);
+        current
+            .play(PlayerPosition::North, Card::new(Rank::Ten, Suit::Spades))
+            .unwrap();
+        current
+            .play(PlayerPosition::East, Card::new(Rank::Queen, Suit::Spades))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Two, Suit::Diamonds)]),
+            Hand::with_cards(vec![Card::new(Rank::Three, Suit::Diamonds)]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Ace, Suit::Spades),
+                Card::new(Rank::Two, Suit::Spades),
+                Card::new(Rank::Queen, Suit::Hearts),
+                Card::new(Rank::Jack, Suit::Hearts),
+                Card::new(Rank::Ten, Suit::Hearts),
+            ]),
+            Hand::with_cards(vec![Card::new(Rank::Four, Suit::Spades)]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            current,
+            vec![t1, t2],
+            true,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            PlayerPosition::South,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        assert_eq!(determine_style(&ctx), BotStyle::AggressiveMoon);
+        let legal = legal_moves_for(&round, PlayerPosition::South);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Ace, Suit::Spades)),
+            "moon offense must capture Q♠ after 6 sole points"
+        );
+    }
+
+    #[test]
+    fn moon_defense_captures_heart_to_stop_shooter() {
+        // West has already taken Q♠ (13 pts), no one else has any points -> moon threat!
+        let mut t1 = Trick::new(PlayerPosition::West);
+        t1.play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Spades))
+            .unwrap();
+        t1.play(PlayerPosition::North, Card::new(Rank::Queen, Suit::Spades))
+            .unwrap();
+        t1.play(PlayerPosition::East, Card::new(Rank::Two, Suit::Spades))
+            .unwrap();
+        t1.play(PlayerPosition::South, Card::new(Rank::Three, Suit::Spades))
+            .unwrap();
+
+        let mut current = Trick::new(PlayerPosition::West);
+        current
+            .play(PlayerPosition::West, Card::new(Rank::Ten, Suit::Hearts))
+            .unwrap();
+        current
+            .play(PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts))
+            .unwrap();
+        current
+            .play(PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Four, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Five, Suit::Clubs)]),
+            Hand::with_cards(vec![
+                Card::new(Rank::King, Suit::Hearts),
+                Card::new(Rank::Four, Suit::Hearts),
+            ]),
+            Hand::with_cards(vec![Card::new(Rank::Six, Suit::Clubs)]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::West,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            current,
+            vec![t1],
+            true,
+        );
+        let scores = build_scores([20, 20, 20, 20]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            PlayerPosition::South,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal = legal_moves_for(&round, PlayerPosition::South);
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::King, Suit::Hearts)),
+            "moon defense must capture heart trick to break West's moon run"
+        );
+    }
+
+    #[test]
+    fn non_cheating_invariance_swapping_hidden_opponent_hands() {
+        // World A vs World B: identical public trick history, voids, scores, and South's hand,
+        // but North/East/West hidden cards are completely swapped!
+        let south_hand = vec![
+            Card::new(Rank::King, Suit::Diamonds),
+            Card::new(Rank::Six, Suit::Diamonds),
+            Card::new(Rank::Jack, Suit::Spades),
+            Card::new(Rank::Nine, Suit::Hearts),
+            Card::new(Rank::Four, Suit::Clubs),
+        ];
+
+        let round_a = build_round(
+            PlayerPosition::South,
+            [
+                vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Clubs),
+                ],
+                vec![
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Clubs),
+                ],
+                south_hand.clone(),
+                vec![
+                    Card::new(Rank::Queen, Suit::Diamonds),
+                    Card::new(Rank::King, Suit::Spades),
+                    Card::new(Rank::King, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Jack, Suit::Clubs),
+                ],
+            ],
+            &[],
+            true,
+        );
+
+        let round_b = build_round(
+            PlayerPosition::South,
+            [
+                vec![
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Clubs),
+                ],
+                vec![
+                    Card::new(Rank::Queen, Suit::Diamonds),
+                    Card::new(Rank::King, Suit::Spades),
+                    Card::new(Rank::King, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Jack, Suit::Clubs),
+                ],
+                south_hand,
+                vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Clubs),
+                ],
+            ],
+            &[],
+            true,
+        );
+
+        let scores = build_scores([12, 30, 22, 45]);
+        let mut tracker_a = UnseenTracker::new();
+        tracker_a.reset_for_round(&round_a);
+        let mut tracker_b = UnseenTracker::new();
+        tracker_b.reset_for_round(&round_b);
+
+        let ctx_a = make_ctx(
+            PlayerPosition::South,
+            &round_a,
+            &scores,
+            &tracker_a,
+            BotDifficulty::NormalHeuristic,
+        );
+        let ctx_b = make_ctx(
+            PlayerPosition::South,
+            &round_b,
+            &scores,
+            &tracker_b,
+            BotDifficulty::NormalHeuristic,
+        );
+        let legal_a = legal_moves_for(&round_a, PlayerPosition::South);
+        let legal_b = legal_moves_for(&round_b, PlayerPosition::South);
+
+        assert_eq!(
+            PlayPlanner::choose(&legal_a, &ctx_a),
+            PlayPlanner::choose(&legal_b, &ctx_b)
+        );
+        assert_eq!(
+            PlayPlanner::explain_candidates(&legal_a, &ctx_a),
+            PlayPlanner::explain_candidates(&legal_b, &ctx_b)
+        );
+    }
+
+    #[test]
+    fn rotational_seat_invariance_picks_identical_card() {
+        let base_hands = [
+            vec![
+                Card::new(Rank::Queen, Suit::Hearts),
+                Card::new(Rank::Five, Suit::Hearts),
+                Card::new(Rank::Ace, Suit::Diamonds),
+                Card::new(Rank::Four, Suit::Spades),
+            ],
+            vec![
+                Card::new(Rank::Two, Suit::Diamonds),
+                Card::new(Rank::Three, Suit::Diamonds),
+                Card::new(Rank::Five, Suit::Spades),
+                Card::new(Rank::Six, Suit::Spades),
+            ],
+            vec![
+                Card::new(Rank::Seven, Suit::Diamonds),
+                Card::new(Rank::Eight, Suit::Diamonds),
+                Card::new(Rank::Seven, Suit::Spades),
+                Card::new(Rank::Eight, Suit::Spades),
+            ],
+            vec![
+                Card::new(Rank::Nine, Suit::Diamonds),
+                Card::new(Rank::Ten, Suit::Diamonds),
+                Card::new(Rank::Nine, Suit::Spades),
+                Card::new(Rank::Ten, Suit::Spades),
+            ],
+        ];
+        let base_scores = [25u32, 10, 40, 30];
+
+        let mut choices = Vec::new();
+        for rot in 0..4usize {
+            let mut rot_hands: [Vec<Card>; 4] = [vec![], vec![], vec![], vec![]];
+            let mut rot_scores = [0u32; 4];
+            for i in 0..4 {
+                let dst = (i + rot) % 4;
+                rot_hands[dst] = base_hands[i].clone();
+                rot_scores[dst] = base_scores[i];
+            }
+            let leader = PlayerPosition::from_index((2 + rot) % 4).unwrap();
+            let seat = PlayerPosition::from_index(rot).unwrap();
+            let plays = [
+                (leader, Card::new(Rank::Ten, Suit::Clubs)),
+                (leader.next(), Card::new(Rank::King, Suit::Clubs)),
+            ];
+            let round = build_round(leader, rot_hands, &plays, true);
+            let scores = build_scores(rot_scores);
+            let mut tracker = UnseenTracker::new();
+            tracker.reset_for_round(&round);
+            let ctx = make_ctx(
+                seat,
+                &round,
+                &scores,
+                &tracker,
+                BotDifficulty::NormalHeuristic,
+            );
+            let legal = legal_moves_for(&round, seat);
+            let chosen = PlayPlanner::choose(&legal, &ctx).unwrap();
+            // Also verify explain_candidates parity with choose
+            let explained = PlayPlanner::explain_candidates(&legal, &ctx);
+            assert_eq!(explained[0].0, chosen);
+            choices.push(chosen);
+        }
+
+        assert!(
+            choices.iter().all(|&c| c == choices[0]),
+            "expected identical choice across all 4 seat rotations, got {:?}",
+            choices
+        );
+    }
+
+    #[test]
     fn cautious_dumps_points_when_safe() {
         let seat = PlayerPosition::South;
         let round = build_round(
@@ -2239,10 +1721,7 @@ mod tests {
         let legal = legal_moves_for(&round, seat);
 
         let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        assert!(legal.len() >= 2);
-        assert_eq!(choice.suit, Suit::Hearts);
-        assert!(choice.rank >= Rank::Ten);
-        assert!(choice.penalty_value() > 0);
+        assert_eq!(choice, Card::new(Rank::Queen, Suit::Hearts));
     }
 
     #[test]
@@ -2280,24 +1759,21 @@ mod tests {
         let legal = legal_moves_for(&round, seat);
 
         let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        assert_ne!(choice, Card::new(Rank::King, Suit::Hearts));
-        assert!(choice.suit == Suit::Hearts);
+        assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
     }
 
     #[test]
     fn avoid_capture_when_we_are_near_100() {
-        // East (our seat) is near 100 and can either capture with a high heart or slough a low heart to avoid capture.
-        let _seat = PlayerPosition::East;
         let round = build_round(
             PlayerPosition::North,
             [
-                vec![Card::new(Rank::Ten, Suit::Hearts)], // North
-                vec![Card::new(Rank::Nine, Suit::Clubs)], // East
+                vec![Card::new(Rank::Ten, Suit::Hearts)],
+                vec![Card::new(Rank::Nine, Suit::Clubs)],
                 vec![
                     Card::new(Rank::Queen, Suit::Hearts),
                     Card::new(Rank::Two, Suit::Hearts),
-                ], // South (our seat)
-                vec![Card::new(Rank::Three, Suit::Clubs)], // West
+                ],
+                vec![Card::new(Rank::Three, Suit::Clubs)],
             ],
             &[
                 (PlayerPosition::North, Card::new(Rank::Ten, Suit::Hearts)),
@@ -2306,7 +1782,7 @@ mod tests {
             true,
         );
 
-        let scores = build_scores([40, 95, 60, 70]); // East near 100; South is us
+        let scores = build_scores([40, 95, 92, 70]);
         let mut tracker = UnseenTracker::new();
         tracker.reset_for_round(&round);
         let ctx = make_ctx(
@@ -2317,759 +1793,10 @@ mod tests {
             BotDifficulty::NormalHeuristic,
         );
         let legal = legal_moves_for(&round, PlayerPosition::South);
-        assert!(legal.contains(&Card::new(Rank::Queen, Suit::Hearts)));
-        assert!(legal.contains(&Card::new(Rank::Two, Suit::Hearts)));
-
-        let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        // Should prefer to avoid capturing by playing the low heart
-        assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
-    }
-
-    #[test]
-    fn followup_void_prefers_hearts_when_broken() {
-        // Setup: North leads King of Clubs, East plays Ace of Clubs (provisional winner East).
-        // South cannot follow clubs and has hearts available, hearts are broken.
-        // Expect: choose_followup_card for South dumps highest heart.
-        let starting = PlayerPosition::North;
-        let hearts = vec![
-            Card::new(Rank::Ten, Suit::Hearts),
-            Card::new(Rank::Seven, Suit::Hearts),
-        ];
-        let hands = [
-            vec![Card::new(Rank::Two, Suit::Spades)],   // North
-            vec![Card::new(Rank::Two, Suit::Diamonds)], // East
-            {
-                let mut v = hearts.clone();
-                v.push(Card::new(Rank::Five, Suit::Diamonds));
-                v
-            }, // South (no clubs)
-            vec![Card::new(Rank::Three, Suit::Spades)], // West
-        ];
-        let plays = [
-            (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
-            (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
-        ];
-        let round = build_round(starting, hands, &plays, true);
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::South,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            None,
-            true,
+        assert_eq!(
+            PlayPlanner::choose(&legal, &ctx),
+            Some(Card::new(Rank::Two, Suit::Hearts))
         );
-        assert_eq!(choice.suit, Suit::Hearts);
-        assert_eq!(choice.rank, Rank::Ten);
-    }
-
-    #[test]
-    fn followup_avoids_self_dump_when_origin_winning() {
-        // Setup similar to previous, but origin is the provisional winner (East).
-        // Expect: follower (South) avoids dumping hearts/QS and plays lowest non-penalty (diamond).
-        let starting = PlayerPosition::North;
-        let hands = [
-            vec![Card::new(Rank::Two, Suit::Spades)],   // North
-            vec![Card::new(Rank::Two, Suit::Diamonds)], // East
-            vec![
-                Card::new(Rank::Queen, Suit::Spades),
-                Card::new(Rank::Nine, Suit::Hearts),
-                Card::new(Rank::Three, Suit::Diamonds),
-            ], // South (no clubs)
-            vec![Card::new(Rank::Three, Suit::Spades)], // West
-        ];
-        let plays = [
-            (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
-            (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
-        ];
-        let round = build_round(starting, hands, &plays, true);
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::South,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::East,
-            None,
-            true,
-        );
-        assert_eq!(choice.suit, Suit::Diamonds);
-        assert_eq!(choice.rank, Rank::Three);
-    }
-
-    #[test]
-    fn followup_targets_leader_with_qs_when_possible() {
-        let starting = PlayerPosition::North;
-        let hands = [
-            vec![Card::new(Rank::Two, Suit::Spades)], // North
-            vec![Card::new(Rank::Ace, Suit::Clubs)],  // East (provisional winner)
-            vec![
-                Card::new(Rank::Queen, Suit::Spades),
-                Card::new(Rank::Nine, Suit::Hearts),
-                Card::new(Rank::Three, Suit::Diamonds),
-            ], // South (no clubs)
-            vec![Card::new(Rank::Three, Suit::Spades)], // West
-        ];
-        let plays = [
-            (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
-            (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
-        ];
-        let round = build_round(starting, hands, &plays, true);
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::South,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            Some(PlayerPosition::East),
-            true,
-        );
-        assert!(choice.is_queen_of_spades());
-    }
-
-    #[test]
-    fn followup_avoids_dump_to_non_leader() {
-        // East is provisional winner, but leader is West; avoid dumping QS to East, choose low non-penalty instead.
-        let starting = PlayerPosition::North;
-        let hands = [
-            vec![Card::new(Rank::Two, Suit::Spades)], // North
-            vec![Card::new(Rank::Ace, Suit::Clubs)],  // East (provisional winner)
-            vec![
-                Card::new(Rank::Queen, Suit::Spades),
-                Card::new(Rank::Nine, Suit::Hearts),
-                Card::new(Rank::Three, Suit::Diamonds),
-            ], // South (no clubs)
-            vec![Card::new(Rank::Three, Suit::Spades)], // West
-        ];
-        let plays = [
-            (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
-            (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
-        ];
-        let round = build_round(starting, hands, &plays, true);
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::South,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            Some(PlayerPosition::West), // Leader is West, not provisional winner
-            true,
-        );
-        // Policy: it's still fine to dump hearts when broken even if provisional winner isn't leader.
-        assert_eq!(choice.suit, Suit::Hearts);
-    }
-
-    #[test]
-    fn followup_targets_leader_with_hearts_when_qs_unavailable() {
-        let starting = PlayerPosition::North;
-        let hands = [
-            vec![Card::new(Rank::Two, Suit::Spades)], // North
-            vec![Card::new(Rank::Ace, Suit::Clubs)],  // East (provisional winner)
-            vec![
-                Card::new(Rank::Ten, Suit::Hearts),
-                Card::new(Rank::Nine, Suit::Hearts),
-                Card::new(Rank::Three, Suit::Diamonds),
-            ], // South (no clubs, no QS)
-            vec![Card::new(Rank::Three, Suit::Spades)], // West
-        ];
-        let plays = [
-            (PlayerPosition::North, Card::new(Rank::King, Suit::Clubs)),
-            (PlayerPosition::East, Card::new(Rank::Ace, Suit::Clubs)),
-        ];
-        let round = build_round(starting, hands, &plays, true);
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::South,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            Some(PlayerPosition::East),
-            true,
-        );
-        assert_eq!(choice.suit, Suit::Hearts);
-        assert_eq!(choice.rank, Rank::Ten);
-    }
-
-    #[test]
-    fn stage2_avoid_heavy_dump_after_moon_bust() {
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-            std::env::set_var("MDH_HARD_TEST_STEPS", "80");
-            std::env::set_var("MDH_STAGE2_AVOID_DUMP_GAP", "1");
-            std::env::set_var("MDH_STAGE2_ROUND_GAP_CAP", "1");
-            std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-            std::env::set_var("MDH_TEST_TRACE_FOLLOWUP", "1");
-        }
-
-        let mut prev = Trick::new(PlayerPosition::West);
-        prev.play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts))
-            .unwrap();
-
-        let mut current = Trick::new(PlayerPosition::West);
-        current
-            .play(PlayerPosition::West, Card::new(Rank::King, Suit::Clubs))
-            .unwrap();
-        current
-            .play(PlayerPosition::North, Card::new(Rank::Ace, Suit::Clubs))
-            .unwrap();
-        current
-            .play(PlayerPosition::East, Card::new(Rank::Six, Suit::Hearts))
-            .unwrap();
-
-        let hands = [
-            Hand::with_cards(vec![Card::new(Rank::Four, Suit::Clubs)]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Seven, Suit::Diamonds),
-                Card::new(Rank::Six, Suit::Hearts),
-            ]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Queen, Suit::Spades),
-                Card::new(Rank::Nine, Suit::Hearts),
-                Card::new(Rank::Two, Suit::Diamonds),
-            ]),
-            Hand::with_cards(vec![Card::new(Rank::Five, Suit::Clubs)]),
-        ];
-        let round = RoundState::from_hands_with_state(
-            hands,
-            PlayerPosition::West,
-            PassingDirection::Hold,
-            RoundPhase::Playing,
-            current,
-            vec![prev],
-            true,
-        );
-        let seat = PlayerPosition::South;
-        assert!(super::hard_stage2_enabled());
-        assert_eq!(super::stage2_round_gap_cap(), 1);
-        assert_eq!(super::stage2_avoid_dump_gap(), 1);
-        let totals = round.penalty_totals();
-        assert_eq!(totals[PlayerPosition::West.index()], 4);
-        assert_eq!(totals[seat.index()], 0);
-
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        tracker.set_moon_state(seat, MoonState::Committed);
-
-        let choice = super::choose_followup_card(
-            &round,
-            seat,
-            BotStyle::Cautious,
-            Some(&tracker),
-            seat,
-            Some(PlayerPosition::West),
-            true,
-        );
-        assert_eq!(choice, Card::new(Rank::Two, Suit::Diamonds));
-
-        unsafe {
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-            std::env::remove_var("MDH_HARD_TEST_STEPS");
-            std::env::remove_var("MDH_STAGE2_AVOID_DUMP_GAP");
-            std::env::remove_var("MDH_STAGE2_ROUND_GAP_CAP");
-            std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-            std::env::remove_var("MDH_TEST_TRACE_FOLLOWUP");
-        }
-    }
-
-    #[test]
-    fn stage2_follow_limit_halts_simulation() {
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-            std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-            std::env::set_var("MDH_HARD_TEST_STEPS", "80");
-        }
-        let starting = PlayerPosition::West;
-        let hands = [
-            vec![
-                Card::new(Rank::Queen, Suit::Hearts),
-                Card::new(Rank::Ten, Suit::Hearts),
-            ],
-            vec![
-                Card::new(Rank::Jack, Suit::Hearts),
-                Card::new(Rank::Nine, Suit::Hearts),
-            ],
-            vec![
-                Card::new(Rank::Eight, Suit::Hearts),
-                Card::new(Rank::Seven, Suit::Hearts),
-            ],
-            vec![
-                Card::new(Rank::Ace, Suit::Hearts),
-                Card::new(Rank::King, Suit::Hearts),
-            ],
-        ];
-        let round = build_round(starting, hands, &[], true);
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        let seat = PlayerPosition::West;
-
-        unsafe {
-            std::env::set_var("MDH_STAGE2_MUST_LOSE_MAXTRICKS", "4");
-        }
-        let sim_long = super::simulate_lead_outcome(
-            &round,
-            Some(&tracker),
-            seat,
-            Card::new(Rank::Ace, Suit::Hearts),
-            BotStyle::Cautious,
-            seat,
-            None,
-        )
-        .expect("simulation with large follow limit");
-
-        unsafe {
-            std::env::set_var("MDH_STAGE2_MUST_LOSE_MAXTRICKS", "0");
-        }
-        let sim_short = super::simulate_lead_outcome(
-            &round,
-            Some(&tracker),
-            seat,
-            Card::new(Rank::Ace, Suit::Hearts),
-            BotStyle::Cautious,
-            seat,
-            None,
-        )
-        .expect("simulation with zero follow limit");
-        assert!(
-            sim_long.seat_penalty_run > sim_short.seat_penalty_run,
-            "expected follow limit to reduce seat penalty accumulation (long={} short={})",
-            sim_long.seat_penalty_run,
-            sim_short.seat_penalty_run
-        );
-
-        unsafe {
-            std::env::remove_var("MDH_STAGE2_MUST_LOSE_MAXTRICKS");
-            std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-            std::env::remove_var("MDH_HARD_TEST_STEPS");
-        }
-    }
-
-    #[test]
-    fn stage2_near_cap_prefers_overcallable_zero_penalty() {
-        use hearts_core::model::trick::Trick;
-
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-            std::env::set_var("MDH_STAGE2_ROUND_GAP_CAP", "3");
-            std::env::set_var("MDH_STAGE2_AVOID_DUMP_GAP", "2");
-        }
-
-        let mut prev = Trick::new(PlayerPosition::North);
-        prev.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Hearts))
-            .unwrap();
-
-        let hands = [
-            Hand::with_cards(vec![
-                Card::new(Rank::Ace, Suit::Clubs),
-                Card::new(Rank::Seven, Suit::Diamonds),
-            ]),
-            Hand::with_cards(vec![Card::new(Rank::King, Suit::Diamonds)]),
-            Hand::with_cards(vec![Card::new(Rank::Two, Suit::Spades)]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Ten, Suit::Clubs),
-                Card::new(Rank::Queen, Suit::Diamonds),
-                Card::new(Rank::Ace, Suit::Spades),
-            ]),
-        ];
-        let round = RoundState::from_hands_with_state(
-            hands,
-            PlayerPosition::West,
-            PassingDirection::Hold,
-            RoundPhase::Playing,
-            Trick::new(PlayerPosition::West),
-            vec![prev],
-            true,
-        );
-
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::West,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            Some(PlayerPosition::West),
-            true,
-        );
-        assert_eq!(choice, Card::new(Rank::Ten, Suit::Clubs));
-
-        unsafe {
-            std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-            std::env::remove_var("MDH_STAGE2_ROUND_GAP_CAP");
-            std::env::remove_var("MDH_STAGE2_AVOID_DUMP_GAP");
-        }
-    }
-
-    #[test]
-    fn stage2_avoid_dump_discards_low_penalty_when_gap_zero() {
-        use hearts_core::model::trick::Trick;
-
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-            std::env::set_var("MDH_STAGE2_ROUND_GAP_CAP", "4");
-            std::env::set_var("MDH_STAGE2_AVOID_DUMP_GAP", "3");
-        }
-
-        let mut trick1 = Trick::new(PlayerPosition::South);
-        trick1
-            .play(PlayerPosition::South, Card::new(Rank::Queen, Suit::Hearts))
-            .unwrap();
-        trick1
-            .play(PlayerPosition::West, Card::new(Rank::Ten, Suit::Hearts))
-            .unwrap();
-        trick1
-            .play(PlayerPosition::North, Card::new(Rank::Jack, Suit::Hearts))
-            .unwrap();
-        trick1
-            .play(PlayerPosition::East, Card::new(Rank::Two, Suit::Hearts))
-            .unwrap();
-
-        let mut trick2 = Trick::new(PlayerPosition::West);
-        trick2
-            .play(PlayerPosition::West, Card::new(Rank::Queen, Suit::Spades))
-            .unwrap();
-        trick2
-            .play(PlayerPosition::North, Card::new(Rank::Ace, Suit::Spades))
-            .unwrap();
-        trick2
-            .play(PlayerPosition::East, Card::new(Rank::Three, Suit::Spades))
-            .unwrap();
-        trick2
-            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Spades))
-            .unwrap();
-
-        let mut current = Trick::new(PlayerPosition::West);
-        current
-            .play(PlayerPosition::West, Card::new(Rank::Two, Suit::Clubs))
-            .unwrap();
-        current
-            .play(PlayerPosition::North, Card::new(Rank::Five, Suit::Clubs))
-            .unwrap();
-
-        let hands = [
-            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Clubs)]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Three, Suit::Diamonds),
-                Card::new(Rank::Ten, Suit::Hearts),
-                Card::new(Rank::Ace, Suit::Hearts),
-            ]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Six, Suit::Clubs),
-                Card::new(Rank::Eight, Suit::Clubs),
-            ]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Four, Suit::Diamonds),
-                Card::new(Rank::Nine, Suit::Diamonds),
-            ]),
-        ];
-
-        let round = RoundState::from_hands_with_state(
-            hands,
-            PlayerPosition::West,
-            PassingDirection::Hold,
-            RoundPhase::Playing,
-            current,
-            vec![trick1, trick2],
-            true,
-        );
-
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::East,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::East,
-            Some(PlayerPosition::West),
-            true,
-        );
-        assert_eq!(choice, Card::new(Rank::Three, Suit::Diamonds));
-
-        unsafe {
-            std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-            std::env::remove_var("MDH_STAGE2_ROUND_GAP_CAP");
-            std::env::remove_var("MDH_STAGE2_AVOID_DUMP_GAP");
-        }
-    }
-
-    #[test]
-    fn stage2_near_cap_falls_back_to_lowest_penalty_overcallable() {
-        use hearts_core::model::trick::Trick;
-
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-            std::env::set_var("MDH_STAGE2_ROUND_GAP_CAP", "2");
-        }
-
-        let mut prev = Trick::new(PlayerPosition::South);
-        prev.play(PlayerPosition::South, Card::new(Rank::Ten, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::West, Card::new(Rank::Jack, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::North, Card::new(Rank::Queen, Suit::Hearts))
-            .unwrap();
-        prev.play(PlayerPosition::East, Card::new(Rank::King, Suit::Hearts))
-            .unwrap();
-
-        let hands = [
-            Hand::with_cards(vec![Card::new(Rank::Ace, Suit::Hearts)]),
-            Hand::with_cards(vec![Card::new(Rank::Nine, Suit::Spades)]),
-            Hand::with_cards(vec![Card::new(Rank::Eight, Suit::Spades)]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Ten, Suit::Hearts),
-                Card::new(Rank::Two, Suit::Diamonds),
-            ]),
-        ];
-
-        let round = RoundState::from_hands_with_state(
-            hands,
-            PlayerPosition::West,
-            PassingDirection::Hold,
-            RoundPhase::Playing,
-            Trick::new(PlayerPosition::West),
-            vec![prev],
-            true,
-        );
-
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::West,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            Some(PlayerPosition::West),
-            true,
-        );
-        assert_eq!(choice, Card::new(Rank::Ten, Suit::Hearts));
-
-        unsafe {
-            std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-            std::env::remove_var("MDH_STAGE2_ROUND_GAP_CAP");
-        }
-    }
-
-    #[test]
-    fn stage2_runaway_leader_forces_low_overcall() {
-        use hearts_core::model::trick::Trick;
-
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-            std::env::set_var("MDH_STAGE2_ROUND_GAP_CAP", "4");
-        }
-
-        let mut trick1 = Trick::new(PlayerPosition::West);
-        trick1
-            .play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Hearts))
-            .unwrap();
-        trick1
-            .play(PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts))
-            .unwrap();
-        trick1
-            .play(PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts))
-            .unwrap();
-        trick1
-            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts))
-            .unwrap();
-
-        let mut trick2 = Trick::new(PlayerPosition::West);
-        trick2
-            .play(PlayerPosition::West, Card::new(Rank::Queen, Suit::Spades))
-            .unwrap();
-        trick2
-            .play(PlayerPosition::North, Card::new(Rank::Two, Suit::Spades))
-            .unwrap();
-        trick2
-            .play(PlayerPosition::East, Card::new(Rank::Three, Suit::Spades))
-            .unwrap();
-        trick2
-            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Spades))
-            .unwrap();
-
-        let mut current = Trick::new(PlayerPosition::West);
-        current
-            .play(PlayerPosition::West, Card::new(Rank::Jack, Suit::Hearts))
-            .unwrap();
-        current
-            .play(PlayerPosition::North, Card::new(Rank::Seven, Suit::Hearts))
-            .unwrap();
-
-        let hands = [
-            Hand::with_cards(vec![Card::new(Rank::Two, Suit::Diamonds)]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Queen, Suit::Hearts),
-                Card::new(Rank::King, Suit::Hearts),
-            ]),
-            Hand::with_cards(vec![Card::new(Rank::Three, Suit::Clubs)]),
-            Hand::with_cards(vec![Card::new(Rank::Nine, Suit::Clubs)]),
-        ];
-
-        let round = RoundState::from_hands_with_state(
-            hands,
-            PlayerPosition::West,
-            PassingDirection::Hold,
-            RoundPhase::Playing,
-            current,
-            vec![trick1, trick2],
-            true,
-        );
-
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::East,
-            BotStyle::Cautious,
-            None,
-            PlayerPosition::West,
-            Some(PlayerPosition::West),
-            true,
-        );
-        assert_eq!(choice, Card::new(Rank::Queen, Suit::Hearts));
-
-        unsafe {
-            std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-            std::env::remove_var("MDH_STAGE2_ROUND_GAP_CAP");
-        }
-    }
-
-    #[test]
-    fn lead_simulation_avoids_penalty_when_followers_duck() {
-        let _env = env_lock();
-        unsafe {
-            std::env::set_var("MDH_TEST_PERMISSIVE_LEGAL", "1");
-            std::env::set_var("MDH_STAGE2_MUST_LOSE_MAXTRICKS", "0");
-        }
-        let starting = PlayerPosition::West;
-        let hands = [
-            Hand::with_cards(vec![
-                Card::new(Rank::Ace, Suit::Clubs),
-                Card::new(Rank::Five, Suit::Spades),
-                Card::new(Rank::Two, Suit::Diamonds),
-            ]),
-            Hand::with_cards(vec![
-                Card::new(Rank::Ace, Suit::Diamonds),
-                Card::new(Rank::Four, Suit::Spades),
-            ]),
-            Hand::with_cards(vec![Card::new(Rank::Three, Suit::Diamonds)]),
-            Hand::with_cards(vec![
-                Card::new(Rank::King, Suit::Diamonds),
-                Card::new(Rank::Three, Suit::Clubs),
-                Card::new(Rank::Four, Suit::Spades),
-            ]),
-        ];
-        let mut history_trick = Trick::new(PlayerPosition::West);
-        history_trick
-            .play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Spades))
-            .unwrap();
-        history_trick
-            .play(PlayerPosition::North, Card::new(Rank::King, Suit::Spades))
-            .unwrap();
-        history_trick
-            .play(PlayerPosition::East, Card::new(Rank::Queen, Suit::Spades))
-            .unwrap();
-        history_trick
-            .play(PlayerPosition::South, Card::new(Rank::Two, Suit::Spades))
-            .unwrap();
-
-        let round = RoundState::from_hands_with_state(
-            hands,
-            starting,
-            PassingDirection::Hold,
-            RoundPhase::Playing,
-            Trick::new(starting),
-            vec![history_trick],
-            true,
-        );
-        assert!(
-            round
-                .hand(PlayerPosition::North)
-                .contains(Card::new(Rank::Ace, Suit::Clubs)),
-            "expected North to hold Ace of Clubs"
-        );
-        let totals = round.penalty_totals();
-        assert_eq!(totals[PlayerPosition::West.index()], 13);
-
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-
-        let sim_three = super::simulate_lead_outcome(
-            &round,
-            Some(&tracker),
-            PlayerPosition::West,
-            Card::new(Rank::Three, Suit::Clubs),
-            BotStyle::Cautious,
-            PlayerPosition::West,
-            None,
-        )
-        .expect("simulation for 3C");
-        assert_ne!(sim_three.winner, PlayerPosition::West);
-        assert_eq!(sim_three.trick_penalties, 0);
-        assert_eq!(sim_three.seat_penalty_run, 0);
-
-        let sim_king = super::simulate_lead_outcome(
-            &round,
-            Some(&tracker),
-            PlayerPosition::West,
-            Card::new(Rank::King, Suit::Diamonds),
-            BotStyle::Cautious,
-            PlayerPosition::West,
-            None,
-        )
-        .expect("simulation for KD");
-        assert_ne!(sim_king.winner, PlayerPosition::West);
-        assert_eq!(sim_king.trick_penalties, 0);
-        assert_eq!(sim_king.seat_penalty_run, 0);
-
-        let sim_four = super::simulate_lead_outcome(
-            &round,
-            Some(&tracker),
-            PlayerPosition::West,
-            Card::new(Rank::Four, Suit::Spades),
-            BotStyle::Cautious,
-            PlayerPosition::West,
-            None,
-        )
-        .expect("simulation for 4S");
-        assert_ne!(sim_four.winner, PlayerPosition::West);
-
-        let choice = super::choose_followup_card(
-            &round,
-            PlayerPosition::West,
-            BotStyle::Cautious,
-            Some(&tracker),
-            PlayerPosition::West,
-            None,
-            true,
-        );
-        let sim_choice = super::simulate_lead_outcome(
-            &round,
-            Some(&tracker),
-            PlayerPosition::West,
-            choice,
-            BotStyle::Cautious,
-            PlayerPosition::West,
-            None,
-        )
-        .expect("simulation for chosen card");
-        assert_ne!(sim_choice.winner, PlayerPosition::West);
-        assert_eq!(sim_choice.trick_penalties, 0);
-        unsafe {
-            std::env::remove_var("MDH_TEST_PERMISSIVE_LEGAL");
-            std::env::remove_var("MDH_STAGE2_MUST_LOSE_MAXTRICKS");
-        }
     }
 
     #[test]
@@ -3119,194 +1846,49 @@ mod tests {
     }
 
     #[test]
-    fn play_tracker_considers_unseen() {
+    fn play_lead_unbroken_hearts_and_early_caution() {
         let seat = PlayerPosition::South;
-        let round = build_round(
-            seat,
-            [
-                vec![Card::new(Rank::Two, Suit::Clubs)],
-                vec![Card::new(Rank::Three, Suit::Diamonds)],
-                vec![
-                    Card::new(Rank::Seven, Suit::Hearts),
-                    Card::new(Rank::Four, Suit::Clubs),
+        for broken in [false, true] {
+            let round = build_round(
+                seat,
+                [
+                    vec![Card::new(Rank::Two, Suit::Clubs)],
+                    vec![Card::new(Rank::Three, Suit::Diamonds)],
+                    vec![
+                        Card::new(Rank::Queen, Suit::Hearts),
+                        Card::new(Rank::Four, Suit::Clubs),
+                    ],
+                    vec![Card::new(Rank::Six, Suit::Spades)],
                 ],
-                vec![Card::new(Rank::Five, Suit::Spades)],
-            ],
-            &[],
-            false,
-        );
-        let scores = build_scores([20, 18, 22, 16]);
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        let ctx_unseen = make_ctx(
-            seat,
-            &round,
-            &scores,
-            &tracker,
-            BotDifficulty::NormalHeuristic,
-        );
-        let style = determine_style(&ctx_unseen);
-        let heart = Card::new(Rank::Seven, Suit::Hearts);
-
-        let score_unseen = super::score_candidate_for_tests(heart, &ctx_unseen, style);
-
-        let mut tracker_seen = tracker.clone();
-        tracker_seen.note_card_revealed(heart);
-        let ctx_seen = make_ctx(
-            seat,
-            &round,
-            &scores,
-            &tracker_seen,
-            BotDifficulty::NormalHeuristic,
-        );
-        let score_seen = super::score_candidate_for_tests(heart, &ctx_seen, style);
-
-        assert!(score_unseen > score_seen);
+                &[],
+                broken,
+            );
+            let scores = build_scores([20, 18, 24, 19]);
+            let mut tracker = UnseenTracker::new();
+            tracker.reset_for_round(&round);
+            let ctx = make_ctx(
+                seat,
+                &round,
+                &scores,
+                &tracker,
+                BotDifficulty::NormalHeuristic,
+            );
+            let legal = legal_moves_for(&round, seat);
+            let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
+            assert_ne!(choice.suit, Suit::Hearts);
+        }
     }
 
     #[test]
-    fn play_lead_unbroken_hearts() {
-        let seat = PlayerPosition::South;
+    fn hunt_leader_does_not_suicide_lead_ace_hearts() {
+        let seat = PlayerPosition::East;
         let round = build_round(
             seat,
             [
-                vec![Card::new(Rank::Two, Suit::Clubs)],
-                vec![Card::new(Rank::Three, Suit::Diamonds)],
-                vec![
-                    Card::new(Rank::Queen, Suit::Hearts),
-                    Card::new(Rank::Four, Suit::Clubs),
-                ],
-                vec![Card::new(Rank::Six, Suit::Spades)],
-            ],
-            &[],
-            false,
-        );
-        let scores = build_scores([20, 18, 24, 19]);
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        let ctx = make_ctx(
-            seat,
-            &round,
-            &scores,
-            &tracker,
-            BotDifficulty::NormalHeuristic,
-        );
-        let legal = legal_moves_for(&round, seat);
-        let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        assert_ne!(choice.suit, Suit::Hearts);
-    }
-
-    #[test]
-    fn play_lead_moon_mode() {
-        let seat = PlayerPosition::South;
-        let round = build_round(
-            seat,
-            [
-                vec![Card::new(Rank::Two, Suit::Clubs)],
-                vec![Card::new(Rank::Three, Suit::Diamonds)],
+                vec![Card::new(Rank::Two, Suit::Hearts)],
                 vec![
                     Card::new(Rank::Ace, Suit::Hearts),
-                    Card::new(Rank::King, Suit::Hearts),
-                ],
-                vec![Card::new(Rank::Six, Suit::Spades)],
-            ],
-            &[],
-            false,
-        );
-        let scores = build_scores([18, 22, 20, 21]);
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        let ctx = make_ctx(
-            seat,
-            &round,
-            &scores,
-            &tracker,
-            BotDifficulty::NormalHeuristic,
-        );
-        let legal = legal_moves_for(&round, seat);
-        let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        assert!(legal.len() >= 2);
-        assert_eq!(choice.suit, Suit::Hearts);
-        assert!(choice.rank >= Rank::King);
-    }
-
-    #[test]
-    fn early_round_broken_hearts_avoid_cautious_lead() {
-        // Hearts are broken, but it's still early; in Cautious style, avoid leading hearts when a safe off-suit exists.
-        let seat = PlayerPosition::South;
-        let round = build_round(
-            seat,
-            [
-                vec![Card::new(Rank::Two, Suit::Clubs)],
-                vec![Card::new(Rank::Three, Suit::Diamonds)],
-                vec![
-                    Card::new(Rank::Queen, Suit::Hearts),
-                    Card::new(Rank::Four, Suit::Clubs),
-                ],
-                vec![Card::new(Rank::Six, Suit::Spades)],
-            ],
-            &[],
-            true,
-        );
-        let scores = build_scores([20, 18, 24, 19]);
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        let ctx = make_ctx(
-            seat,
-            &round,
-            &scores,
-            &tracker,
-            BotDifficulty::NormalHeuristic,
-        );
-        let legal = legal_moves_for(&round, seat);
-        let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        // Even though hearts are broken, cautious lead should avoid hearts early when not hunting or mooning
-        assert_ne!(choice.suit, Suit::Hearts);
-    }
-
-    #[test]
-    fn play_hunt_avoids_self_dump() {
-        let seat = PlayerPosition::East;
-        let round = build_round(
-            PlayerPosition::North,
-            [
-                vec![Card::new(Rank::Ten, Suit::Hearts)],
-                vec![
-                    Card::new(Rank::Queen, Suit::Hearts),
-                    Card::new(Rank::Two, Suit::Hearts),
-                ],
-                vec![Card::new(Rank::Five, Suit::Clubs)],
-                vec![Card::new(Rank::Three, Suit::Hearts)],
-            ],
-            &[(PlayerPosition::North, Card::new(Rank::Ten, Suit::Hearts))],
-            true,
-        );
-        let scores = build_scores([20, 18, 22, 95]);
-        let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
-        let ctx = make_ctx(
-            seat,
-            &round,
-            &scores,
-            &tracker,
-            BotDifficulty::NormalHeuristic,
-        );
-        let legal = legal_moves_for(&round, seat);
-        assert!(legal.contains(&Card::new(Rank::Queen, Suit::Hearts)));
-        let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
-    }
-
-    #[test]
-    fn hunt_leader_feeds_points_to_player_near_target() {
-        let seat = PlayerPosition::East;
-        let round = build_round(
-            seat,
-            [
-                vec![Card::new(Rank::Ace, Suit::Hearts)],
-                vec![
-                    Card::new(Rank::Queen, Suit::Hearts),
-                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Clubs),
                     Card::new(Rank::Four, Suit::Clubs),
                 ],
                 vec![Card::new(Rank::Ten, Suit::Hearts)],
@@ -3315,7 +1897,8 @@ mod tests {
             &[],
             true,
         );
-        let scores = build_scores([95, 40, 45, 60]);
+        // East is in 1st place (20) and North is at 95 -> HuntLeader!
+        let scores = build_scores([95, 20, 45, 60]);
         let mut tracker = UnseenTracker::new();
         tracker.reset_for_round(&round);
         let ctx = make_ctx(
@@ -3325,9 +1908,53 @@ mod tests {
             &tracker,
             BotDifficulty::NormalHeuristic,
         );
+        assert_eq!(determine_style(&ctx), BotStyle::HuntLeader);
         let legal = legal_moves_for(&round, seat);
-
         let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-        assert_eq!(choice, Card::new(Rank::Queen, Suit::Hearts));
+        assert_ne!(
+            choice,
+            Card::new(Rank::Ace, Suit::Hearts),
+            "HuntLeader must never suicide-lead A♥ when it captures the trick itself"
+        );
+    }
+
+    #[test]
+    fn score_candidate_for_tests_matches_explain() {
+        let seat = PlayerPosition::South;
+        let round = build_round(
+            seat,
+            [
+                vec![Card::new(Rank::Two, Suit::Clubs)],
+                vec![Card::new(Rank::Three, Suit::Diamonds)],
+                vec![
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Clubs),
+                ],
+                vec![Card::new(Rank::Six, Suit::Spades)],
+            ],
+            &[],
+            true,
+        );
+        let scores = build_scores([20, 18, 24, 19]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let style = determine_style(&ctx);
+        let legal = legal_moves_for(&round, seat);
+        let explained = PlayPlanner::explain_candidates(&legal, &ctx);
+        for (card, score) in explained {
+            assert_eq!(score_candidate_for_tests(card, &ctx, style), score);
+        }
+        // Keep MoonState import tested
+        let mut t2 = tracker.clone();
+        t2.set_moon_state(seat, MoonState::Committed);
+        let ctx2 = make_ctx(seat, &round, &scores, &t2, BotDifficulty::NormalHeuristic);
+        assert_eq!(determine_style(&ctx2), BotStyle::AggressiveMoon);
     }
 }

@@ -52,28 +52,36 @@ fn scores(n: u32, e: u32, s: u32, w: u32) -> ScoreBoard {
 
 #[test]
 fn hard_avoids_feeding_nonleader_when_penalties_on_table() {
-    // West leads 5H; North plays 9H (provisional winner is North, a non-leader).
-    // East (our seat) is void in hearts and can dump QS or a safe club. West is scoreboard leader.
+    // Updated: previously had inverted leader semantics (called West=80 "leader" while North=40
+    // is actually leading!) and asserted holding Q♠ instead of sloughing it onto North.
+    // Verify:
+    // 1. In normal play with North (40 = match leader!) winning 9♥, Hard dumps Q♠ onto North!
+    // 2. When North is an active moon threat (Committed), Hard refuses to feed Q♠ and plays 5♣.
     let starting = PlayerPosition::West;
     let hands = [
-        vec![Card::new(Rank::Six, Suit::Spades)], // North
+        vec![Card::new(Rank::Six, Suit::Spades)], // North (match leader: 40)
         vec![
             Card::new(Rank::Queen, Suit::Spades),
             Card::new(Rank::Five, Suit::Clubs),
         ], // East (our seat), void hearts
         vec![Card::new(Rank::Four, Suit::Spades)], // South
-        vec![Card::new(Rank::Ace, Suit::Spades)], // West (leader)
+        vec![Card::new(Rank::Ace, Suit::Spades)], // West (last place: 80)
     ];
-    // Order from West: West -> North -> East -> South. We play after North.
     let plays = [
         (PlayerPosition::West, Card::new(Rank::Five, Suit::Hearts)),
         (PlayerPosition::North, Card::new(Rank::Nine, Suit::Hearts)),
     ];
     let round = build_round(starting, hands, &plays);
-    let scores = scores(40, 60, 45, 80); // West is scoreboard leader
+    let scores = scores(40, 60, 45, 80); // North=40 is actual match leader
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
     let seat = PlayerPosition::East;
+    let legal = round.legal_cards(seat);
+    assert!(
+        legal.contains(&Card::new(Rank::Queen, Suit::Spades))
+            && legal.contains(&Card::new(Rank::Five, Suit::Clubs))
+    );
+
     let ctx = BotContext::new(
         seat,
         &round,
@@ -82,25 +90,27 @@ fn hard_avoids_feeding_nonleader_when_penalties_on_table() {
         &tracker,
         BotDifficulty::FutureHard,
     );
-    let legal = {
-        round
-            .hand(seat)
-            .iter()
-            .copied()
-            .filter(|c| {
-                let mut p = round.clone();
-                p.play_card(seat, *c).is_ok()
-            })
-            .collect::<Vec<_>>()
-    };
-    assert!(
-        legal.contains(&Card::new(Rank::Queen, Suit::Spades))
-            && legal.contains(&Card::new(Rank::Five, Suit::Clubs))
-    );
     let choice = PlayPlannerHard::choose(&legal, &ctx).unwrap();
     assert_eq!(
         choice,
+        Card::new(Rank::Queen, Suit::Spades),
+        "Should dump QS onto the match leader (North)"
+    );
+
+    // If North is threatening a moon, do NOT feed Q♠ to North!
+    tracker.set_moon_state(PlayerPosition::North, hearts_app::bot::MoonState::Committed);
+    let ctx_moon = BotContext::new(
+        seat,
+        &round,
+        scores,
+        PassingDirection::Hold,
+        &tracker,
+        BotDifficulty::FutureHard,
+    );
+    let choice_moon = PlayPlannerHard::choose(&legal, &ctx_moon).unwrap();
+    assert_eq!(
+        choice_moon,
         Card::new(Rank::Five, Suit::Clubs),
-        "Should avoid feeding QS to non-leader when penalties on table"
+        "Should avoid feeding QS to a moon-threatening opponent"
     );
 }

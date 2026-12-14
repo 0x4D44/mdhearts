@@ -136,14 +136,15 @@ fn hard_constructed_midtrick_neartie_east_continuation_decides() {
             total_lose = total;
         }
     }
-    // Base should prefer losing (4♣) over capturing (K♣)
+    // Updated: in 4th seat on a 0-point club trick with [K♣, 4♣], base PlayPlanner now
+    // correctly sheds K♣ cleanly (base_cap > base_lose) instead of stranding bare K♣!
     assert!(
-        base_lose > base_cap,
-        "Expected base to prefer 4♣ over K♣ (avoid capture): base_lose={} base_cap={}",
-        base_lose,
-        base_cap
+        base_cap > base_lose,
+        "Expected base to prefer clean 4th-seat K♣ over ducking 4♣: base_cap={} base_lose={}",
+        base_cap,
+        base_lose
     );
-    // With continuation boost, total should flip to prefer capturing (K♣)
+    // With continuation boost, total still prefers capturing K♣
     assert!(
         total_cap > total_lose,
         "Expected boosted total to prefer K♣ over 4♣: total_cap={} total_lose={}",

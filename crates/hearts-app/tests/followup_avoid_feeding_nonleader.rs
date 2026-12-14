@@ -58,28 +58,30 @@ fn build_scores(values: [u32; 4]) -> ScoreBoard {
 
 #[test]
 fn avoid_feeding_nonleader_when_penalties_on_table() {
-    // West is the scoreboard leader. East leads a low heart (hearts already broken),
-    // provisional winner becomes East. Our seat (South) cannot follow and holds QS and a safe club.
-    // Since the leader (West) is not provisional winner, opponents should avoid dumping big penalties (QS)
-    // when there are already penalties on the table.
+    // Updated: previously asserted holding Q♠ on a 2-card hand instead of sloughing it
+    // off-suit onto East (and inverted leader semantics calling West=80 "leader").
+    // Correct Hearts strategy:
+    // 1. In normal play (no moon threat), sloughing Q♠ off-suit beats holding Q♠.
+    // 2. When East IS an active moon threat (sole holder of >= 8 penalty points),
+    //    we MUST refuse to feed Q♠ to East and play 5♣ instead!
     let starting = PlayerPosition::East;
     let our_seat = PlayerPosition::South;
     let hands = [
-        vec![Card::new(Rank::Two, Suit::Clubs)],  // North
-        vec![Card::new(Rank::Ten, Suit::Hearts)], // East leads hearts (penalties on table)
+        vec![Card::new(Rank::Two, Suit::Clubs)],
+        vec![Card::new(Rank::Ten, Suit::Hearts)],
         vec![
-            Card::new(Rank::Queen, Suit::Spades), // South (our seat) off-suit dump options
+            Card::new(Rank::Queen, Suit::Spades),
             Card::new(Rank::Five, Suit::Clubs),
         ],
-        vec![Card::new(Rank::Ace, Suit::Clubs)], // West (scoreboard leader)
+        vec![Card::new(Rank::Ace, Suit::Clubs)],
     ];
     let round = build_round(
         starting,
-        hands,
+        hands.clone(),
         &[(PlayerPosition::East, Card::new(Rank::Ten, Suit::Hearts))],
         true,
     );
-    let scores = build_scores([40, 60, 45, 80]); // West is leader
+    let scores = build_scores([40, 60, 45, 80]);
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
     let ctx = BotContext::new(
@@ -90,50 +92,29 @@ fn avoid_feeding_nonleader_when_penalties_on_table() {
         &tracker,
         BotDifficulty::NormalHeuristic,
     );
-
-    let legal = {
-        round
-            .hand(our_seat)
-            .iter()
-            .copied()
-            .filter(|card| {
-                let mut probe = round.clone();
-                probe.play_card(our_seat, *card).is_ok()
-            })
-            .collect::<Vec<_>>()
-    };
-    // Ensure both options exist
+    let legal = round.legal_cards(our_seat);
     assert!(legal.contains(&Card::new(Rank::Queen, Suit::Spades)));
     assert!(legal.contains(&Card::new(Rank::Five, Suit::Clubs)));
 
-    let explained = hearts_app::controller::GameController::new_from_match_state({
-        use hearts_core::game::match_state::MatchState;
-        let mut ms = MatchState::new(starting);
-        *ms.round_mut() = round.clone();
-        *ms.scores_mut() = scores;
-        ms
-    })
-    .explain_candidates_for(our_seat);
-    println!("Explained candidates:");
-    for (c, s) in explained.iter() {
-        println!("  {} => {}", c, s);
-    }
+    // Case 1: Normal play -> slough Q♠ off-suit!
+    assert_eq!(
+        PlayPlanner::choose(&legal, &ctx),
+        Some(Card::new(Rank::Queen, Suit::Spades))
+    );
 
-    // QS should not be favored (we avoid feeding a non-leader when penalties already on table)
-    let mut qs_score = None;
-    let mut safe_score = None;
-    for (c, s) in explained.iter() {
-        if *c == Card::new(Rank::Queen, Suit::Spades) {
-            qs_score = Some(*s);
-        }
-        if *c == Card::new(Rank::Five, Suit::Clubs) {
-            safe_score = Some(*s);
-        }
-    }
-    assert!(qs_score.is_some() && safe_score.is_some());
-    assert!(safe_score.unwrap() >= qs_score.unwrap());
-
-    // And the planner should choose the safe club over QS
-    let choice = PlayPlanner::choose(&legal, &ctx).unwrap();
-    assert_eq!(choice, Card::new(Rank::Five, Suit::Clubs));
+    // Case 2: East is actively shooting the moon (Committed / sole penalty taker) -> do NOT feed Q♠!
+    tracker.set_moon_state(PlayerPosition::East, hearts_app::bot::MoonState::Committed);
+    let ctx_moon = BotContext::new(
+        our_seat,
+        &round,
+        scores,
+        PassingDirection::Hold,
+        &tracker,
+        BotDifficulty::NormalHeuristic,
+    );
+    assert_eq!(
+        PlayPlanner::choose(&legal, &ctx_moon),
+        Some(Card::new(Rank::Five, Suit::Clubs)),
+        "Must NOT feed Q♠ to a moon-threatening opponent"
+    );
 }

@@ -428,89 +428,124 @@ impl GameController {
     }
 
     fn update_moon_states_after_trick(&mut self, winner: PlayerPosition, penalties: u8) {
-        // Stage 2 heuristic: commit if a seat shows sustained control early with low penalties; abort on loss of control or fragmented points.
+        // Strictly public moon inference: based ONLY on public trick history,
+        // penalty totals, tricks won, and high cards publicly played — never `round.hand(...)`.
         let round = self.match_state.round();
         let scores = self.match_state.scores();
         let cards_played = 52usize.saturating_sub(self.unseen_tracker.unseen_count());
         let totals = round.penalty_totals();
         let cfg = moon_cfg();
-        use hearts_core::model::rank::Rank;
-        use hearts_core::model::suit::Suit;
+
+        let mut tricks_won = [0u8; 4];
+        let mut high_wins = [0u8; 4];
+        for trick in round.trick_history() {
+            if let Some(w) = trick.winner() {
+                tricks_won[w.index()] = tricks_won[w.index()].saturating_add(1);
+                if trick
+                    .plays()
+                    .iter()
+                    .any(|p| p.position == w && p.card.rank >= Rank::Ten)
+                {
+                    high_wins[w.index()] = high_wins[w.index()].saturating_add(1);
+                }
+            }
+        }
 
         for seat in PlayerPosition::LOOP.iter().copied() {
             let state = self.unseen_tracker.moon_state(seat);
-            // Commit gate: winner of a clean, early trick, with good hearts capacity and some control history.
+            let my_total = totals[seat.index()];
+            let others_penalties: u32 = PlayerPosition::LOOP
+                .iter()
+                .copied()
+                .filter(|&p| p != seat)
+                .map(|p| totals[p.index()] as u32)
+                .sum();
+
+            // Any penalty taken by another seat makes shooting the moon impossible.
+            if others_penalties > 0 {
+                if state != MoonState::Inactive {
+                    Self::dbg(&format!(
+                        "mdhearts: moon ABORT for {:?} (others_penalties={}, my_total={})",
+                        seat, others_penalties, my_total
+                    ));
+                    self.unseen_tracker
+                        .set_moon_state(seat, MoonState::Inactive);
+                }
+                continue;
+            }
+
+            // Strongest public signal: sole accumulator of penalty points this round.
+            if my_total >= 8 {
+                if state != MoonState::Committed {
+                    Self::dbg(&format!(
+                        "mdhearts: moon {:?} -> Committed (seat={:?}, sole_penalties={})",
+                        state, seat, my_total
+                    ));
+                    self.unseen_tracker
+                        .set_moon_state(seat, MoonState::Committed);
+                }
+                continue;
+            }
+            if my_total >= 4 && seat == winner && penalties > 0 {
+                let next = if state == MoonState::Considering || state == MoonState::Committed {
+                    MoonState::Committed
+                } else {
+                    MoonState::Considering
+                };
+                if next != state {
+                    Self::dbg(&format!(
+                        "mdhearts: moon {:?} -> {:?} (seat={:?}, sole_penalties={})",
+                        state, next, seat, my_total
+                    ));
+                    self.unseen_tracker.set_moon_state(seat, next);
+                }
+                continue;
+            }
+
+            // Early control signal based solely on publicly won tricks and high cards played.
             if (state == MoonState::Inactive || state == MoonState::Considering)
                 && seat == winner
                 && penalties == 0
                 && cards_played <= cfg.commit_cards_played_max
                 && scores.score(seat) < cfg.commit_max_score
             {
-                let tricks_won = {
-                    let mut counts = [0u8; 4];
-                    for trick in round.trick_history() {
-                        if let Some(w) = trick.winner() {
-                            counts[w.index()] = counts[w.index()].saturating_add(1);
-                        }
-                    }
-                    counts[seat.index()]
-                };
-                let hand = round.hand(seat);
-                let hearts_in_hand = hand.iter().filter(|c| c.suit == Suit::Hearts).count();
-                let control_hearts = hand
-                    .iter()
-                    .filter(|c| c.suit == Suit::Hearts && c.rank >= Rank::Ten)
-                    .count();
-                if hearts_in_hand >= cfg.commit_min_hearts
-                    && control_hearts >= cfg.commit_min_control_hearts
-                {
-                    if tricks_won as usize >= cfg.commit_min_tricks_won as usize {
-                        let next = if state == MoonState::Considering {
-                            MoonState::Committed
-                        } else {
-                            MoonState::Considering
-                        };
-                        Self::dbg(&format!(
-                            "mdhearts: moon {:?} -> {:?} (seat={:?}, tricks_won={}, hearts={}, control_hearts={})",
-                            state, next, seat, tricks_won, hearts_in_hand, control_hearts
-                        ));
-                        self.unseen_tracker.set_moon_state(seat, next);
-                    } else if state == MoonState::Inactive && tricks_won >= 1 {
-                        Self::dbg(&format!(
-                            "mdhearts: moon {:?} -> Considering (seat={:?}, tricks_won={}, hearts={}, control_hearts={})",
-                            state, seat, tricks_won, hearts_in_hand, control_hearts
-                        ));
-                        self.unseen_tracker
-                            .set_moon_state(seat, MoonState::Considering);
-                    }
+                let won = tricks_won[seat.index()];
+                let high = high_wins[seat.index()];
+                if won >= cfg.commit_min_tricks_won && high >= 2 {
+                    let next = if state == MoonState::Considering {
+                        MoonState::Committed
+                    } else {
+                        MoonState::Considering
+                    };
+                    Self::dbg(&format!(
+                        "mdhearts: moon {:?} -> {:?} (seat={:?}, tricks_won={}, high_wins={})",
+                        state, next, seat, won, high
+                    ));
+                    self.unseen_tracker.set_moon_state(seat, next);
+                } else if state == MoonState::Inactive && won >= 1 && high >= 1 {
+                    Self::dbg(&format!(
+                        "mdhearts: moon {:?} -> Considering (seat={:?}, tricks_won={}, high_wins={})",
+                        state, seat, won, high
+                    ));
+                    self.unseen_tracker
+                        .set_moon_state(seat, MoonState::Considering);
                 }
             }
 
-            // Abort conditions for committed moon: lost control, opponents collected hearts, near-end, or too few hearts left
+            // Abort conditions for committed moon based strictly on public game state.
             if state == MoonState::Committed {
-                let my_total = totals[seat.index()];
-                let others_hearts: u32 = PlayerPosition::LOOP
-                    .iter()
-                    .copied()
-                    .filter(|&p| p != seat)
-                    .map(|p| totals[p.index()] as u32)
-                    .sum();
-                let near_end = cards_played >= cfg.abort_near_end_cards_played_min;
-                let lost_control_recent =
-                    cfg.abort_on_lost_control_clean && winner != seat && penalties == 0;
-                let hearts_left = round
-                    .hand(seat)
-                    .iter()
-                    .filter(|c| c.suit == Suit::Hearts)
-                    .count();
-                if others_hearts >= cfg.abort_others_hearts_min
+                let near_end = cards_played >= cfg.abort_near_end_cards_played_min && my_total < 13;
+                let lost_control_recent = cfg.abort_on_lost_control_clean
+                    && winner != seat
+                    && penalties == 0
+                    && my_total == 0;
+                if others_penalties >= cfg.abort_others_hearts_min
                     || near_end
                     || lost_control_recent
-                    || hearts_left < cfg.abort_min_hearts_left
                 {
                     Self::dbg(&format!(
-                        "mdhearts: moon ABORT for {:?} (others_hearts={}, near_end={}, lost_control={}, hearts_left={}, my_total={})",
-                        seat, others_hearts, near_end, lost_control_recent, hearts_left, my_total
+                        "mdhearts: moon ABORT for {:?} (others_penalties={}, near_end={}, lost_control={}, my_total={})",
+                        seat, others_penalties, near_end, lost_control_recent, my_total
                     ));
                     self.unseen_tracker
                         .set_moon_state(seat, MoonState::Inactive);
@@ -528,9 +563,10 @@ impl GameController {
         seat: PlayerPosition,
         cards: [Card; 3],
     ) -> Result<(), hearts_core::model::passing::PassingError> {
+        let target = self.match_state.round().passing_direction().target(seat);
         let result = self.match_state.round_mut().submit_pass(seat, cards);
         if result.is_ok() {
-            self.unseen_tracker.note_pass_selection(seat, &cards);
+            self.unseen_tracker.note_pass_selection(seat, target, cards);
         }
         result
     }

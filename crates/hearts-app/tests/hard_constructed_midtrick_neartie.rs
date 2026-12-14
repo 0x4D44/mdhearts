@@ -144,14 +144,15 @@ fn hard_constructed_midtrick_neartie_continuation_decides() {
             total_2 = total;
         }
     }
-    // Base should favor not capturing (2♦) over capturing (A♦)
+    // Updated: in 4th seat on a 0-point diamond trick with [A♦, 2♦], base PlayPlanner now
+    // correctly sheds dangerous A♦ cleanly (base_a > base_2) instead of stranding bare A♦!
     assert!(
-        base_2 > base_a,
-        "Expected base to prefer 2♦ over A♦ (avoid capture): base_2={} base_a={}",
-        base_2,
-        base_a
+        base_a > base_2,
+        "Expected base to prefer clean 4th-seat A♦ over ducking 2♦: base_a={} base_2={}",
+        base_a,
+        base_2
     );
-    // With continuation boost, total should flip in favor of A♦ (capture for lead/start bonus)
+    // With continuation boost, total still prefers A♦ (capture for clean shed + lead/start bonus)
     assert!(
         total_a > total_2,
         "Expected boosted total to prefer A♦ over 2♦: total_a={} total_2={}",

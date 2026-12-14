@@ -199,8 +199,10 @@ impl BeliefState {
 /// Represents a sampled world - a consistent distribution of unseen cards
 #[derive(Debug, Clone)]
 pub struct SampledWorld {
-    /// Hands for each player (only contains unseen cards that were sampled)
+    /// Sampled remaining hands for each opponent (empty for `our_seat`)
     pub hands: [Vec<Card>; 4],
+    /// The observer seat for which this world was sampled
+    pub our_seat: Option<PlayerPosition>,
     /// The seed used for this sample (for reproducibility in deterministic mode)
     pub seed: u64,
 }
@@ -215,6 +217,7 @@ impl SampledWorld {
     pub fn new() -> Self {
         Self {
             hands: [vec![], vec![], vec![], vec![]],
+            our_seat: None,
             seed: 0,
         }
     }
@@ -224,13 +227,16 @@ impl SampledWorld {
         &self.hands[seat.index()]
     }
 
-    /// Get full hand for a player by combining known cards with sampled cards
+    /// Get full hand for a player: exact known hand for `our_seat`, sampled hand for opponents.
     #[allow(dead_code)]
     pub fn full_hand(&self, seat: PlayerPosition, round: &RoundState) -> Hand {
-        let known_hand = round.hand(seat);
-        let mut all_cards: Vec<Card> = known_hand.iter().copied().collect();
-        all_cards.extend(self.hands[seat.index()].iter().copied());
-        Hand::with_cards(all_cards)
+        if self.our_seat == Some(seat) {
+            round.hand(seat).clone()
+        } else if self.our_seat.is_some() || !self.hands[seat.index()].is_empty() {
+            Hand::with_cards(self.hands[seat.index()].clone())
+        } else {
+            round.hand(seat).clone()
+        }
     }
 }
 
@@ -392,14 +398,19 @@ fn belief_cache_capacity_from_env() -> usize {
 
 /// Check if belief-weighted sampling is enabled (default: true)
 fn belief_weighted_sampling_enabled() -> bool {
-    match std::env::var("MDH_BELIEF_WEIGHTED_SAMPLING") {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| match std::env::var("MDH_BELIEF_WEIGHTED_SAMPLING") {
         Ok(val) => {
             let v = val.trim().to_ascii_lowercase();
             // Only disable if explicitly set to 0/false/off
             !matches!(v.as_str(), "0" | "false" | "off")
         }
         Err(_) => true, // Default enabled
-    }
+    })
+}
+
+fn canonical_card_key(card: Card) -> (u8, u8) {
+    (card.suit as u8, card.rank.value())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +427,12 @@ pub struct UnseenTracker {
     voids: [[bool; 4]; 4],
     // Moon attempt state per seat for Stage 2 heuristics
     moon: [MoonState; 4],
+    // Penalty points taken per seat this round (public information)
+    penalties_taken: [u8; 4],
+    // Still-unplayed cards passed from seat_a to seat_b: passed_to[from][to]
+    passed_to: [[Vec<Card>; 4]; 4],
+    // Still-unplayed cards received by seat_b from seat_a: received_from[to][from]
+    received_from: [[Vec<Card>; 4]; 4],
     beliefs: [BeliefState; 4],
     belief_cache: Arc<RwLock<BeliefCache>>,
     belief_cache_hits: AtomicUsize,
@@ -428,6 +445,9 @@ impl Clone for UnseenTracker {
             unseen: self.unseen.clone(),
             voids: self.voids,
             moon: self.moon,
+            penalties_taken: self.penalties_taken,
+            passed_to: self.passed_to.clone(),
+            received_from: self.received_from.clone(),
             beliefs: self.beliefs.clone(),
             belief_cache: Arc::clone(&self.belief_cache),
             belief_cache_hits: AtomicUsize::new(self.belief_cache_hits.load(Ordering::Relaxed)),
@@ -452,6 +472,9 @@ impl UnseenTracker {
             unseen: full_deck_cards().collect(),
             voids: [[false; 4]; 4],
             moon: [MoonState::Inactive; 4],
+            penalties_taken: [0; 4],
+            passed_to: array::from_fn(|_| array::from_fn(|_| Vec::new())),
+            received_from: array::from_fn(|_| array::from_fn(|_| Vec::new())),
             beliefs,
             belief_cache: Arc::new(RwLock::new(BeliefCache::new(cache_capacity))),
             belief_cache_hits: AtomicUsize::new(0),
@@ -472,7 +495,8 @@ impl UnseenTracker {
     }
 
     fn rebuild_beliefs_uniform(&mut self) {
-        let cards: Vec<Card> = self.unseen.iter().copied().collect();
+        let mut cards: Vec<Card> = self.unseen.iter().copied().collect();
+        cards.sort_by_key(|c| canonical_card_key(*c));
         for (idx, belief) in self.beliefs.iter_mut().enumerate() {
             let seat = PlayerPosition::from_index(idx).unwrap_or(PlayerPosition::North);
             *belief = BeliefState::new(seat);
@@ -480,26 +504,123 @@ impl UnseenTracker {
         }
     }
 
+    fn recompute_moon_likelihood(&mut self) {
+        let mut sole_taker: Option<usize> = None;
+        let mut taker_count = 0usize;
+        for (idx, &pts) in self.penalties_taken.iter().enumerate() {
+            if pts > 0 {
+                taker_count += 1;
+                sole_taker = Some(idx);
+            }
+        }
+        if taker_count == 1
+            && let Some(sole_idx) = sole_taker
+        {
+            let likelihood = (self.penalties_taken[sole_idx] as f32 / 26.0).clamp(0.0, 1.0);
+            for (idx, belief) in self.beliefs.iter_mut().enumerate() {
+                if idx == sole_idx {
+                    belief.set_moon_likelihood(likelihood);
+                } else {
+                    belief.set_moon_likelihood(0.0);
+                }
+            }
+        } else {
+            for belief in &mut self.beliefs {
+                belief.set_moon_likelihood(0.0);
+            }
+        }
+    }
+
     pub fn reset_for_round(&mut self, round: &RoundState) {
         self.unseen = full_deck_cards().collect();
         self.voids = [[false; 4]; 4];
         self.moon = [MoonState::Inactive; 4];
+        self.penalties_taken = [0; 4];
+        for row in &mut self.passed_to {
+            for list in row {
+                list.clear();
+            }
+        }
+        for row in &mut self.received_from {
+            for list in row {
+                list.clear();
+            }
+        }
         self.belief_cache_hits.store(0, Ordering::Relaxed);
         self.belief_cache_misses.store(0, Ordering::Relaxed);
         self.rebuild_beliefs_uniform();
         self.belief_cache.write().clear();
+
         for trick in round.trick_history() {
+            let lead_suit = trick.lead_suit();
             for play in trick.plays() {
                 self.note_card_revealed(play.card);
+                if let Some(lead) = lead_suit
+                    && play.card.suit != lead
+                {
+                    self.note_void(play.position, lead);
+                }
+            }
+            if let Some(winner) = trick.winner() {
+                let pts = trick.penalty_total();
+                self.penalties_taken[winner.index()] =
+                    self.penalties_taken[winner.index()].saturating_add(pts);
             }
         }
+        self.recompute_moon_likelihood();
+
+        let current_lead = round.current_trick().lead_suit();
         for play in round.current_trick().plays() {
             self.note_card_revealed(play.card);
+            if let Some(lead) = current_lead
+                && play.card.suit != lead
+            {
+                self.note_void(play.position, lead);
+            }
         }
     }
 
-    pub fn note_pass_selection(&mut self, _seat: PlayerPosition, _cards: &[Card]) {
-        // Passing moves cards between hidden hands; it should not reveal them.
+    /// Record private per-seat pass knowledge: `from` passed `cards` to `to`.
+    /// Passing moves cards between hidden hands and does not reveal them publicly.
+    pub fn note_pass_selection(
+        &mut self,
+        from: PlayerPosition,
+        to: PlayerPosition,
+        cards: [Card; 3],
+    ) {
+        if from == to {
+            return;
+        }
+        let mut tracked: Vec<Card> = cards
+            .into_iter()
+            .filter(|c| self.unseen.contains(c))
+            .collect();
+        tracked.sort_by_key(|c| canonical_card_key(*c));
+        tracked.dedup();
+        self.passed_to[from.index()][to.index()] = tracked.clone();
+        self.received_from[to.index()][from.index()] = tracked;
+    }
+
+    /// Returns still-unplayed cards that `from` passed to `to`.
+    #[allow(dead_code)]
+    pub fn known_passed_cards_to(&self, from: PlayerPosition, to: PlayerPosition) -> &[Card] {
+        &self.passed_to[from.index()][to.index()]
+    }
+
+    /// Returns still-unplayed cards that `to` received from `from`.
+    #[allow(dead_code)]
+    pub fn known_received_cards_from(&self, to: PlayerPosition, from: PlayerPosition) -> &[Card] {
+        &self.received_from[to.index()][from.index()]
+    }
+
+    /// Returns `Some(to)` if `observer` passed `card` to `to` and `card` is still unplayed.
+    pub fn known_holder(&self, observer: PlayerPosition, card: Card) -> Option<PlayerPosition> {
+        if !self.unseen.contains(&card) {
+            return None;
+        }
+        PlayerPosition::LOOP.iter().copied().find(|&to| {
+            to != observer && self.passed_to[observer.index()][to.index()].contains(&card)
+        })
     }
 
     pub fn note_card_played(&mut self, _seat: PlayerPosition, card: Card) {
@@ -510,6 +631,16 @@ impl UnseenTracker {
         self.unseen.remove(&card);
         for belief in &mut self.beliefs {
             belief.remove_card(card);
+        }
+        for row in &mut self.passed_to {
+            for list in row {
+                list.retain(|&c| c != card);
+            }
+        }
+        for row in &mut self.received_from {
+            for list in row {
+                list.retain(|&c| c != card);
+            }
         }
     }
 
@@ -544,7 +675,7 @@ impl UnseenTracker {
         plays: &[(PlayerPosition, Card)],
         winner: PlayerPosition,
         penalties: u8,
-        hearts_broken: bool,
+        _hearts_broken: bool,
     ) {
         if let Some((_, lead_card)) = plays.first() {
             let lead_suit = lead_card.suit;
@@ -554,19 +685,9 @@ impl UnseenTracker {
                 }
             }
         }
-        if penalties == 0 {
-            let belief = &mut self.beliefs[winner.index()];
-            let boosted = (belief.moon_likelihood() + 0.15).clamp(0.0, 1.0);
-            belief.set_moon_likelihood(boosted);
-            if hearts_broken {
-                let boosted = (belief.moon_likelihood() + 0.05).clamp(0.0, 1.0);
-                belief.set_moon_likelihood(boosted);
-            }
-        } else {
-            for seat in PlayerPosition::LOOP.iter().copied() {
-                self.beliefs[seat.index()].set_moon_likelihood(0.0);
-            }
-        }
+        self.penalties_taken[winner.index()] =
+            self.penalties_taken[winner.index()].saturating_add(penalties);
+        self.recompute_moon_likelihood();
     }
     pub fn set_moon_state(&mut self, seat: PlayerPosition, state: MoonState) {
         self.moon[seat.index()] = state;
@@ -644,156 +765,339 @@ impl UnseenTracker {
         &self,
         rng: &mut impl Rng,
         our_seat: PlayerPosition,
-        _round: &RoundState,
+        round: &RoundState,
     ) -> SampledWorld {
         let mut world = SampledWorld::new();
-        let seed = rng.r#gen();
-        world.seed = seed;
+        world.our_seat = Some(our_seat);
+        world.seed = rng.r#gen();
 
-        // Collect all unseen cards
-        let mut unseen_cards: Vec<Card> = self.unseen.iter().copied().collect();
+        let our_hand = round.hand(our_seat);
 
-        // Determine how many cards each player should get
-        // Each opponent should have approximately (unseen_count / 3) cards
-        let unseen_count = unseen_cards.len();
-        let base_per_player = unseen_count / 3;
-        let remainder = unseen_count % 3;
-
+        // Exact public opponent hand sizes
         let mut cards_per_player = [0usize; 4];
-        let mut remainder_assigned = 0usize;
+        let mut opponents = [PlayerPosition::North; 3];
+        let mut opp_len = 0usize;
         for seat in PlayerPosition::LOOP.iter().copied() {
             if seat == our_seat {
-                // We already know our hand, don't sample for ourselves
                 cards_per_player[seat.index()] = 0;
             } else {
-                // Other players get their fair share, distribute remainder evenly
-                let extra = if remainder_assigned < remainder { 1 } else { 0 };
-                remainder_assigned += extra;
-                cards_per_player[seat.index()] = base_per_player + extra;
+                cards_per_player[seat.index()] = round.hand(seat).len();
+                opponents[opp_len] = seat;
+                opp_len += 1;
             }
         }
 
-        if belief_weighted_sampling_enabled() {
-            // Belief-weighted sampling: sort cards by certainty (max probability spread)
-            // so that cards with clear ownership signals are assigned first
-            unseen_cards.sort_by(|a, b| {
-                let certainty_a = self.card_certainty(*a, our_seat);
-                let certainty_b = self.card_certainty(*b, our_seat);
-                // Sort descending by certainty (most certain first)
-                certainty_b
-                    .partial_cmp(&certainty_a)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        } else {
-            // Fallback: simple shuffle for backwards compatibility
-            unseen_cards.shuffle(rng);
+        // Collect all unseen cards EXCLUDING our_seat's known hand, canonically sorted
+        let mut pool: Vec<Card> = self
+            .unseen
+            .iter()
+            .copied()
+            .filter(|c| !our_hand.contains(*c))
+            .collect();
+        pool.sort_by_key(|c| canonical_card_key(*c));
+
+        // Lock any still-unplayed cards that `our_seat` passed to a target opponent
+        let mut locked: [Vec<Card>; 4] = [vec![], vec![], vec![], vec![]];
+        let mut locked_set: HashSet<Card> = HashSet::new();
+        for &target in &opponents {
+            for &card in &self.passed_to[our_seat.index()][target.index()] {
+                if !our_hand.contains(card)
+                    && self.unseen.contains(&card)
+                    && !locked_set.contains(&card)
+                    && !self.is_void(target, card.suit)
+                    && locked[target.index()].len() < cards_per_player[target.index()]
+                {
+                    locked[target.index()].push(card);
+                    locked_set.insert(card);
+                }
+            }
         }
+        let remaining_pool: Vec<Card> = pool
+            .into_iter()
+            .filter(|c| !locked_set.contains(c))
+            .collect();
+        let locked_counts: [usize; 4] = array::from_fn(|i| locked[i].len());
+        let total_capacity: usize = opponents.iter().map(|&s| cards_per_player[s.index()]).sum();
+        let locked_total: usize = opponents.iter().map(|&s| locked_counts[s.index()]).sum();
+        let cards_needed = total_capacity.saturating_sub(locked_total);
 
-        // Distribute cards respecting void constraints
-        let mut dealt = HashSet::new();
-        for card in &unseen_cards {
-            if dealt.contains(card) {
-                continue;
+        let use_belief_weights = belief_weighted_sampling_enabled();
+
+        // Precompute MRV eligibility count and certainty once per card (stack-only, zero sort-time allocations).
+        let card_meta: Vec<(Card, usize, f32)> = remaining_pool
+            .iter()
+            .copied()
+            .map(|card| {
+                let elig_count = opponents
+                    .iter()
+                    .filter(|&&s| cards_per_player[s.index()] > 0 && !self.is_void(s, card.suit))
+                    .count();
+                let cert = if use_belief_weights {
+                    self.card_certainty(card, our_seat)
+                } else {
+                    0.0
+                };
+                (card, elig_count, cert)
+            })
+            .collect();
+
+        let max_attempts = 16usize;
+        let mut best_hands = locked.clone();
+        let mut best_violations = usize::MAX;
+        let mut perm: Vec<usize> = (0..card_meta.len()).collect();
+        let mut rank_pos = vec![0usize; card_meta.len()];
+        let mut order: Vec<usize> = (0..card_meta.len()).collect();
+
+        for _ in 0..max_attempts {
+            let mut hands = locked.clone();
+            let mut violations = 0usize;
+            let mut dealt_count = 0usize;
+
+            if cards_needed == 0 {
+                best_hands = hands;
+                break;
             }
 
-            // Find which players can receive this card (not void in its suit, have capacity)
-            let mut eligible: Vec<PlayerPosition> = PlayerPosition::LOOP
-                .iter()
-                .copied()
-                .filter(|&seat| {
-                    seat != our_seat
-                        && !self.is_void(seat, card.suit)
-                        && world.hands[seat.index()].len() < cards_per_player[seat.index()]
-                })
-                .collect();
-
-            if eligible.is_empty() {
-                // If no one is eligible due to voids/capacity, relax constraints
-                eligible = PlayerPosition::LOOP
-                    .iter()
-                    .copied()
-                    .filter(|&seat| {
-                        seat != our_seat
-                            && world.hands[seat.index()].len() < cards_per_player[seat.index()]
-                    })
-                    .collect();
+            // Deterministic tie-break permutation driven solely by `rng` over canonically sorted pool
+            for (i, slot) in perm.iter_mut().enumerate() {
+                *slot = i;
             }
-
-            if eligible.is_empty() {
-                // Still no one eligible (all full), give to anyone except ourselves
-                eligible = PlayerPosition::LOOP
-                    .iter()
-                    .copied()
-                    .filter(|&seat| seat != our_seat)
-                    .collect();
+            perm.shuffle(rng);
+            for (pos, &orig_idx) in perm.iter().enumerate() {
+                rank_pos[orig_idx] = pos;
             }
-
-            if !eligible.is_empty() {
-                // Weight by belief probability
-                let weights: Vec<f32> = eligible
-                    .iter()
-                    .map(|&seat| {
-                        let base_prob = self.beliefs[seat.index()]
-                            .card_probability(*card)
-                            .max(0.001);
-                        // Apply void penalty - if player is void in this suit, use minimum weight
-                        if self.is_void(seat, card.suit) {
-                            0.001
+            for (i, slot) in order.iter_mut().enumerate() {
+                *slot = i;
+            }
+            order.sort_by(|&a, &b| {
+                let (_, elig_a, cert_a) = card_meta[a];
+                let (_, elig_b, cert_b) = card_meta[b];
+                elig_a
+                    .cmp(&elig_b)
+                    .then_with(|| {
+                        if use_belief_weights {
+                            cert_b.total_cmp(&cert_a)
                         } else {
-                            base_prob
+                            std::cmp::Ordering::Equal
                         }
                     })
-                    .collect();
+                    .then_with(|| rank_pos[a].cmp(&rank_pos[b]))
+            });
 
-                let total_weight: f32 = weights.iter().sum();
-                let roll = rng.r#gen::<f32>() * total_weight;
-                let mut cumulative = 0.0;
-                let mut chosen_seat = eligible[0];
+            for &idx in &order {
+                if dealt_count >= cards_needed {
+                    break;
+                }
+                let card = card_meta[idx].0;
 
-                for (i, &seat) in eligible.iter().enumerate() {
-                    cumulative += weights[i];
-                    if roll <= cumulative {
-                        chosen_seat = seat;
-                        break;
+                // Non-void opponents with remaining capacity (stack buffer, zero heap allocs)
+                let mut elig_buf = [PlayerPosition::North; 3];
+                let mut elig_len = 0usize;
+                for &seat in &opponents {
+                    if !self.is_void(seat, card.suit)
+                        && hands[seat.index()].len() < cards_per_player[seat.index()]
+                    {
+                        elig_buf[elig_len] = seat;
+                        elig_len += 1;
                     }
                 }
 
-                world.hands[chosen_seat.index()].push(*card);
-                dealt.insert(*card);
+                if elig_len > 0 {
+                    let chosen = self.pick_weighted_seat(
+                        rng,
+                        &elig_buf[..elig_len],
+                        card,
+                        use_belief_weights,
+                    );
+                    hands[chosen.index()].push(card);
+                    dealt_count += 1;
+                    continue;
+                }
+
+                // Attempt swap-repair (1-step and 2-step augmenting paths across the 3 opponents)
+                if self.try_swap_repair(
+                    &mut hands,
+                    &locked_counts,
+                    &cards_per_player,
+                    &opponents,
+                    card,
+                ) {
+                    dealt_count += 1;
+                    continue;
+                }
+
+                // Fallback: any opponent with remaining capacity (constraint violation)
+                elig_len = 0;
+                for &seat in &opponents {
+                    if hands[seat.index()].len() < cards_per_player[seat.index()] {
+                        elig_buf[elig_len] = seat;
+                        elig_len += 1;
+                    }
+                }
+
+                if elig_len > 0 {
+                    let chosen = self.pick_weighted_seat(
+                        rng,
+                        &elig_buf[..elig_len],
+                        card,
+                        use_belief_weights,
+                    );
+                    hands[chosen.index()].push(card);
+                    dealt_count += 1;
+                    if self.is_void(chosen, card.suit) {
+                        violations += 1;
+                    }
+                }
+            }
+
+            if violations < best_violations {
+                best_violations = violations;
+                best_hands = hands;
+                if best_violations == 0 {
+                    break;
+                }
             }
         }
 
+        world.hands = best_hands;
         world
+    }
+
+    fn pick_weighted_seat(
+        &self,
+        rng: &mut impl Rng,
+        eligible: &[PlayerPosition],
+        card: Card,
+        use_belief_weights: bool,
+    ) -> PlayerPosition {
+        if eligible.len() == 1 {
+            return eligible[0];
+        }
+        if !use_belief_weights {
+            let idx = rng.gen_range(0..eligible.len());
+            return eligible[idx];
+        }
+        let mut weights = [0.0f32; 4];
+        let mut total_weight = 0.0f32;
+        for (i, &seat) in eligible.iter().enumerate() {
+            let w = if self.is_void(seat, card.suit) {
+                0.001
+            } else {
+                self.beliefs[seat.index()].card_probability(card).max(0.001)
+            };
+            weights[i] = w;
+            total_weight += w;
+        }
+        let roll = rng.r#gen::<f32>() * total_weight;
+        let mut cumulative = 0.0f32;
+        for (i, &seat) in eligible.iter().enumerate() {
+            cumulative += weights[i];
+            if roll <= cumulative {
+                return seat;
+            }
+        }
+        eligible[eligible.len() - 1]
+    }
+
+    /// Try to place `card` into a non-void opponent by shifting 1 or 2 unlocked cards
+    /// along an augmenting path to an opponent with remaining capacity.
+    fn try_swap_repair(
+        &self,
+        hands: &mut [Vec<Card>; 4],
+        locked_counts: &[usize; 4],
+        caps: &[usize; 4],
+        opponents: &[PlayerPosition; 3],
+        card: Card,
+    ) -> bool {
+        // 1-step swap: place `card` into `a`, move unlocked `c2` from `a` to `b` (with capacity)
+        for &a in opponents {
+            if self.is_void(a, card.suit) || caps[a.index()] == 0 {
+                continue;
+            }
+            let a_idx = a.index();
+            for &b in opponents {
+                if b == a || hands[b.index()].len() >= caps[b.index()] {
+                    continue;
+                }
+                if let Some(pos) = (locked_counts[a_idx]..hands[a_idx].len())
+                    .find(|&p| !self.is_void(b, hands[a_idx][p].suit))
+                {
+                    let moved = hands[a_idx].swap_remove(pos);
+                    hands[b.index()].push(moved);
+                    hands[a_idx].push(card);
+                    return true;
+                }
+            }
+        }
+
+        // 2-step swap: `card` -> `a`, unlocked `c1` (`a` -> `mid`), unlocked `c2` (`mid` -> `b`)
+        for &a in opponents {
+            if self.is_void(a, card.suit) || caps[a.index()] == 0 {
+                continue;
+            }
+            for &b in opponents {
+                if b == a || hands[b.index()].len() >= caps[b.index()] {
+                    continue;
+                }
+                let mid = opponents
+                    .iter()
+                    .copied()
+                    .find(|&s| s != a && s != b)
+                    .unwrap();
+                let a_idx = a.index();
+                let mid_idx = mid.index();
+                let pos1 = (locked_counts[a_idx]..hands[a_idx].len())
+                    .find(|&p| !self.is_void(mid, hands[a_idx][p].suit));
+                let pos2 = (locked_counts[mid_idx]..hands[mid_idx].len())
+                    .find(|&p| !self.is_void(b, hands[mid_idx][p].suit));
+                if let (Some(p1), Some(p2)) = (pos1, pos2) {
+                    let c2 = hands[mid_idx].swap_remove(p2);
+                    let c1 = hands[a_idx].swap_remove(p1);
+                    hands[b.index()].push(c2);
+                    hands[mid_idx].push(c1);
+                    hands[a_idx].push(card);
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     /// Calculate the "certainty" of a card's ownership - higher means more certain
     /// which player has it (used for sorting in belief-weighted sampling)
     fn card_certainty(&self, card: Card, our_seat: PlayerPosition) -> f32 {
-        let mut probs = Vec::with_capacity(3);
+        let mut probs = [0.0f32; 3];
+        let mut len = 0usize;
         for seat in PlayerPosition::LOOP.iter().copied() {
             if seat == our_seat {
                 continue;
             }
-            let prob = if self.is_void(seat, card.suit) {
+            probs[len] = if self.is_void(seat, card.suit) {
                 0.0
             } else {
                 self.beliefs[seat.index()].card_probability(card)
             };
-            probs.push(prob);
+            len += 1;
         }
 
-        if probs.is_empty() {
+        if len == 0 {
             return 0.0;
         }
 
-        // Certainty = max probability - average of others
-        // Higher means one player is much more likely to have this card
-        let max_prob = probs.iter().cloned().fold(0.0f32, f32::max);
-        let sum: f32 = probs.iter().sum();
-        let avg = sum / probs.len() as f32;
-
-        // Also boost certainty for cards where players are void
-        let void_count = probs.iter().filter(|&&p| p == 0.0).count();
+        let mut max_prob = 0.0f32;
+        let mut sum = 0.0f32;
+        let mut void_count = 0usize;
+        for &p in &probs[..len] {
+            if p > max_prob {
+                max_prob = p;
+            }
+            sum += p;
+            if p == 0.0 {
+                void_count += 1;
+            }
+        }
+        let avg = sum / len as f32;
         let void_bonus = void_count as f32 * 0.5;
 
         (max_prob - avg) + void_bonus
@@ -845,11 +1149,34 @@ mod tests {
     #[test]
     fn pass_selection_does_not_remove_cards_from_unseen() {
         let mut tracker = UnseenTracker::new();
-        let queen = Card::new(Rank::Queen, Suit::Spades);
-        assert!(tracker.is_unseen(queen));
-        tracker.note_pass_selection(PlayerPosition::North, &[queen]);
-        assert!(tracker.is_unseen(queen));
+        let passed = [
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Diamonds),
+        ];
+        assert!(tracker.is_unseen(passed[0]));
+        tracker.note_pass_selection(PlayerPosition::North, PlayerPosition::East, passed);
+        assert!(tracker.is_unseen(passed[0]));
         assert_eq!(tracker.unseen_count(), 52);
+        assert_eq!(
+            tracker.known_holder(PlayerPosition::North, passed[0]),
+            Some(PlayerPosition::East)
+        );
+        assert_eq!(
+            tracker
+                .known_passed_cards_to(PlayerPosition::North, PlayerPosition::East)
+                .len(),
+            3
+        );
+        // Once Q♠ is played, known_holder returns None and it is pruned from known_passed_cards_to
+        tracker.note_card_played(PlayerPosition::East, passed[0]);
+        assert_eq!(tracker.known_holder(PlayerPosition::North, passed[0]), None);
+        assert_eq!(
+            tracker
+                .known_passed_cards_to(PlayerPosition::North, PlayerPosition::East)
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -1037,11 +1364,277 @@ mod tests {
             }
         }
 
-        // QS should go to South in most samples due to void constraints
-        assert!(
-            qs_in_south_count >= 7,
-            "Expected QS in South's hand at least 7/10 times due to void constraints, got {}",
-            qs_in_south_count
+        // QS should go to South in all samples due to void constraints (if North does not hold QS)
+        if !round.hand(PlayerPosition::North).contains(queen) {
+            assert_eq!(
+                qs_in_south_count, 10,
+                "Expected QS in South's hand 10/10 times due to void constraints, got {}",
+                qs_in_south_count
+            );
+        }
+    }
+
+    #[test]
+    fn sample_world_excludes_our_hand_and_matches_exact_sizes_trick1_and_midtrick() {
+        let deck = Deck::shuffled_with_seed(42);
+        let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+
+        // Trick 1 before any play: all 3 opponents must get exact 13 cards, ZERO cards from North's hand
+        let mut rng = StdRng::seed_from_u64(101);
+        let world = tracker.sample_world(&mut rng, PlayerPosition::North, &round);
+        assert!(world.hand(PlayerPosition::North).is_empty());
+        assert_eq!(world.full_hand(PlayerPosition::North, &round).len(), 13);
+        let north_hand = round.hand(PlayerPosition::North);
+        let mut seen_sampled = std::collections::HashSet::new();
+        for seat in [
+            PlayerPosition::East,
+            PlayerPosition::South,
+            PlayerPosition::West,
+        ] {
+            assert_eq!(world.hand(seat).len(), 13);
+            assert_eq!(world.full_hand(seat, &round).len(), 13);
+            for &card in world.hand(seat) {
+                assert!(
+                    !north_hand.contains(card),
+                    "sampled opponent {:?} received our own card {:?}",
+                    seat,
+                    card
+                );
+                assert!(seen_sampled.insert(card), "duplicate card {:?} dealt", card);
+            }
+        }
+        assert_eq!(seen_sampled.len(), 39);
+
+        // Play two cards in trick 1 (mid-trick: uneven hand sizes 12, 12, 13, 13)
+        let leader = round.current_trick().leader();
+        let lead_card = round.legal_cards(leader)[0];
+        round.play_card(leader, lead_card).unwrap();
+        let second = leader.next();
+        let second_card = round.legal_cards(second)[0];
+        round.play_card(second, second_card).unwrap();
+        let observer = second.next();
+
+        tracker.reset_for_round(&round);
+        let mut rng2 = StdRng::seed_from_u64(202);
+        let world2 = tracker.sample_world(&mut rng2, observer, &round);
+        for seat in PlayerPosition::LOOP {
+            if seat == observer {
+                assert!(world2.hand(seat).is_empty());
+                assert_eq!(
+                    world2.full_hand(seat, &round).len(),
+                    round.hand(observer).len()
+                );
+            } else {
+                assert_eq!(
+                    world2.hand(seat).len(),
+                    round.hand(seat).len(),
+                    "mid-trick exact hand size mismatch for {:?}",
+                    seat
+                );
+                assert_eq!(
+                    world2.full_hand(seat, &round).len(),
+                    round.hand(seat).len(),
+                    "full_hand must not concatenate round.hand with sampled hand"
+                );
+                for &card in world2.hand(seat) {
+                    assert!(!round.hand(observer).contains(card));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_world_locks_passed_cards_and_respects_voids() {
+        let deck = Deck::shuffled_with_seed(77);
+        let round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+
+        // Pretend North passed 3 specific cards that are actually in opponents' unseen pool to East
+        let east_cards: Vec<Card> = round
+            .hand(PlayerPosition::East)
+            .iter()
+            .copied()
+            .take(3)
+            .collect();
+        let passed = [east_cards[0], east_cards[1], east_cards[2]];
+        tracker.note_pass_selection(PlayerPosition::North, PlayerPosition::East, passed);
+
+        // Also mark West void in Hearts and South void in Spades (if consistent)
+        // Only mark void for suits where total non-void capacity can accommodate all cards in that suit
+        tracker.note_void(PlayerPosition::West, Suit::Hearts);
+
+        let mut rng = StdRng::seed_from_u64(303);
+        let world = tracker.sample_world(&mut rng, PlayerPosition::North, &round);
+
+        // All 3 passed cards must be locked in East's sampled hand
+        for &c in &passed {
+            assert!(
+                world.hand(PlayerPosition::East).contains(&c),
+                "expected passed card {:?} locked in East's hand",
+                c
+            );
+        }
+        // West must have zero Hearts
+        for &c in world.hand(PlayerPosition::West) {
+            assert_ne!(
+                c.suit,
+                Suit::Hearts,
+                "West void in Hearts violated by {:?}",
+                c
+            );
+        }
+    }
+
+    #[test]
+    fn sample_world_identical_across_fresh_tracker_instances() {
+        let deck = Deck::shuffled_with_seed(123);
+        let round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+
+        let mut tracker1 = UnseenTracker::new();
+        tracker1.reset_for_round(&round);
+        tracker1.note_void(PlayerPosition::East, Suit::Clubs);
+
+        let mut tracker2 = UnseenTracker::new();
+        tracker2.reset_for_round(&round);
+        tracker2.note_void(PlayerPosition::East, Suit::Clubs);
+
+        let mut rng1 = StdRng::seed_from_u64(55555);
+        let mut rng2 = StdRng::seed_from_u64(55555);
+        let w1 = tracker1.sample_world(&mut rng1, PlayerPosition::North, &round);
+        let w2 = tracker2.sample_world(&mut rng2, PlayerPosition::North, &round);
+
+        for seat in PlayerPosition::LOOP {
+            assert_eq!(
+                w1.hand(seat),
+                w2.hand(seat),
+                "fresh trackers with identical RNG seed must produce identical worlds for {:?}",
+                seat
+            );
+        }
+    }
+
+    #[test]
+    fn reset_for_round_replays_voids_from_history_and_current_trick() {
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::trick::Trick;
+
+        let mut prev = Trick::new(PlayerPosition::North);
+        prev.play(PlayerPosition::North, Card::new(Rank::Ten, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::East, Card::new(Rank::Five, Suit::Diamonds))
+            .unwrap(); // East void in Clubs!
+        prev.play(PlayerPosition::South, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::West, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+
+        let mut current = Trick::new(PlayerPosition::North);
+        current
+            .play(PlayerPosition::North, Card::new(Rank::Seven, Suit::Spades))
+            .unwrap();
+        current
+            .play(PlayerPosition::East, Card::new(Rank::Nine, Suit::Spades))
+            .unwrap();
+        current
+            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts))
+            .unwrap(); // South void in Spades!
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Ace, Suit::Diamonds)]),
+            Hand::with_cards(vec![Card::new(Rank::King, Suit::Diamonds)]),
+            Hand::with_cards(vec![Card::new(Rank::Queen, Suit::Diamonds)]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Jack, Suit::Diamonds),
+                Card::new(Rank::Two, Suit::Spades),
+            ]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            current,
+            vec![prev],
+            true,
         );
+
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+
+        assert!(tracker.is_void(PlayerPosition::East, Suit::Clubs));
+        assert!(tracker.is_void(PlayerPosition::South, Suit::Spades));
+        assert!(!tracker.is_void(PlayerPosition::North, Suit::Clubs));
+        assert!(!tracker.is_unseen(Card::new(Rank::Four, Suit::Hearts)));
+    }
+
+    #[test]
+    fn moon_likelihood_tracks_sole_penalty_taker_and_resets_when_split() {
+        let mut tracker = UnseenTracker::new();
+        // West wins 4 hearts while nobody else has penalties -> West moon_likelihood increases
+        tracker.note_trick_completion(
+            &[
+                (PlayerPosition::West, Card::new(Rank::Ace, Suit::Hearts)),
+                (PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts)),
+                (PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts)),
+                (PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts)),
+            ],
+            PlayerPosition::West,
+            4,
+            true,
+        );
+        let ml1 = tracker.belief_state(PlayerPosition::West).moon_likelihood();
+        assert!(
+            ml1 > 0.0,
+            "sole penalty taker should have positive moon_likelihood"
+        );
+        assert_eq!(
+            tracker
+                .belief_state(PlayerPosition::North)
+                .moon_likelihood(),
+            0.0
+        );
+
+        // West wins Q♠ -> moon_likelihood strictly increases
+        tracker.note_trick_completion(
+            &[
+                (PlayerPosition::West, Card::new(Rank::Ace, Suit::Spades)),
+                (PlayerPosition::North, Card::new(Rank::Queen, Suit::Spades)),
+                (PlayerPosition::East, Card::new(Rank::Two, Suit::Spades)),
+                (PlayerPosition::South, Card::new(Rank::Three, Suit::Spades)),
+            ],
+            PlayerPosition::West,
+            13,
+            true,
+        );
+        let ml2 = tracker.belief_state(PlayerPosition::West).moon_likelihood();
+        assert!(
+            ml2 > ml1,
+            "additional penalties by sole taker must increase moon_likelihood"
+        );
+
+        // Now East wins 1 heart -> 2 seats have penalties -> ALL moon_likelihood reset to 0.0
+        tracker.note_trick_completion(
+            &[
+                (PlayerPosition::East, Card::new(Rank::King, Suit::Hearts)),
+                (PlayerPosition::South, Card::new(Rank::Five, Suit::Clubs)),
+                (PlayerPosition::West, Card::new(Rank::Six, Suit::Clubs)),
+                (PlayerPosition::North, Card::new(Rank::Seven, Suit::Clubs)),
+            ],
+            PlayerPosition::East,
+            1,
+            true,
+        );
+        for seat in PlayerPosition::LOOP {
+            assert_eq!(
+                tracker.belief_state(seat).moon_likelihood(),
+                0.0,
+                "split penalties must reset moon_likelihood to 0.0 for {:?}",
+                seat
+            );
+        }
     }
 }

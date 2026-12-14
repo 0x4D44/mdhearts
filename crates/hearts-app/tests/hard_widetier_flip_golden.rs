@@ -122,11 +122,13 @@ fn hard_widetier_flip_constructed() {
             base_2 = b;
         }
     }
+    // Updated: in 4th seat on a 0-point diamond trick with [A♦, 2♦], base PlayPlanner now
+    // correctly sheds dangerous A♦ cleanly (base_a > base_2) instead of stranding bare A♦.
     assert!(
-        base_2 >= base_a,
-        "Expected base to prefer or tie 2♦ over A♦: base2={} baseA={}",
-        base_2,
-        base_a
+        base_a > base_2,
+        "Expected base to prefer clean 4th-seat A♦ over ducking 2♦: baseA={} base2={}",
+        base_a,
+        base_2
     );
 
     // Hard continuation with Wide-like settings should favor A♦ via continuation contribution (even if not flipping total)

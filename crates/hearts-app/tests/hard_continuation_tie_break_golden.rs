@@ -134,9 +134,10 @@ fn hard_tie_break_boosts_continuation_totals_when_enabled() {
         before.insert(c, (base, cont, total));
     }
 
-    // Now enable a wide gap and factor so all candidates are boosted
+    // Now enable a wide gap and factor so all candidates are boosted (including K♠, which
+    // now receives a strong -17,000 lead-into-unseen-Q♠ penalty in base PlayPlanner).
     unsafe {
-        std::env::set_var("MDH_HARD_CONT_BOOST_GAP", "10000");
+        std::env::set_var("MDH_HARD_CONT_BOOST_GAP", "50000");
         std::env::set_var("MDH_HARD_CONT_BOOST_FACTOR", "3");
     }
     let verbose2 = PlayPlannerHard::explain_candidates_verbose(&legal, &ctx);

@@ -321,16 +321,19 @@ fn west_pass_hold() {
 
 #[test]
 fn pass_always_includes_queen_of_spades() {
+    // Updated: previously gave 3 low spade guards + unguarded AKQ♥ (where voiding hearts
+    // and keeping 3-guard Q♠ is objectively stronger). With only 2 spade guards (<= 2),
+    // PassPlanner must pass Q♠.
     let hand_with_qs = vec![
-        Card::new(Rank::Queen, Suit::Spades), // QS - high priority to pass
+        Card::new(Rank::Queen, Suit::Spades), // QS with <= 2 guards - high priority to pass
         Card::new(Rank::Ace, Suit::Hearts),
         Card::new(Rank::King, Suit::Hearts),
         Card::new(Rank::Queen, Suit::Hearts),
         Card::new(Rank::Two, Suit::Spades),
         Card::new(Rank::Three, Suit::Spades),
-        Card::new(Rank::Four, Suit::Spades),
         Card::new(Rank::Two, Suit::Clubs),
         Card::new(Rank::Three, Suit::Clubs),
+        Card::new(Rank::Four, Suit::Clubs),
         Card::new(Rank::Two, Suit::Diamonds),
         Card::new(Rank::Three, Suit::Diamonds),
         Card::new(Rank::Four, Suit::Diamonds),
@@ -361,20 +364,23 @@ fn pass_always_includes_queen_of_spades() {
 
 #[test]
 fn pass_avoids_creating_dangerous_void_in_spades() {
+    // Updated: previous hand (AKQJT♥ AKQ♣ AKQJ♦ 2♠) had 12 winners and 1 loser, so the
+    // improved multi-suit moon detector rightly treated it as AggressiveMoon and passed 2♠.
+    // Using a non-moon hand with high hearts and a single low spade tests avoiding spade void.
     let hand_short_spades = vec![
-        Card::new(Rank::Two, Suit::Spades), // Only low spade - dangerous to void
+        Card::new(Rank::Two, Suit::Spades), // Only low spade - keep as spade guard
         Card::new(Rank::Ace, Suit::Hearts),
         Card::new(Rank::King, Suit::Hearts),
         Card::new(Rank::Queen, Suit::Hearts),
-        Card::new(Rank::Jack, Suit::Hearts),
-        Card::new(Rank::Ten, Suit::Hearts),
-        Card::new(Rank::Ace, Suit::Clubs),
-        Card::new(Rank::King, Suit::Clubs),
-        Card::new(Rank::Queen, Suit::Clubs),
-        Card::new(Rank::Ace, Suit::Diamonds),
-        Card::new(Rank::King, Suit::Diamonds),
-        Card::new(Rank::Queen, Suit::Diamonds),
-        Card::new(Rank::Jack, Suit::Diamonds),
+        Card::new(Rank::Six, Suit::Hearts),
+        Card::new(Rank::Four, Suit::Hearts),
+        Card::new(Rank::Two, Suit::Clubs),
+        Card::new(Rank::Five, Suit::Clubs),
+        Card::new(Rank::Eight, Suit::Clubs),
+        Card::new(Rank::Three, Suit::Diamonds),
+        Card::new(Rank::Five, Suit::Diamonds),
+        Card::new(Rank::Seven, Suit::Diamonds),
+        Card::new(Rank::Nine, Suit::Diamonds),
     ];
 
     let round = build_round(
