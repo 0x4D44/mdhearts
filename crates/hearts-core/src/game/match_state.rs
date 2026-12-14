@@ -6,6 +6,8 @@ use crate::model::score::ScoreBoard;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+pub const MAX_ROUND_NUMBER: u32 = 10_000;
+
 #[derive(Debug, Clone)]
 pub struct MatchState {
     scores: ScoreBoard,
@@ -14,6 +16,7 @@ pub struct MatchState {
     current_round: RoundState,
     rng: StdRng,
     seed: u64,
+    match_winner: Option<PlayerPosition>,
 }
 
 impl MatchState {
@@ -35,7 +38,8 @@ impl MatchState {
         let normalized_round = round_number.max(1);
         let mut rng = StdRng::seed_from_u64(seed);
 
-        for _ in 1..normalized_round {
+        let advance_rounds = normalized_round.min(MAX_ROUND_NUMBER);
+        for _ in 1..advance_rounds {
             let _ = Deck::shuffled(&mut rng);
         }
 
@@ -54,22 +58,17 @@ impl MatchState {
             current_round,
             rng,
             seed,
+            match_winner: None,
         }
     }
 
     pub fn from_snapshot(snapshot: &crate::game::serialization::MatchSnapshot) -> Self {
-        let direction = snapshot
-            .passing_direction
-            .parse::<PassingDirection>()
-            .unwrap_or(PassingDirection::Left);
-        let mut state = MatchState::with_seed_round_direction(
-            snapshot.seed,
-            snapshot.round_number,
-            direction,
-            snapshot.round_starting_player,
-        );
-        state.scores_mut().set_totals(snapshot.scores);
-        state
+        if snapshot.round.is_some()
+            && let Ok(state) = snapshot.clone().try_restore_full()
+        {
+            return state;
+        }
+        snapshot.clone().restore()
     }
 
     pub fn seed(&self) -> u64 {
@@ -108,15 +107,36 @@ impl MatchState {
         self.current_round.penalty_totals()
     }
 
+    pub fn finished_winner(&self) -> Option<PlayerPosition> {
+        self.match_winner
+    }
+
+    pub fn match_winner(&self) -> Option<PlayerPosition> {
+        self.match_winner.or_else(|| {
+            if self.scores.standings().iter().any(|&score| score >= 100) {
+                self.scores.unique_leader()
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn finish_round_and_start_next(&mut self) -> Option<PlayerPosition> {
+        if let Some(winner) = self.match_winner {
+            return Some(winner);
+        }
+
         let penalties = self.current_round.penalty_totals();
         self.scores.apply_hand(penalties);
 
-        if self.scores.standings().iter().any(|&score| score >= 100) {
-            return Some(self.scores.leading_player());
+        if self.scores.standings().iter().any(|&score| score >= 100)
+            && let Some(winner) = self.scores.unique_leader()
+        {
+            self.match_winner = Some(winner);
+            return Some(winner);
         }
 
-        self.round_number += 1;
+        self.round_number = self.round_number.saturating_add(1);
         self.passing_index = (self.passing_index + 1) % Self::passing_sequence().len();
 
         let next_passing = self.passing_direction();
@@ -132,7 +152,7 @@ impl MatchState {
     }
 
     pub fn set_passing_index(&mut self, index: usize) {
-        self.passing_index = index;
+        self.passing_index = index % Self::passing_sequence().len();
     }
 
     pub fn is_round_ready_for_scoring(&self) -> bool {
@@ -216,5 +236,71 @@ mod tests {
         assert_eq!(outcome, Some(PlayerPosition::West));
         // When a match ends we keep the existing round state so players can review it.
         assert_eq!(match_state.round_number(), 1);
+    }
+
+    #[test]
+    fn finish_round_is_idempotent_at_match_end() {
+        let mut match_state = MatchState::with_seed(PlayerPosition::North, 0);
+        let leader = match_state.round().current_trick().leader();
+        let loser = leader.previous();
+        let expected_winner = leader;
+        let mut initial_scores = [75, 82, 78, 80];
+        initial_scores[loser.index()] = 90;
+        initial_scores[expected_winner.index()] = 60;
+        match_state.scores_mut().set_totals(initial_scores);
+        // Give `loser` the Queen of Spades (13 penalty points) in a completed trick -> 103 >= 100.
+        {
+            let round = match_state.round_mut();
+            round
+                .current_trick_mut()
+                .play(leader, Card::new(Rank::Two, Suit::Spades))
+                .unwrap();
+            round
+                .current_trick_mut()
+                .play(leader.next(), Card::new(Rank::Three, Suit::Spades))
+                .unwrap();
+            round
+                .current_trick_mut()
+                .play(leader.opposite(), Card::new(Rank::Four, Suit::Spades))
+                .unwrap();
+            round
+                .current_trick_mut()
+                .play(loser, Card::new(Rank::Queen, Suit::Spades))
+                .unwrap();
+            round.complete_trick(leader);
+        }
+
+        let first = match_state.finish_round_and_start_next();
+        assert_eq!(first, Some(expected_winner));
+        let scores_after_first = *match_state.scores().standings();
+        assert_eq!(scores_after_first[loser.index()], 103);
+
+        let second = match_state.finish_round_and_start_next();
+        assert_eq!(second, Some(expected_winner));
+        assert_eq!(
+            *match_state.scores().standings(),
+            scores_after_first,
+            "repeated finish_round_and_start_next must not double-score"
+        );
+    }
+
+    #[test]
+    fn finish_round_continues_when_lowest_score_is_tied_at_100() {
+        let mut match_state = MatchState::with_seed(PlayerPosition::North, 0);
+        match_state.scores_mut().set_totals([60, 60, 105, 80]);
+        let outcome = match_state.finish_round_and_start_next();
+        assert_eq!(
+            outcome, None,
+            "tied lowest score at >= 100 should continue to a tiebreaker round"
+        );
+        assert_eq!(match_state.round_number(), 2);
+    }
+
+    #[test]
+    fn set_passing_index_normalizes_modulo_four() {
+        let mut match_state = MatchState::with_seed(PlayerPosition::North, 0);
+        match_state.set_passing_index(usize::MAX);
+        assert!(match_state.passing_index() < 4);
+        assert!(match_state.finish_round_and_start_next().is_none());
     }
 }

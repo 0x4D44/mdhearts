@@ -30,8 +30,8 @@ impl ScoreBoard {
     pub fn with_bias(&self, seat: PlayerPosition, delta: i32) -> Self {
         let mut totals = self.totals;
         let idx = seat.index();
-        let base = totals[idx] as i32;
-        totals[idx] = base.saturating_add(delta).max(0) as u32;
+        let adjusted = (totals[idx] as i64 + delta as i64).clamp(0, u32::MAX as i64);
+        totals[idx] = adjusted as u32;
         Self { totals }
     }
 
@@ -45,6 +45,20 @@ impl ScoreBoard {
             .copied()
             .min_by_key(|seat| self.score(*seat))
             .unwrap_or(PlayerPosition::North)
+    }
+
+    pub fn unique_leader(&self) -> Option<PlayerPosition> {
+        let min_score = self.totals.iter().copied().min()?;
+        let mut leaders = PlayerPosition::LOOP
+            .iter()
+            .copied()
+            .filter(|seat| self.score(*seat) == min_score);
+        let first = leaders.next()?;
+        if leaders.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
     }
 
     pub fn apply_hand(&mut self, penalties: [u8; 4]) {
@@ -147,5 +161,27 @@ mod tests {
 
         let biased = board.with_bias(PlayerPosition::North, -10);
         assert_eq!(biased.score(PlayerPosition::North), 0);
+    }
+
+    #[test]
+    fn with_bias_handles_large_u32_without_negative_wrap() {
+        let mut board = ScoreBoard::new();
+        board.set_totals([u32::MAX - 5, 0, 0, 0]);
+
+        let plus = board.with_bias(PlayerPosition::North, 10);
+        assert_eq!(plus.score(PlayerPosition::North), u32::MAX);
+
+        let minus = board.with_bias(PlayerPosition::North, -10);
+        assert_eq!(minus.score(PlayerPosition::North), u32::MAX - 15);
+    }
+
+    #[test]
+    fn unique_leader_returns_none_on_tie() {
+        let mut board = ScoreBoard::new();
+        board.set_totals([50, 50, 105, 80]);
+        assert_eq!(board.unique_leader(), None);
+
+        board.set_totals([49, 50, 105, 80]);
+        assert_eq!(board.unique_leader(), Some(PlayerPosition::North));
     }
 }

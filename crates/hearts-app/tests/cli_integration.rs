@@ -64,9 +64,8 @@ fn test_explain_once() {
 #[allow(deprecated)]
 fn test_invalid_arg() {
     let mut cmd = Command::cargo_bin("mdhearts").unwrap();
-    // The current CLI implementation returns 0 even for unknown commands
     cmd.arg("--invalid-flag")
         .assert()
-        .success()
+        .failure()
         .stdout(predicate::str::contains("Unknown command: --invalid-flag"));
 }

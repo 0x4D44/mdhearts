@@ -1,4 +1,4 @@
-use super::match_state::MatchState;
+use super::match_state::{MAX_ROUND_NUMBER, MatchState};
 use crate::model::card::Card;
 use crate::model::hand::Hand;
 use crate::model::passing::{PassingDirection, PassingState};
@@ -8,6 +8,7 @@ use crate::model::round::{RoundPhase, RoundState};
 use crate::model::suit::Suit;
 use crate::model::trick::Trick;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MatchSnapshot {
@@ -92,11 +93,19 @@ impl MatchSnapshot {
         state
     }
 
-    pub fn restore_full(self) -> MatchState {
+    pub fn try_restore_full(self) -> Result<MatchState, String> {
+        if self.round_number == 0 || self.round_number > MAX_ROUND_NUMBER {
+            return Err(format!(
+                "invalid round_number {}: expected 1..={MAX_ROUND_NUMBER}",
+                self.round_number
+            ));
+        }
+
         let direction = self
             .passing_direction
             .parse::<PassingDirection>()
-            .unwrap_or(PassingDirection::Left);
+            .map_err(|_| format!("invalid passing direction '{}'", self.passing_direction))?;
+
         let mut state = MatchState::with_seed_round_direction(
             self.seed,
             self.round_number,
@@ -105,15 +114,13 @@ impl MatchSnapshot {
         );
         state.scores_mut().set_totals(self.scores);
 
-        if let Some(round_snapshot) = self.round.clone() {
-            let restored_round = round_snapshot
-                .restore(direction)
-                .expect("snapshot must be valid");
+        if let Some(round_snapshot) = self.round {
+            let restored_round = round_snapshot.restore(direction)?;
             state.set_round(restored_round);
         }
 
         if let Some(idx) = self.passing_index {
-            state.set_passing_index(idx);
+            state.set_passing_index(idx % PassingDirection::CYCLE.len());
         } else if let Some(idx) = PassingDirection::CYCLE
             .iter()
             .position(|d| d.as_str() == direction.as_str())
@@ -121,7 +128,11 @@ impl MatchSnapshot {
             state.set_passing_index(idx);
         }
 
-        state
+        Ok(state)
+    }
+
+    pub fn restore_full(self) -> MatchState {
+        self.try_restore_full().expect("snapshot must be valid")
     }
 
     pub fn to_json(state: &MatchState) -> serde_json::Result<String> {
@@ -181,40 +192,102 @@ impl RoundSnapshot {
     }
 
     pub fn restore(self, passing_direction: PassingDirection) -> Result<RoundState, String> {
-        let hands_cards: [Vec<Card>; 4] = std::array::from_fn(|idx| {
-            self.hands[idx]
-                .iter()
-                .map(|s| parse_card(s))
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default()
-        });
-
-        let hands: [Hand; 4] = std::array::from_fn(|idx| {
-            let mut cards = hands_cards[idx].clone();
+        let mut seen_cards = HashSet::new();
+        let mut hands_cards: [Vec<Card>; 4] = std::array::from_fn(|_| Vec::new());
+        for (idx, hand_codes) in self.hands.iter().enumerate() {
+            let mut cards = Vec::with_capacity(hand_codes.len());
+            for code in hand_codes {
+                let card = parse_card(code)
+                    .ok_or_else(|| format!("invalid card '{code}' in hand {idx}"))?;
+                if !seen_cards.insert(card) {
+                    return Err(format!("duplicate card '{card}' in snapshot"));
+                }
+                cards.push(card);
+            }
             sort_cards(&mut cards);
-            Hand::with_cards(cards)
-        });
+            hands_cards[idx] = cards;
+        }
+
+        let hands: [Hand; 4] = hands_cards.map(Hand::with_cards);
 
         let current_trick = self
             .current_trick
             .restore()
             .map_err(|e| format!("current trick restore failed: {e}"))?;
+        for play in current_trick.plays() {
+            if !seen_cards.insert(play.card) {
+                return Err(format!("duplicate card '{}' in current_trick", play.card));
+            }
+        }
+
         let trick_history = self
             .trick_history
             .into_iter()
-            .map(|t| t.restore())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("trick history restore failed: {e}"))?;
+            .enumerate()
+            .map(|(idx, t)| {
+                let trick = t
+                    .restore()
+                    .map_err(|e| format!("trick_history[{idx}] restore failed: {e}"))?;
+                if !trick.is_complete() {
+                    return Err(format!(
+                        "trick_history[{idx}] is incomplete ({} plays, expected 4)",
+                        trick.plays().len()
+                    ));
+                }
+                Ok(trick)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (idx, trick) in trick_history.iter().enumerate() {
+            for play in trick.plays() {
+                if !seen_cards.insert(play.card) {
+                    return Err(format!(
+                        "duplicate card '{}' in trick_history[{idx}]",
+                        play.card
+                    ));
+                }
+            }
+        }
 
         let phase = match self.phase {
             RoundPhaseSnapshot::Playing => RoundPhase::Playing,
             RoundPhaseSnapshot::Passing { submissions } => {
-                let state = PassingState::with_submissions(
-                    passing_direction,
-                    (*submissions).map(|opt| opt.map(|arr| arr.map(|s| parse_card(&s).unwrap()))),
-                );
-                // ensure submissions with None stay None; already set via map
-                RoundPhase::Passing(state.clone())
+                if !passing_direction.requires_selection() {
+                    return Err(
+                        "cannot restore Passing phase with PassingDirection::Hold".to_string()
+                    );
+                }
+                let mut parsed_submissions: [Option<[Card; 3]>; 4] = [None; 4];
+                for (seat_idx, sub) in (*submissions).into_iter().enumerate() {
+                    if let Some([c0, c1, c2]) = sub {
+                        let cards = [
+                            parse_card(&c0).ok_or_else(|| {
+                                format!(
+                                    "invalid card '{c0}' in pass submission for seat {seat_idx}"
+                                )
+                            })?,
+                            parse_card(&c1).ok_or_else(|| {
+                                format!(
+                                    "invalid card '{c1}' in pass submission for seat {seat_idx}"
+                                )
+                            })?,
+                            parse_card(&c2).ok_or_else(|| {
+                                format!(
+                                    "invalid card '{c2}' in pass submission for seat {seat_idx}"
+                                )
+                            })?,
+                        ];
+                        for card in cards {
+                            if !seen_cards.insert(card) {
+                                return Err(format!(
+                                    "duplicate card '{card}' in pass submission for seat {seat_idx}"
+                                ));
+                            }
+                        }
+                        parsed_submissions[seat_idx] = Some(cards);
+                    }
+                }
+                let state = PassingState::with_submissions(passing_direction, parsed_submissions);
+                RoundPhase::Passing(state)
             }
         };
 
@@ -223,7 +296,7 @@ impl RoundSnapshot {
             self.starting_player,
             passing_direction,
             phase,
-            current_trick.clone(),
+            current_trick,
             trick_history,
             self.hearts_broken,
         );
@@ -248,9 +321,16 @@ impl TrickSnapshot {
     }
 
     pub fn restore(self) -> Result<Trick, String> {
+        if self.plays.len() > 4 {
+            return Err(format!(
+                "trick has {} plays, expected at most 4",
+                self.plays.len()
+            ));
+        }
         let mut trick = Trick::new(self.leader);
         for play in self.plays {
-            let card = parse_card(&play.card).ok_or_else(|| "invalid card".to_string())?;
+            let card =
+                parse_card(&play.card).ok_or_else(|| format!("invalid card '{}'", play.card))?;
             trick
                 .play(play.position, card)
                 .map_err(|e| format!("trick play invalid: {e}"))?;
@@ -264,11 +344,13 @@ fn card_to_string(card: Card) -> String {
 }
 
 fn parse_card(code: &str) -> Option<Card> {
-    if code.len() < 2 {
+    let mut chars = code.chars();
+    let suit_char = chars.next_back()?;
+    let rank_str = chars.as_str();
+    if rank_str.is_empty() {
         return None;
     }
-    let (rank_str, suit_char) = code.split_at(code.len() - 1);
-    let suit = match suit_char.chars().next()? {
+    let suit = match suit_char {
         'C' | 'c' => Suit::Clubs,
         'D' | 'd' => Suit::Diamonds,
         'S' | 's' => Suit::Spades,
@@ -353,12 +435,17 @@ mod tests {
 
     #[test]
     fn full_snapshot_roundtrip_preserves_state() {
-        // Build a small custom round: passing phase with one submission.
+        // Build a small custom round: passing phase with one valid submission.
         let hands = [
-            Hand::with_cards(vec![Card::new(Rank::Two, Suit::Clubs)]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Two, Suit::Clubs),
+                Card::new(Rank::Three, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Clubs),
+            ]),
             Hand::with_cards(vec![Card::new(Rank::Queen, Suit::Spades)]),
-            Hand::with_cards(vec![Card::new(Rank::Three, Suit::Clubs)]),
-            Hand::with_cards(vec![Card::new(Rank::Four, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Two, Suit::Diamonds)]),
+            Hand::with_cards(vec![Card::new(Rank::Two, Suit::Hearts)]),
         ];
         let mut round = RoundState::from_hands(
             hands,
@@ -366,17 +453,15 @@ mod tests {
             PassingDirection::Left,
             RoundPhase::Passing(PassingState::new(PassingDirection::Left)),
         );
-        // submit one pass to ensure submissions captured
+        // Submit one pass to ensure submissions are captured and restored.
+        let submitted = [
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Clubs),
+            Card::new(Rank::Four, Suit::Clubs),
+        ];
         round
-            .submit_pass(
-                PlayerPosition::North,
-                [
-                    Card::new(Rank::Two, Suit::Clubs),
-                    Card::new(Rank::Three, Suit::Clubs),
-                    Card::new(Rank::Four, Suit::Clubs),
-                ],
-            )
-            .ok();
+            .submit_pass(PlayerPosition::North, submitted)
+            .expect("valid pass submission");
 
         let mut state = MatchState::with_seed_round_direction(
             7,
@@ -390,20 +475,91 @@ mod tests {
         let snap = MatchSnapshot::capture_full(&state);
         let json = serde_json::to_string(&snap).unwrap();
         let parsed: MatchSnapshot = serde_json::from_str(&json).unwrap();
-        let restored = parsed.restore_full();
+        let restored = parsed.try_restore_full().expect("valid snapshot restores");
 
         assert_eq!(restored.seed(), 7);
         assert_eq!(restored.round_number(), 2);
         assert_eq!(restored.scores().standings(), &[1, 2, 3, 4]);
 
         let restored_round = restored.round();
-        assert!(matches!(restored_round.phase(), RoundPhase::Passing(_)));
-        assert!(
-            !restored_round.trick_history().is_empty()
-                || restored_round.current_trick().plays().len()
-                    == round.current_trick().plays().len()
-        );
+        match restored_round.phase() {
+            RoundPhase::Passing(ps) => {
+                assert_eq!(
+                    ps.submissions()[PlayerPosition::North.index()],
+                    Some(submitted)
+                );
+            }
+            other => panic!("expected Passing phase, got {other:?}"),
+        }
+        assert_eq!(restored_round.hand(PlayerPosition::North).len(), 1);
         assert_eq!(restored_round.starting_player(), PlayerPosition::North);
+    }
+
+    #[test]
+    fn parse_card_handles_multibyte_utf8_safely() {
+        assert_eq!(super::parse_card("Q♠"), None);
+        assert_eq!(super::parse_card("♠"), None);
+        assert_eq!(super::parse_card(""), None);
+        assert_eq!(
+            super::parse_card("QS"),
+            Some(Card::new(Rank::Queen, Suit::Spades))
+        );
+    }
+
+    #[test]
+    fn try_restore_full_rejects_malformed_and_invalid_snapshots() {
+        let state = MatchState::with_seed(PlayerPosition::North, 42);
+
+        // 1. UTF-8 / malformed card string in hand
+        let mut bad_card = MatchSnapshot::capture_full(&state);
+        bad_card.round.as_mut().unwrap().hands[0][0] = "Q♠".to_string();
+        assert!(bad_card.try_restore_full().is_err());
+
+        // 2. Malformed card string in pass submission
+        let mut bad_sub = MatchSnapshot::capture_full(&state);
+        if let super::RoundPhaseSnapshot::Passing {
+            ref mut submissions,
+        } = bad_sub.round.as_mut().unwrap().phase
+        {
+            submissions[0] = Some(["ZZ".to_string(), "2C".to_string(), "3C".to_string()]);
+        }
+        assert!(bad_sub.try_restore_full().is_err());
+
+        // 3. Duplicate cards across hands
+        let mut dup_card = MatchSnapshot::capture_full(&state);
+        let first = dup_card.round.as_ref().unwrap().hands[0][0].clone();
+        dup_card.round.as_mut().unwrap().hands[1][0] = first;
+        assert!(dup_card.try_restore_full().is_err());
+
+        // 4. Huge round_number and round_number == 0
+        let mut huge_round = MatchSnapshot::capture_full(&state);
+        huge_round.round_number = 1_000_000;
+        assert!(huge_round.try_restore_full().is_err());
+
+        let mut zero_round = MatchSnapshot::capture_full(&state);
+        zero_round.round_number = 0;
+        assert!(zero_round.try_restore_full().is_err());
+
+        // 5. Passing phase with Hold direction
+        let mut bad_hold = MatchSnapshot::capture_full(&state);
+        bad_hold.passing_direction = "Hold".to_string();
+        assert!(bad_hold.try_restore_full().is_err());
+
+        // 6. Incomplete trick in trick_history
+        let mut incomplete_hist = MatchSnapshot::capture_full(&state);
+        incomplete_hist
+            .round
+            .as_mut()
+            .unwrap()
+            .trick_history
+            .push(super::TrickSnapshot {
+                leader: PlayerPosition::North,
+                plays: vec![super::PlaySnapshot {
+                    position: PlayerPosition::North,
+                    card: "2C".to_string(),
+                }],
+            });
+        assert!(incomplete_hist.try_restore_full().is_err());
     }
 
     #[test]

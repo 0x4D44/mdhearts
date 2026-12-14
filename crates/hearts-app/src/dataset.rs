@@ -63,7 +63,7 @@ pub fn collect_play_sample(
     let belief_entropy_self = belief.entropy();
     let mut candidates = Vec::new();
     match ctx.difficulty {
-        BotDifficulty::FutureHard => {
+        BotDifficulty::FutureHard | BotDifficulty::SearchLookahead => {
             let verbose = PlayPlannerHard::explain_candidates_verbose_parts(&legal, &ctx);
             for (card, base, parts, total) in verbose.into_iter() {
                 let belief_prob = belief.card_probability(card);

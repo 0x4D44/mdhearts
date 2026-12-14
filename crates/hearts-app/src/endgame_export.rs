@@ -2,7 +2,7 @@ use crate::bot::{MoonState, UnseenTracker};
 use crate::controller::GameController;
 use hearts_core::model::card::Card;
 use hearts_core::model::hand::Hand;
-use hearts_core::model::passing::PassingDirection;
+use hearts_core::model::passing::{PassingDirection, PassingState};
 use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::rank::Rank;
 use hearts_core::model::round::{RoundPhase, RoundState};
@@ -91,6 +91,7 @@ pub enum EndgameLoadError {
     UnknownSuit(String),
     UnknownRank(String),
     UnknownPassingDirection(String),
+    UnknownPhase(String),
     UnknownMoonState(String),
     MissingField(&'static str),
     TrickOutOfOrder,
@@ -106,6 +107,7 @@ impl fmt::Display for EndgameLoadError {
             EndgameLoadError::UnknownPassingDirection(p) => {
                 write!(f, "unknown passing direction '{p}'")
             }
+            EndgameLoadError::UnknownPhase(p) => write!(f, "unknown phase '{p}'"),
             EndgameLoadError::UnknownMoonState(m) => write!(f, "unknown moon state '{m}'"),
             EndgameLoadError::MissingField(name) => write!(f, "missing field {name}"),
             EndgameLoadError::TrickOutOfOrder => write!(f, "invalid trick order in export"),
@@ -220,11 +222,33 @@ impl EndgameExport {
             .map(trick_from_export)
             .collect::<Result<_, _>>()?;
 
+        let phase = match self
+            .phase
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("playing") => RoundPhase::Playing,
+            Some("passing") => {
+                if !passing_direction.requires_selection() {
+                    return Err(EndgameLoadError::UnknownPassingDirection(
+                        passing_direction.as_str().to_string(),
+                    ));
+                }
+                RoundPhase::Passing(PassingState::new(passing_direction))
+            }
+            Some(_) => {
+                return Err(EndgameLoadError::UnknownPhase(
+                    self.phase.clone().unwrap_or_default(),
+                ));
+            }
+        };
+
         let round = RoundState::from_hands_with_state(
             hands_array,
             starting_player,
             passing_direction,
-            RoundPhase::Playing,
+            phase,
             current_trick,
             completed_tricks,
             self.hearts_broken,
@@ -307,15 +331,19 @@ fn trick_from_export(export: &TrickExport) -> Result<Trick, EndgameLoadError> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn parse_card(text: &str) -> Result<Card, EndgameLoadError> {
-    if text.len() < 2 {
+    let mut chars = text.chars();
+    let Some(suit_char) = chars.next_back() else {
+        return Err(EndgameLoadError::UnknownCard(text.to_string()));
+    };
+    let rank_part = chars.as_str();
+    if rank_part.is_empty() {
         return Err(EndgameLoadError::UnknownCard(text.to_string()));
     }
-    let (rank_part, suit_part) = text.split_at(text.len() - 1);
-    let suit = match suit_part {
-        "C" => Suit::Clubs,
-        "D" => Suit::Diamonds,
-        "S" => Suit::Spades,
-        "H" => Suit::Hearts,
+    let suit = match suit_char {
+        'C' => Suit::Clubs,
+        'D' => Suit::Diamonds,
+        'S' => Suit::Spades,
+        'H' => Suit::Hearts,
         other => return Err(EndgameLoadError::UnknownSuit(other.to_string())),
     };
     let rank = match rank_part {
@@ -396,6 +424,9 @@ mod tests {
         assert!(parse_card("XX").is_err());
         assert!(parse_card("A").is_err());
         assert!(parse_card("11H").is_err());
+        assert!(parse_card("Q♠").is_err());
+        assert!(parse_card("♠").is_err());
+        assert!(parse_card("").is_err());
 
         assert!(matches!(parse_seat("North"), Ok(PlayerPosition::North)));
         assert!(matches!(parse_seat("w"), Ok(PlayerPosition::West)));
@@ -445,5 +476,16 @@ mod tests {
             rehydrated.round.current_trick().leader(),
             controller.trick_leader()
         );
+    }
+
+    #[test]
+    fn test_endgame_rehydrate_honors_passing_phase() {
+        let controller = GameController::new_with_seed(Some(12345), PlayerPosition::North);
+        assert!(controller.in_passing_phase());
+        let export = EndgameExport::capture(&controller, PlayerPosition::South, Some(12345));
+        assert_eq!(export.phase.as_deref(), Some("Passing"));
+
+        let rehydrated = export.rehydrate().expect("rehydrate passing phase");
+        assert!(matches!(rehydrated.round.phase(), RoundPhase::Passing(_)));
     }
 }

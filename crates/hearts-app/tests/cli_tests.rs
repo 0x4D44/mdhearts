@@ -139,6 +139,70 @@ fn test_compare_batch() {
     let result = run_cli_with_args(args.into_iter());
     assert!(matches!(result, Ok(CliOutcome::Handled)));
     assert!(path.exists());
+    let csv = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !csv.contains("\\n"),
+        "CSV must contain real newlines, not literal \\n"
+    );
+    assert_eq!(csv.lines().count(), 2, "expected header + 1 data row");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_match_batch_optional_flags_not_swallowed() {
+    let temp_dir = env::temp_dir().join("mdhearts_cli_test_match_batch");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("match.csv");
+
+    let args = vec![
+        "--match-batch".to_string(),
+        "west".to_string(),
+        "100".to_string(),
+        "1".to_string(),
+        "--out".to_string(),
+        path.to_string_lossy().to_string(),
+        "--hard-det-k".to_string(),
+        "2".to_string(),
+    ];
+    let result = run_cli_with_args(args.into_iter());
+    assert!(matches!(result, Ok(CliOutcome::Handled)));
+    assert!(path.exists(), "--out must not be swallowed as difficulty");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_explain_once_and_json_accept_hard_flags_without_difficulty() {
+    let temp_dir = env::temp_dir().join("mdhearts_cli_test_explain_flags");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("explain.json");
+
+    let args_once = vec![
+        "--explain-once".to_string(),
+        "777".to_string(),
+        "south".to_string(),
+        "--hard-deterministic".to_string(),
+    ];
+    assert!(matches!(
+        run_cli_with_args(args_once.into_iter()),
+        Ok(CliOutcome::Handled)
+    ));
+
+    let args_json = vec![
+        "--explain-json".to_string(),
+        "777".to_string(),
+        "south".to_string(),
+        path.to_string_lossy().to_string(),
+        "--hard-deterministic".to_string(),
+    ];
+    assert!(matches!(
+        run_cli_with_args(args_json.into_iter()),
+        Ok(CliOutcome::Handled)
+    ));
+    assert!(path.exists());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -162,6 +226,40 @@ fn test_export_play_dataset() {
     let result = run_cli_with_args(args.into_iter());
     assert!(matches!(result, Ok(CliOutcome::Handled)));
     assert!(path.exists());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_import_snapshot_rejects_malformed_snapshot_without_panicking() {
+    let temp_dir = env::temp_dir().join("mdhearts_cli_test_bad_snap");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("bad.json");
+    let bad_json = r#"{
+        "seed": 1,
+        "round_number": 1,
+        "passing_direction": "Left",
+        "scores": [0, 0, 0, 0],
+        "round_starting_player": "North",
+        "passing_index": 0,
+        "round": {
+            "hands": [["Q♠"], [], [], []],
+            "current_trick": { "leader": "North", "plays": [] },
+            "trick_history": [],
+            "phase": "Playing",
+            "hearts_broken": false,
+            "starting_player": "North"
+        }
+    }"#;
+    std::fs::write(&path, bad_json).unwrap();
+
+    let args = vec![
+        "--import-snapshot".to_string(),
+        path.to_string_lossy().to_string(),
+    ];
+    let result = run_cli_with_args(args.into_iter());
+    assert!(result.is_err(), "malformed snapshot must return Err");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -346,32 +346,17 @@ impl GameController {
             TimeoutFallback::FirstLegal => legal.first().copied(),
             TimeoutFallback::HeuristicBest => {
                 let ctx = self.bot_context(seat);
-                match self.bot_difficulty {
-                    BotDifficulty::SearchLookahead | BotDifficulty::FutureHard => {
-                        crate::bot::PlayPlannerHard::choose(&legal, &ctx)
-                    }
-                    _ => PlayPlanner::choose(&legal, &ctx),
-                }
-                .or_else(|| legal.first().copied())
+                PlayPlanner::choose(&legal, &ctx).or_else(|| legal.first().copied())
             }
         }
     }
 
     pub fn match_over(&self) -> bool {
-        self.match_state
-            .scores()
-            .standings()
-            .iter()
-            .copied()
-            .any(|score| score >= 100)
+        self.match_state.match_winner().is_some()
     }
 
     pub fn match_winner(&self) -> Option<PlayerPosition> {
-        if self.match_over() {
-            Some(self.match_state.scores().leading_player())
-        } else {
-            None
-        }
+        self.match_state.match_winner()
     }
 
     #[cfg(test)]
@@ -412,19 +397,17 @@ impl GameController {
             round.play_card(seat, card)
         };
 
-        let out = match out {
-            Ok(value) => {
-                // Track card reveal
-                self.unseen_tracker.note_card_played(seat, card);
-                // If this was a follow where suit was not followed, we can deduce a void.
-                if let Some(lead_suit) = pre_plays.first().map(|p| p.1.suit)
-                    && card.suit != lead_suit
-                {
-                    self.unseen_tracker.note_void(seat, lead_suit);
-                }
-                value
+        let out = {
+            let value = out?;
+            // Track card reveal
+            self.unseen_tracker.note_card_played(seat, card);
+            // If this was a follow where suit was not followed, we can deduce a void.
+            if let Some(lead_suit) = pre_plays.first().map(|p| p.1.suit)
+                && card.suit != lead_suit
+            {
+                self.unseen_tracker.note_void(seat, lead_suit);
             }
-            Err(err) => return Err(err),
+            value
         };
 
         if let PlayOutcome::TrickCompleted { winner, penalties } = out {
@@ -858,8 +841,11 @@ impl GameController {
             cancel: None,
         });
         if test_force_autoplay_timeout() {
+            let expired_deadline = Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now);
             decision_limit = Some(DecisionLimit {
-                deadline: Some(Instant::now() - Duration::from_millis(1)),
+                deadline: Some(expired_deadline),
                 cancel: None,
             });
         }
@@ -965,8 +951,16 @@ impl GameController {
 
         if let Some(card) = card_to_play {
             Self::dbg(&format!("mdhearts: AI {:?} plays {}", seat, card));
-            let _ = self.play(seat, card);
-            AutoplayOutcome::Played(seat, card)
+            match self.play(seat, card) {
+                Ok(_) => AutoplayOutcome::Played(seat, card),
+                Err(err) => {
+                    Self::dbg(&format!(
+                        "mdhearts: AI {:?} failed to play {}: {:?}",
+                        seat, card, err
+                    ));
+                    AutoplayOutcome::NoLegal
+                }
+            }
         } else if timed_out {
             AutoplayOutcome::SkippedTimeout
         } else {
@@ -1044,16 +1038,25 @@ impl GameController {
         let round_num = self.match_state.round_number();
         let passing = self.match_state.passing_direction();
         let starting = self.match_state.round().starting_player();
+        let saved_scores = *self.match_state.scores().standings();
         self.match_state =
             MatchState::with_seed_round_direction(seed, round_num, passing, starting);
+        self.match_state.scores_mut().set_totals(saved_scores);
+        self.last_trick = None;
         self.unseen_tracker
             .reset_for_round(self.match_state.round());
+        crate::telemetry::hard::reset();
     }
 
     pub fn finish_round_if_ready(&mut self) -> Option<PlayerPosition> {
+        if let Some(winner) = self.match_state.finished_winner() {
+            self.last_trick = None;
+            return Some(winner);
+        }
         if !self.match_state.is_round_ready_for_scoring() {
             return None;
         }
+        self.last_trick = None;
         if let Some(winner) = self.match_state.finish_round_and_start_next() {
             return Some(winner);
         }
@@ -1476,6 +1479,71 @@ mod tests {
             controller.moon_state_for_test(PlayerPosition::South) as u8,
             crate::bot::MoonState::Inactive as u8
         );
+    }
+
+    #[test]
+    fn restart_round_preserves_scores_and_clears_last_trick() {
+        let mut controller = GameController::new_with_seed(Some(4242), PlayerPosition::North);
+        controller.set_bot_difficulty(BotDifficulty::EasyLegacy);
+        if controller.in_passing_phase() {
+            let pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
+            controller.submit_pass(PlayerPosition::South, pass).unwrap();
+            controller
+                .submit_auto_passes_for_others(PlayerPosition::South)
+                .unwrap();
+            controller.resolve_passes().unwrap();
+        }
+        let round = controller.match_state().round().clone();
+        controller.set_round_and_scores_for_test(round, [12, 24, 36, 48]);
+
+        // Play one complete trick so last_trick is populated.
+        for _ in 0..4 {
+            let seat = controller.expected_to_play();
+            assert!(controller.autoplay_one(seat.next()).is_some());
+        }
+        assert!(controller.last_trick().is_some());
+
+        controller.restart_round();
+        assert_eq!(
+            controller.standings(),
+            [12, 24, 36, 48],
+            "restart_round must preserve existing match scores"
+        );
+        assert!(
+            controller.last_trick().is_none(),
+            "restart_round must clear last_trick"
+        );
+    }
+
+    #[test]
+    fn finish_round_if_ready_clears_last_trick_and_is_idempotent() {
+        let mut controller = GameController::new_with_seed(Some(777), PlayerPosition::North);
+        controller.set_bot_difficulty(BotDifficulty::EasyLegacy);
+        if controller.in_passing_phase() {
+            let pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
+            controller.submit_pass(PlayerPosition::South, pass).unwrap();
+            controller
+                .submit_auto_passes_for_others(PlayerPosition::South)
+                .unwrap();
+            controller.resolve_passes().unwrap();
+        }
+        let round = controller.match_state().round().clone();
+        controller.set_round_and_scores_for_test(round, [85, 90, 95, 40]);
+
+        while !controller.is_round_ready_for_scoring() {
+            let seat = controller.expected_to_play();
+            assert!(controller.autoplay_one(seat.next()).is_some());
+        }
+        assert!(controller.last_trick().is_some());
+
+        let first = controller.finish_round_if_ready();
+        assert!(first.is_some());
+        assert!(controller.last_trick().is_none());
+        let scores_after = controller.standings();
+
+        let second = controller.finish_round_if_ready();
+        assert_eq!(second, first);
+        assert_eq!(controller.standings(), scores_after);
     }
 
     // Note: Avoid env-mutation tests here; they can race under parallel test execution.

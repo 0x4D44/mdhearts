@@ -122,6 +122,13 @@ impl PassingState {
             return Err(PassingError::AlreadySubmitted(seat));
         }
 
+        if cards[0] == cards[1] || cards[0] == cards[2] {
+            return Err(PassingError::CardNotInHand(cards[0]));
+        }
+        if cards[1] == cards[2] {
+            return Err(PassingError::CardNotInHand(cards[1]));
+        }
+
         for card in cards.iter() {
             if !hand.contains(*card) {
                 return Err(PassingError::CardNotInHand(*card));
@@ -278,9 +285,30 @@ mod tests {
         ];
 
         assert!(matches!(
-            state.submit(PlayerPosition::North, duplicate, &mut hand,),
+            state.submit(PlayerPosition::North, duplicate, &mut hand),
             Err(PassingError::CardNotInHand(_))
         ));
+        assert_eq!(
+            hand.len(),
+            3,
+            "hand must remain intact after duplicate pass"
+        );
+        assert!(hand.contains(Card::new(Rank::Two, Suit::Clubs)));
+
+        let partial_dup = [
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Clubs),
+        ];
+        assert!(matches!(
+            state.submit(PlayerPosition::North, partial_dup, &mut hand),
+            Err(PassingError::CardNotInHand(_))
+        ));
+        assert_eq!(
+            hand.len(),
+            3,
+            "hand must remain intact after partial duplicate pass"
+        );
     }
 
     #[test]

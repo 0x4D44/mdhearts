@@ -122,9 +122,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     "--export-play-dataset <seat> <seed_start> <count> <difficulty> <out>",
                 ))?;
             parse_hard_cli_flags(&mut args)?;
-            if let Some(parent) = out.parent() {
-                fs::create_dir_all(parent)?;
-            }
+            ensure_parent_dir(&out)?;
             let mut file = std::fs::File::create(&out)?;
             let mut written = 0usize;
             for offset in 0..count {
@@ -210,9 +208,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 let _ = controller.autoplay_one(to_play.next());
             }
             let export = EndgameExport::capture(&controller, seat, Some(seed));
-            if let Some(parent) = out.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+            ensure_parent_dir(&out)?;
             let json = serde_json::to_string_pretty(&export)?;
             std::fs::write(&out, json)?;
             println!("Wrote endgame snapshot to {}", out.display());
@@ -308,9 +304,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = out_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                ensure_parent_dir(&path)?;
                 std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
                 println!("Wrote DP flip seek CSV to {}", path.display());
             } else {
@@ -340,9 +334,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 norm, hard
             );
             if let Some(path) = out {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                ensure_parent_dir(&path)?;
                 std::fs::write(&path, &msg).map_err(CliError::Io)?;
                 println!("Wrote weights to {}", path.display());
             } else {
@@ -361,8 +353,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 .map(|s| parse_seat(&s))
                 .transpose()?
                 .ok_or(CliError::MissingArgument("--explain-once <seed> <seat>"))?;
-            let difficulty = args.next().and_then(|s| parse_difficulty_opt(&s));
-            parse_hard_cli_flags(&mut args)?;
+            let mut rest = args.peekable();
+            let difficulty = parse_optional_difficulty(&mut rest)?;
+            parse_hard_cli_flags(&mut rest)?;
 
             let mut controller =
                 crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
@@ -505,8 +498,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let count = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or(
                 CliError::MissingArgument("--explain-batch <seat> <seed_start> <count>"),
             )?;
-            let difficulty = args.next().and_then(|s| parse_difficulty_opt(&s));
-            parse_hard_cli_flags(&mut args)?;
+            let mut rest = args.peekable();
+            let difficulty = parse_optional_difficulty(&mut rest)?;
+            parse_hard_cli_flags(&mut rest)?;
 
             for i in 0..count {
                 let seed = seed_start + i;
@@ -707,7 +701,13 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let json = fs::read_to_string(&path)?;
             let snapshot = MatchSnapshot::from_json(&json)?;
             let match_state = if snapshot.round.is_some() {
-                snapshot.clone().restore_full()
+                snapshot
+                    .clone()
+                    .try_restore_full()
+                    .map_err(|msg| CliError::InvalidValue {
+                        flag: "--explain-snapshot",
+                        value: msg,
+                    })?
             } else {
                 snapshot.clone().restore()
             };
@@ -990,7 +990,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
 
             let mut buffer = String::new();
             buffer.push_str(
-                "seed,seat,diffA,diffB,diffA_top,diffB_top,agree,diffB_scanned,diffB_elapsed_ms\\n",
+                "seed,seat,diffA,diffB,diffA_top,diffB_top,agree,diffB_scanned,diffB_elapsed_ms\n",
             );
             for i in 0..count {
                 let seed = seed_start + i;
@@ -1058,17 +1058,15 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 };
                 if !only_disagree || !agree {
                     use std::fmt::Write as _;
-                    let _ = write!(
+                    let _ = writeln!(
                         &mut buffer,
-                        "{}, {:?}, {:?}, {:?}, {}, {}, {}, {}, {}\\n",
+                        "{}, {:?}, {:?}, {:?}, {}, {}, {}, {}, {}",
                         seed, seat, diff_a, diff_b, diff_a_top, diff_b_top, agree, scanned, elapsed
                     );
                 }
             }
             if let Some(path) = out_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                ensure_parent_dir(&path)?;
                 std::fs::write(&path, &buffer)?;
                 println!("Wrote compare CSV to {}", path.display());
             } else {
@@ -1089,7 +1087,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 .ok_or(CliError::MissingArgument(
                     "--explain-json <seed> <seat> <path> [difficulty]",
                 ))?;
-            let difficulty = args.next().and_then(|s| parse_difficulty_opt(&s));
+            let mut rest = args.peekable();
+            let difficulty = parse_optional_difficulty(&mut rest)?;
+            parse_hard_cli_flags(&mut rest)?;
 
             let mut controller =
                 crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
@@ -1223,10 +1223,8 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 "weights": weights,
                 "candidates_verbose": verbose,
             });
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())?;
+            ensure_parent_dir(&path)?;
+            std::fs::write(&path, serde_json::to_string_pretty(&json)?)?;
             println!("Wrote explain JSON to {}", path.display());
             Ok(CliOutcome::Handled)
         }
@@ -1278,7 +1276,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             samples.sort();
             let n = samples.len() as u128;
             let sum: u128 = samples.iter().copied().sum();
-            let avg = if n > 0 { (sum / n) as u64 } else { 0 };
+            let avg = sum.checked_div(n).unwrap_or(0) as u64;
             let p95 = if samples.is_empty() {
                 0u64
             } else {
@@ -1323,14 +1321,28 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 CliError::MissingArgument("--match-batch <seat> <seed_start> <count>"),
             )?;
 
-            // Optional difficulties (default A=normal, B=hard)
-            let diff_a = args
-                .next()
-                .and_then(|s| parse_difficulty_opt(&s))
+            // Optional difficulties (default A=normal, B=hard); never swallow --flags.
+            let mut rest = args.peekable();
+            let mut diffs: Vec<crate::bot::BotDifficulty> = Vec::new();
+            while diffs.len() < 2
+                && rest
+                    .peek()
+                    .is_some_and(|s| !s.starts_with("--") && !s.is_empty())
+            {
+                let token = rest.next().unwrap();
+                let diff = parse_difficulty_opt(&token).ok_or(CliError::InvalidValue {
+                    flag: "difficulty",
+                    value: token,
+                })?;
+                diffs.push(diff);
+            }
+            let diff_a = diffs
+                .first()
+                .copied()
                 .unwrap_or(crate::bot::BotDifficulty::NormalHeuristic);
-            let diff_b = args
-                .next()
-                .and_then(|s| parse_difficulty_opt(&s))
+            let diff_b = diffs
+                .get(1)
+                .copied()
                 .unwrap_or(crate::bot::BotDifficulty::FutureHard);
 
             // Optional flags: --out <path>, --stats, plus Hard flags
@@ -1338,16 +1350,16 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mut telemetry_out: Option<std::path::PathBuf> = None;
             let mut include_stats: bool = false;
             let mut tail_tokens: Vec<String> = Vec::new();
-            while let Some(flag) = args.next() {
+            while let Some(flag) = rest.next() {
                 match flag.as_str() {
                     "--out" => {
-                        let p = args
+                        let p = rest
                             .next()
                             .ok_or(CliError::MissingArgument("--out <path>"))?;
                         out_path = Some(std::path::PathBuf::from(p));
                     }
                     "--telemetry-out" => {
-                        let p = args
+                        let p = rest
                             .next()
                             .ok_or(CliError::MissingArgument("--telemetry-out <path>"))?;
                         telemetry_out = Some(std::path::PathBuf::from(p));
@@ -1358,7 +1370,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     other if is_shared_cli_flag(other) => {
                         tail_tokens.push(other.to_string());
                         if shared_flag_needs_value(other) {
-                            let v = args
+                            let v = rest
                                 .next()
                                 .ok_or(CliError::MissingArgument("shared flag value"))?;
                             tail_tokens.push(v);
@@ -1412,9 +1424,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = out_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                ensure_parent_dir(&path)?;
                 std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
                 println!("Wrote match CSV to {}", path.display());
             } else {
@@ -1423,9 +1433,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = telemetry_out {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(CliError::Io)?;
-                }
+                ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
                 println!(
@@ -1541,9 +1549,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = out_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                ensure_parent_dir(&path)?;
                 std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
                 println!("Wrote mixed-match CSV to {}", path.display());
             } else {
@@ -1552,9 +1558,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = telemetry_out {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(CliError::Io)?;
-                }
+                ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
                 println!(
@@ -1679,9 +1683,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = out_path {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+                ensure_parent_dir(&path)?;
                 std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
                 println!("Wrote mixed-match CSV to {}", path.display());
             } else {
@@ -1690,9 +1692,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 }
             }
             if let Some(path) = telemetry_out {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(CliError::Io)?;
-                }
+                ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
                 println!(
@@ -1701,6 +1701,10 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     summary.record_count
                 );
             }
+            Ok(CliOutcome::Handled)
+        }
+        "--version" | "-V" => {
+            println!("mdhearts {}", env!("CARGO_PKG_VERSION"));
             Ok(CliOutcome::Handled)
         }
         "--help" | "-h" => {
@@ -1713,12 +1717,19 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
     }
 }
 
+fn ensure_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
 fn export_snapshot(path: PathBuf, seed: u64, seat: PlayerPosition) -> Result<(), CliError> {
     let state = MatchState::with_seed(seat, seed);
     let json = MatchSnapshot::to_json_full(&state)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(&path)?;
     fs::write(&path, json)?;
 
     let message = format!(
@@ -1735,9 +1746,7 @@ fn export_snapshot(path: PathBuf, seed: u64, seat: PlayerPosition) -> Result<(),
 fn export_seed_snapshot(path: PathBuf, seed: u64, seat: PlayerPosition) -> Result<(), CliError> {
     let state = MatchState::with_seed(seat, seed);
     let json = MatchSnapshot::to_json(&state)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(&path)?;
     fs::write(&path, json)?;
 
     let message = format!(
@@ -1771,7 +1780,13 @@ fn import_snapshot(path: PathBuf, legacy_ok: bool) -> Result<(), CliError> {
     let restored = if is_legacy {
         snapshot.clone().restore()
     } else {
-        snapshot.clone().restore_full()
+        snapshot
+            .clone()
+            .try_restore_full()
+            .map_err(|msg| CliError::InvalidValue {
+                flag: "--import-snapshot",
+                value: msg,
+            })?
     };
     let message = format!(
         "Snapshot loaded from {}\nSeed: {}\nPassing: {}\nScores: {:?}\nFormat: {}",
@@ -1804,6 +1819,24 @@ fn parse_difficulty_opt(input: &str) -> Option<crate::bot::BotDifficulty> {
         "hard" | "future" => Some(crate::bot::BotDifficulty::FutureHard),
         "search" | "lookahead" => Some(crate::bot::BotDifficulty::SearchLookahead),
         _ => None,
+    }
+}
+
+fn parse_optional_difficulty(
+    args: &mut std::iter::Peekable<impl Iterator<Item = String>>,
+) -> Result<Option<crate::bot::BotDifficulty>, CliError> {
+    if args
+        .peek()
+        .is_some_and(|s| !s.starts_with("--") && !s.is_empty())
+    {
+        let token = args.next().unwrap();
+        let diff = parse_difficulty_opt(&token).ok_or(CliError::InvalidValue {
+            flag: "difficulty",
+            value: token,
+        })?;
+        Ok(Some(diff))
+    } else {
+        Ok(None)
     }
 }
 
@@ -1866,8 +1899,9 @@ fn encode_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-const HARD_FLAGS_NEED_VALUE: [&str; 8] = [
+const HARD_FLAGS_NEED_VALUE: [&str; 9] = [
     "--hard-steps",
+    "--hard-det-k",
     "--hard-phaseb-topk",
     "--hard-branch-limit",
     "--hard-next-branch-limit",
@@ -2063,6 +2097,12 @@ fn seek_dp_flip_for(seed: u64, target_seat: PlayerPosition) -> Result<DpFlipResu
     Ok(None)
 }
 
+fn round_score_delta_for_seat(penalties: [u8; 4], seat: PlayerPosition) -> u8 {
+    let mut board = hearts_core::model::score::ScoreBoard::new();
+    board.apply_hand(penalties);
+    board.score(seat) as u8
+}
+
 fn simulate_one_round(
     seed: u64,
     seat: PlayerPosition,
@@ -2078,12 +2118,7 @@ fn simulate_one_round(
         let _ = controller.submit_auto_passes_for_others(seat);
         let _ = controller.resolve_passes();
     }
-    loop {
-        let totals = controller.penalties_this_round();
-        let sum: u32 = totals.iter().map(|&v| v as u32).sum();
-        if sum >= 26 {
-            break;
-        }
+    while !controller.is_round_ready_for_scoring() {
         let to_play = controller.expected_to_play();
         if !matches!(
             controller.autoplay_one_with_status(to_play.next()),
@@ -2093,8 +2128,10 @@ fn simulate_one_round(
             break;
         }
     }
-    let totals = controller.penalties_this_round();
-    Ok(totals[seat.index()])
+    Ok(round_score_delta_for_seat(
+        controller.penalties_this_round(),
+        seat,
+    ))
 }
 
 fn simulate_one_round_mixed(
@@ -2104,21 +2141,17 @@ fn simulate_one_round_mixed(
 ) -> Result<u8, CliError> {
     let mut controller =
         crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
-    // Passing: apply our seat difficulty for pass; others auto-pass with their seat difficulty
+    // Passing: submit each seat's pass using that seat's own difficulty.
     if controller.in_passing_phase() {
-        controller.set_bot_difficulty(diffs[seat.index()]);
-        if let Some(cards) = controller.simple_pass_for(seat) {
-            let _ = controller.submit_pass(seat, cards);
+        for pos in PlayerPosition::LOOP.iter().copied() {
+            controller.set_bot_difficulty(diffs[pos.index()]);
+            if let Some(cards) = controller.simple_pass_for(pos) {
+                let _ = controller.submit_pass(pos, cards);
+            }
         }
-        let _ = controller.submit_auto_passes_for_others(seat);
         let _ = controller.resolve_passes();
     }
-    loop {
-        let totals = controller.penalties_this_round();
-        let sum: u32 = totals.iter().map(|&v| v as u32).sum();
-        if sum >= 26 {
-            break;
-        }
+    while !controller.is_round_ready_for_scoring() {
         let to_play = controller.expected_to_play();
         controller.set_bot_difficulty(diffs[to_play.index()]);
         if !matches!(
@@ -2128,8 +2161,10 @@ fn simulate_one_round_mixed(
             break;
         }
     }
-    let totals = controller.penalties_this_round();
-    Ok(totals[seat.index()])
+    Ok(round_score_delta_for_seat(
+        controller.penalties_this_round(),
+        seat,
+    ))
 }
 
 fn format_nudge_trace_summary(trace: Option<&Vec<(String, usize)>>) -> String {
@@ -2196,5 +2231,26 @@ fn hard_flags_summary() -> Option<String> {
         None
     } else {
         Some(items.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_score_delta_applies_shoot_the_moon() {
+        assert_eq!(
+            round_score_delta_for_seat([26, 0, 0, 0], PlayerPosition::North),
+            0
+        );
+        assert_eq!(
+            round_score_delta_for_seat([26, 0, 0, 0], PlayerPosition::East),
+            26
+        );
+        assert_eq!(
+            round_score_delta_for_seat([13, 5, 8, 0], PlayerPosition::North),
+            13
+        );
     }
 }

@@ -223,6 +223,10 @@ impl RoundState {
             return Err(PlayError::NotInPlayPhase);
         }
 
+        if self.current_trick.is_complete() {
+            return Err(PlayError::Trick(super::trick::TrickError::TrickComplete));
+        }
+
         if !self.hands[seat.index()].contains(card) {
             return Err(PlayError::CardNotInHand(card));
         }
@@ -662,5 +666,57 @@ mod tests {
             .play_card(PlayerPosition::West, Card::new(Rank::Four, Suit::Clubs))
             .unwrap();
         assert!(round.hearts_broken());
+    }
+
+    #[test]
+    fn play_on_complete_trick_does_not_mutate_hand_or_hearts_broken() {
+        use crate::model::trick::{Trick, TrickError};
+
+        let mut complete_trick = Trick::new(PlayerPosition::North);
+        complete_trick
+            .play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        complete_trick
+            .play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+        complete_trick
+            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+            .unwrap();
+        complete_trick
+            .play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Ace, Suit::Hearts)]),
+            Hand::with_cards(vec![Card::new(Rank::Six, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Eight, Suit::Clubs)]),
+        ];
+        let mut round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            complete_trick,
+            Vec::new(),
+            false,
+        );
+
+        let err = round.play_card(PlayerPosition::North, Card::new(Rank::Ace, Suit::Hearts));
+        assert_eq!(err, Err(PlayError::Trick(TrickError::TrickComplete)));
+        assert_eq!(
+            round.hand(PlayerPosition::North).len(),
+            1,
+            "hand must not be mutated when trick is already complete"
+        );
+        assert!(
+            round
+                .hand(PlayerPosition::North)
+                .contains(Card::new(Rank::Ace, Suit::Hearts))
+        );
+        assert!(
+            !round.hearts_broken(),
+            "hearts_broken must not flip on rejected play"
+        );
     }
 }

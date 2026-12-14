@@ -13,9 +13,12 @@ use web_time::{SystemTime, UNIX_EPOCH};
 static HARD_SINK: OnceLock<TelemetrySink> = OnceLock::new();
 static DECISION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+const DEFAULT_RECORD_CAPACITY: usize = 512;
+
 #[derive(Debug)]
 pub struct TelemetrySink {
-    retention: usize,
+    record_capacity: usize,
+    file_retention: usize,
     records: RwLock<Vec<HardTelemetryRecord>>,
 }
 
@@ -96,9 +99,15 @@ pub struct PostDecisionData<'a> {
 }
 
 impl TelemetrySink {
-    pub fn new(retention: usize) -> Self {
+    #[allow(dead_code)]
+    pub fn new(record_capacity: usize) -> Self {
+        Self::with_limits(record_capacity, record_capacity)
+    }
+
+    pub fn with_limits(record_capacity: usize, file_retention: usize) -> Self {
         Self {
-            retention: retention.max(1),
+            record_capacity: record_capacity.max(1),
+            file_retention: file_retention.max(1),
             records: RwLock::new(Vec::new()),
         }
     }
@@ -106,8 +115,8 @@ impl TelemetrySink {
     pub fn push(&self, record: HardTelemetryRecord) {
         let mut records = self.records.write();
         records.push(record);
-        if records.len() > self.retention {
-            let overflow = records.len() - self.retention;
+        if records.len() > self.record_capacity {
+            let overflow = records.len() - self.record_capacity;
             records.drain(0..overflow);
         }
     }
@@ -131,8 +140,11 @@ impl TelemetrySink {
     ) -> io::Result<(PathBuf, HardTelemetrySummary)> {
         let records = self.snapshot();
         let summary = HardTelemetrySummary::from_records(&records);
+        let is_managed_destination = destination.is_none();
         let target = resolve_destination(destination)?;
-        if let Some(parent) = target.parent() {
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let mut file = File::create(&target)?;
@@ -141,8 +153,11 @@ impl TelemetrySink {
             writeln!(file, "{json}")?;
         }
         drop(file);
-        if let Some(parent) = target.parent() {
-            enforce_retention(parent, self.retention)?;
+        if is_managed_destination
+            && let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            enforce_retention(parent, self.file_retention)?;
         }
         Ok((target, summary))
     }
@@ -280,12 +295,20 @@ fn default_filename() -> String {
     format!("hard_{}.ndjson", now_millis())
 }
 
+fn is_managed_telemetry_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("hard_"))
+        .and_then(|rest| rest.strip_suffix(".ndjson"))
+        .is_some_and(|stem| !stem.is_empty())
+}
+
 fn enforce_retention(dir: &Path, retention: usize) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?
         .filter_map(|entry| {
             entry.ok().and_then(|e| {
                 let path = e.path();
-                if path.is_file() {
+                if path.is_file() && is_managed_telemetry_file(&path) {
                     e.metadata()
                         .ok()
                         .and_then(|meta| meta.modified().ok())
@@ -299,7 +322,7 @@ fn enforce_retention(dir: &Path, retention: usize) -> io::Result<()> {
     if entries.len() <= retention {
         return Ok(());
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by_key(|a| a.0);
     let excess = entries.len().saturating_sub(retention);
     if excess == 0 {
         return Ok(());
@@ -322,7 +345,9 @@ pub mod hard {
     }
 
     pub fn sink() -> &'static TelemetrySink {
-        HARD_SINK.get_or_init(|| TelemetrySink::new(default_retention()))
+        HARD_SINK.get_or_init(|| {
+            TelemetrySink::with_limits(default_record_capacity(), default_retention())
+        })
     }
 
     fn default_retention() -> usize {
@@ -330,6 +355,13 @@ pub mod hard {
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .unwrap_or(20)
+    }
+
+    fn default_record_capacity() -> usize {
+        std::env::var("MDH_HARD_TELEMETRY_MAX_RECORDS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_RECORD_CAPACITY)
     }
 
     fn with_active_sink<R>(f: impl FnOnce(&TelemetrySink) -> R) -> R {
@@ -401,7 +433,10 @@ pub mod hard {
                 cell.borrow().is_none(),
                 "nested telemetry capture not supported"
             );
-            *cell.borrow_mut() = Some(TelemetrySink::new(default_retention()));
+            *cell.borrow_mut() = Some(TelemetrySink::with_limits(
+                default_record_capacity(),
+                default_retention(),
+            ));
             let result = f();
             let sink = cell.borrow_mut().take().unwrap();
             let records = sink.snapshot();
@@ -520,15 +555,14 @@ mod tests {
 
     #[test]
     fn test_export_and_retention() {
-        // Create a temp dir
         let temp_dir = std::env::temp_dir().join("mdhearts_telemetry_test");
-        let _ = fs::remove_dir_all(&temp_dir); // Ensure clean start
+        let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
-        let sink = TelemetrySink::new(5);
-        let record = HardTelemetryRecord {
-            timestamp_ms: 100,
-            decision_index: 1,
+        let sink = TelemetrySink::with_limits(DEFAULT_RECORD_CAPACITY, 3);
+        let make_record = |idx: u64| HardTelemetryRecord {
+            timestamp_ms: idx as u128,
+            decision_index: idx,
             seat: "West".to_string(),
             belief_entropy: [0.0; 4],
             belief_cache_size: 0,
@@ -545,48 +579,55 @@ mod tests {
             notes: None,
             controller_bias_delta: None,
         };
-        sink.push(record);
+        // Pushing a full round's worth of records (~104) must not be evicted by file_retention=3.
+        for i in 1..=120 {
+            sink.push(make_record(i));
+        }
+        assert_eq!(sink.snapshot().len(), 120);
 
-        // Export 1
-        let path1 = temp_dir.join("export1.ndjson");
-        let _ = sink.export_ndjson(Some(path1.clone())).unwrap();
-        assert!(path1.exists());
+        // User files and arbitrary --out exports must never be deleted.
+        let user_file = temp_dir.join("notes.txt");
+        let other_ndjson = temp_dir.join("custom_export.ndjson");
+        File::create(&user_file).unwrap();
+        File::create(&other_ndjson).unwrap();
 
-        // Export 2
-        let path2 = temp_dir.join("export2.ndjson");
-        let _ = sink.export_ndjson(Some(path2.clone())).unwrap();
-        assert!(path2.exists());
-
-        // Create dummy files to test retention
-        for i in 3..=10 {
-            let p = temp_dir.join(format!("dummy{}.ndjson", i));
+        for i in 1..=6 {
+            let p = temp_dir.join(format!("hard_{i}.ndjson"));
             File::create(&p).unwrap();
-            // Sleep briefly to ensure mtime differs? Windows mtime resolution is coarse.
-            // We'll rely on enforce_retention logic which uses modified time.
-            // However, enforce_retention sorts.
-            // If timestamps are identical, order is undefined but it should delete *some*.
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        // Now trigger retention by exporting into the dir again.
-        // We set retention low (e.g. 5) by manually calling private helper?
-        // No, export_ndjson uses self.retention.
-        // self.retention is 5.
-        // Currently we have export1, export2, dummy3..10 (8 files) = 10 files.
-        // Next export should trim to 5.
+        // Exporting to an explicit --out path must NOT run retention on that directory.
+        let explicit_out = temp_dir.join("explicit.ndjson");
+        let _ = sink.export_ndjson(Some(explicit_out.clone())).unwrap();
+        assert!(explicit_out.exists());
+        assert!(user_file.exists());
+        assert!(other_ndjson.exists());
+        let managed_before = fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| is_managed_telemetry_file(&e.path()))
+            .count();
+        assert_eq!(managed_before, 6);
 
-        let path_final = temp_dir.join("final.ndjson");
-        let _ = sink.export_ndjson(Some(path_final)).unwrap();
+        // Direct enforce_retention trims only hard_*.ndjson files and leaves all others intact.
+        enforce_retention(&temp_dir, 3).unwrap();
+        assert!(user_file.exists(), "user file must never be deleted");
+        assert!(
+            other_ndjson.exists(),
+            "non-hard_*.ndjson file must never be deleted"
+        );
+        assert!(
+            explicit_out.exists(),
+            "explicit export file must never be deleted"
+        );
+        let managed_after = fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| is_managed_telemetry_file(&e.path()))
+            .count();
+        assert_eq!(managed_after, 3);
 
-        // Check count
-        let count = fs::read_dir(&temp_dir).unwrap().count();
-        // Should be <= 5 (retention)
-        // Wait, export_ndjson calls enforce_retention AFTER creating the new file.
-        // So it creates final.ndjson, then checks if total > 5.
-
-        assert!(count <= 5, "Expected <= 5 files, found {}", count);
-
-        // Cleanup
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -7,7 +7,10 @@ fn full_snapshot_fixture_restores_round_state() {
     let data = include_str!("fixtures/full_snapshot_example.json");
 
     let snapshot: MatchSnapshot = MatchSnapshot::from_json(data).expect("valid snapshot json");
-    let state = snapshot.clone().restore_full();
+    let state = snapshot
+        .clone()
+        .try_restore_full()
+        .expect("valid snapshot restores");
 
     assert_eq!(state.seed(), snapshot.seed);
     assert_eq!(state.round_number(), snapshot.round_number);

@@ -1,4 +1,4 @@
-﻿#![cfg_attr(all(not(test), windows), windows_subsystem = "windows")]
+#![cfg_attr(all(not(test), windows), windows_subsystem = "windows")]
 #![cfg_attr(windows, deny(warnings))]
 
 use std::backtrace::Backtrace;
@@ -22,6 +22,23 @@ mod debug;
 mod endgame_export;
 mod platform;
 mod telemetry;
+
+fn write_panic_log(entry: &str) -> Option<PathBuf> {
+    let primary = current_log_path();
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&primary)
+        && writeln!(file, "{entry}").is_ok()
+    {
+        return Some(primary);
+    }
+    let fallback = PathBuf::from("mdhearts-panic.log");
+    if fallback != primary
+        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&fallback)
+        && writeln!(file, "{entry}").is_ok()
+    {
+        return Some(fallback);
+    }
+    None
+}
 
 #[cfg(windows)]
 fn install_panic_hook() {
@@ -50,21 +67,18 @@ fn install_panic_hook() {
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();
-            let mut log_path = current_log_path();
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                let _ = writeln!(
-                    file,
-                    "[{secs}.{nanos:09}] {message}\n{detail}\n{backtrace}",
-                    secs = timestamp.as_secs(),
-                    nanos = timestamp.subsec_nanos(),
-                );
-            } else {
-                log_path = PathBuf::from("mdhearts-panic.log");
-            }
-            let display = format!(
-                "{message}\n\n{detail}\n\nDetails saved to: {}",
-                log_path.display()
+            let entry = format!(
+                "[{secs}.{nanos:09}] {message}\n{detail}\n{backtrace}",
+                secs = timestamp.as_secs(),
+                nanos = timestamp.subsec_nanos(),
             );
+            let display = match write_panic_log(&entry) {
+                Some(log_path) => format!(
+                    "{message}\n\n{detail}\n\nDetails saved to: {}",
+                    log_path.display()
+                ),
+                None => format!("{message}\n\n{detail}\n\nFailed to write panic log."),
+            };
             let wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 MessageBoxW(
@@ -105,21 +119,18 @@ fn install_panic_hook() {
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();
-            let mut log_path = current_log_path();
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                let _ = writeln!(
-                    file,
-                    "[{secs}.{nanos:09}] {message}\n{detail}\n{backtrace}",
-                    secs = timestamp.as_secs(),
-                    nanos = timestamp.subsec_nanos(),
-                );
-            } else {
-                log_path = PathBuf::from("mdhearts-panic.log");
-            }
-            eprintln!(
-                "{message}\n\n{detail}\n\nDetails saved to: {}",
-                log_path.display()
+            let entry = format!(
+                "[{secs}.{nanos:09}] {message}\n{detail}\n{backtrace}",
+                secs = timestamp.as_secs(),
+                nanos = timestamp.subsec_nanos(),
             );
+            match write_panic_log(&entry) {
+                Some(log_path) => eprintln!(
+                    "{message}\n\n{detail}\n\nDetails saved to: {}",
+                    log_path.display()
+                ),
+                None => eprintln!("{message}\n\n{detail}\n\nFailed to write panic log."),
+            }
         }));
     });
 }
@@ -150,7 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(err) => {
             cli::show_error_box(&format!("{}", err));
-            Ok(())
+            std::process::exit(1);
         }
     }
 }
