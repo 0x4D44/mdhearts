@@ -2,28 +2,30 @@
 
 ## 1. Project Overview
 
-**MDHearts** is a production-quality, modern Rust implementation of the Microsoft Hearts card game. It features a native Win32/Direct2D user interface, a sophisticated multi-difficulty AI system (Easy, Normal, Hard, Search), and a comprehensive suite of evaluation tools for AI research.
+**MDHearts** (`https://github.com/0x4D44/mdhearts`) is a production-quality, modern Rust implementation of the Microsoft Hearts card game. It features a native Win32/Direct2D user interface, a WebAssembly browser UI (`web/`), a sophisticated multi-difficulty AI system (Easy, Normal, Hard, Search), and a comprehensive suite of evaluation tools for AI research.
 
 ### Key Characteristics
 - **Language:** Rust (2024 edition)
-- **Architecture:** 3-tier Cargo workspace (`hearts-core`, `hearts-ui`, `hearts-app`)
-- **UI:** Native Windows (Win32 API + Direct2D) with hardware acceleration.
+- **Architecture:** 4-crate Cargo workspace (`hearts-core`, `hearts-ui`, `hearts-app`, `hearts-wasm`)
+- **UI:** Native Windows (Win32 API + Direct2D) with hardware acceleration, plus static WebAssembly UI in `web/` built via `tools/build-web.sh`.
 - **AI:** 4 levels, including Search (MCTS-like) and Hard (Shallow Search). Deterministic replay support.
 - **Tooling:** Extensive CLI for batch evaluation, regression testing, and AI tuning.
 
 ## 2. Directory Structure
 
 ```text
-C:\language\mdhearts\
-├── crates\
-│   ├── hearts-core\       # Pure game logic (Rules, State, Scoring) - Platform Agnostic
-│   ├── hearts-ui\         # Presentation layer (Assets, Themes, ViewModels)
-│   └── hearts-app\        # Application layer (Win32 Entry, Direct2D, AI System, Controller)
-├── tools\                 # Shell/PowerShell scripts for evaluation and CI
-├── docs\                  # Developer documentation (Setup, Standards, CLI usage)
-├── designs\               # Design docs, plans, and AI tuning reports
-├── assets\                # Game assets (cards.png, cards.json)
-└── ARCHITECTURE.md        # detailed system architecture
+mdhearts/
+├── crates/
+│   ├── hearts-core/       # Pure game logic (Rules, State, Scoring) - Platform Agnostic
+│   ├── hearts-ui/         # Theme palette & logical resource metadata (resource.rs, theme.rs)
+│   ├── hearts-app/        # Application layer (Win32/Direct2D UI, AI System, Controller, CLI)
+│   └── hearts-wasm/       # WebAssembly bridge (HeartsEngine via wasm-bindgen)
+├── web/                   # Browser UI (index.html, style.css, app.js, worker.js)
+├── tools/                 # Evaluation scripts, CI helpers, and build-web.sh
+├── docs/                  # Developer documentation (Setup, Standards, CLI usage)
+├── designs/               # Design docs, plans, and AI tuning reports
+├── assets/                # Game assets (cards.png, cards.json, card backs)
+└── ARCHITECTURE.md        # Detailed system architecture
 ```
 
 ## 3. Development Workflow
@@ -31,6 +33,7 @@ C:\language\mdhearts\
 ### Build & Run
 - **Run Game:** `cargo run -p hearts-app --bin mdhearts`
 - **Build Release:** `cargo build --release`
+- **Build WASM / Web UI:** `cargo build --target wasm32-unknown-unknown --release -p hearts-wasm` / `bash tools/build-web.sh`
 - **Run Tests:** `cargo test --all`
 - **Run Benchmarks:** `cargo bench -p hearts-app`
 
@@ -58,7 +61,7 @@ The project relies heavily on CLI tools for AI development.
 | **Env Vars** | |
 | `MDH_BOT_DIFFICULTY` | `easy` \| `normal` \| `hard` \| `search` |
 | `MDH_DEBUG_LOGS` | `1` to enable detailed AI logging. |
-| `MDH_HARD_TIME_CAP_MS` | Max think time for Hard AI (default: 10ms). |
+| `MDH_HARD_TIME_CAP_MS` | Max think time for Hard AI (default: 50ms). |
 
 ## 5. Architecture Highlights
 

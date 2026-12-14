@@ -1,21 +1,34 @@
 import init, { HeartsEngine } from "./pkg/hearts_wasm.js";
 
 let engine = null;
+let wasmInitPromise = null;
+let queue = Promise.resolve();
 
-async function ensureInit() {
-  if (!engine) {
-    await init();
+function ensureWasm() {
+  if (!wasmInitPromise) {
+    wasmInitPromise = init().catch((err) => {
+      wasmInitPromise = null;
+      throw err;
+    });
   }
+  return wasmInitPromise;
 }
 
-self.onmessage = async (event) => {
+async function handleMessage(event) {
   const { id, cmd, args = {} } = event.data;
   try {
-    await ensureInit();
+    await ensureWasm();
+    if (cmd !== "init" && !engine) {
+      throw new Error("Engine not initialized");
+    }
     let result;
     switch (cmd) {
       case "init": {
         const seed = args.seed != null ? BigInt(args.seed) : undefined;
+        if (engine) {
+          engine.free();
+          engine = null;
+        }
         engine = new HeartsEngine(seed, args.difficulty || "normal");
         result = JSON.parse(engine.state_json());
         break;
@@ -86,4 +99,8 @@ self.onmessage = async (event) => {
       error: err instanceof Error ? err.message : String(err),
     });
   }
+}
+
+self.onmessage = (event) => {
+  queue = queue.then(() => handleMessage(event));
 };

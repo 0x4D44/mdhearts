@@ -24,6 +24,29 @@ const CARD_BACKS = [
   { id: "card_back_AI_02.png", label: "AI 02" },
 ];
 
+const CARD_BACK_IDS = new Set(CARD_BACKS.map((b) => b.id));
+const DEFAULT_CARD_BACK = "card_back_blue.png";
+const MAX_U64 = 18446744073709551615n;
+
+function loadCardBack() {
+  try {
+    const saved = localStorage.getItem("mdhearts.cardBack");
+    if (saved && CARD_BACK_IDS.has(saved)) return saved;
+  } catch {
+    // Ignore storage errors in restricted environments (sandboxed iframes, private mode)
+  }
+  return DEFAULT_CARD_BACK;
+}
+
+function saveCardBack(id) {
+  if (!CARD_BACK_IDS.has(id)) return;
+  try {
+    localStorage.setItem("mdhearts.cardBack", id);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 // ── Worker RPC ────────────────────────────────────────────────────────
 const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 let nextMsgId = 1;
@@ -39,7 +62,14 @@ worker.onmessage = (event) => {
 };
 
 worker.onerror = (err) => {
-  setBanner(`Worker error: ${err.message || "failed to load WASM"}`);
+  const msg = err.message || "failed to load WASM";
+  const workerErr = new Error(`Worker error: ${msg}`);
+  for (const entry of pending.values()) {
+    entry.reject(workerErr);
+  }
+  pending.clear();
+  ui.busy = false;
+  setBanner(`Worker error: ${msg}`);
 };
 
 function rpc(cmd, args = {}) {
@@ -56,16 +86,16 @@ const ui = {
   selectedPass: new Set(),
   hintCards: new Set(),
   revealHands: false,
-  cardBack: localStorage.getItem("mdhearts.cardBack") || "card_back_blue.png",
+  cardBack: loadCardBack(),
   botDelayMs: 420,
   busy: false,
   watchPaused: false,
-  trickPauseUntil: 0,
   displayTrick: null, // holds completed 4-card trick briefly so user sees it
   displayWinner: null,
   lastExplain: null,
   summaryDismissedRound: -1,
   loopToken: 0,
+  stateEpoch: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -97,7 +127,8 @@ function makeCardEl(code, faceUp = true) {
     div.style.backgroundPosition = `${xPct}% ${yPct}%`;
     div.setAttribute("aria-label", code);
   } else {
-    div.style.backgroundImage = `url("./assets/${ui.cardBack}")`;
+    const safeBack = CARD_BACK_IDS.has(ui.cardBack) ? ui.cardBack : DEFAULT_CARD_BACK;
+    div.style.backgroundImage = `url("./assets/${safeBack}")`;
     div.setAttribute("aria-label", "Face-down card");
   }
   return div;
@@ -160,6 +191,10 @@ function render() {
   $("label-south").textContent = st.human_seat === "south" ? "South (You)" : "South (Bot)";
   $("select-mode").value = st.human_seat === "south" ? "south" : "watch";
   $("btn-reveal").classList.toggle("active", ui.revealHands);
+  const thinkInput = $("think-limit");
+  if (thinkInput && document.activeElement !== thinkInput) {
+    thinkInput.value = String(st.think_limit_ms ?? 1500);
+  }
 
   // Opponent hands (N, W, E)
   for (const seat of ["north", "west", "east"]) {
@@ -320,6 +355,7 @@ function renderActionBar(st) {
     nextBtn.type = "button";
     nextBtn.className = "btn primary";
     nextBtn.textContent = "Score & Deal Next Round";
+    nextBtn.disabled = ui.busy;
     nextBtn.addEventListener("click", onFinishRound);
     bar.appendChild(nextBtn);
   } else if (st.phase === "match_over") {
@@ -530,6 +566,7 @@ function renderSummaryOverlay(st) {
   const title = $("summary-title");
   const body = $("summary-body");
   const nextBtn = $("btn-summary-next");
+  nextBtn.disabled = ui.busy;
 
   let roundDeltas;
   let totals;
@@ -572,107 +609,138 @@ function togglePassCard(code) {
 
 async function onPassHint() {
   if (ui.busy) return;
+  const epoch = ui.stateEpoch;
+  ui.busy = true;
   try {
     const cards = await rpc("suggest_pass", { seat: "south" });
+    if (epoch !== ui.stateEpoch) return;
     ui.selectedPass = new Set(cards);
     ui.hintCards = new Set(cards);
-    render();
   } catch (e) {
-    setBanner(`Pass hint error: ${e.message}`);
+    if (epoch === ui.stateEpoch) setBanner(`Pass hint error: ${e.message}`);
+  } finally {
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+    }
   }
 }
 
 async function onSubmitPass() {
   if (ui.busy || ui.selectedPass.size !== 3) return;
+  const epoch = ui.stateEpoch;
   ui.busy = true;
   ui.hintCards.clear();
   try {
-    ui.state = await rpc("submit_pass", { cards: Array.from(ui.selectedPass) });
+    const nextState = await rpc("submit_pass", { cards: Array.from(ui.selectedPass) });
+    if (epoch !== ui.stateEpoch) return;
+    ui.state = nextState;
     ui.selectedPass.clear();
   } catch (e) {
-    setBanner(`Pass error: ${e.message}`);
+    if (epoch === ui.stateEpoch) setBanner(`Pass error: ${e.message}`);
+    return;
   } finally {
-    ui.busy = false;
+    if (epoch === ui.stateEpoch) ui.busy = false;
   }
+  if (epoch !== ui.stateEpoch) return;
   render();
   pumpBots();
 }
 
 async function onAutoPass() {
   if (ui.busy) return;
+  const epoch = ui.stateEpoch;
   ui.busy = true;
   ui.hintCards.clear();
   ui.selectedPass.clear();
   try {
-    ui.state = await rpc("auto_pass_all");
+    const nextState = await rpc("auto_pass_all");
+    if (epoch !== ui.stateEpoch) return;
+    ui.state = nextState;
   } catch (e) {
-    setBanner(`Auto-pass error: ${e.message}`);
+    if (epoch === ui.stateEpoch) setBanner(`Auto-pass error: ${e.message}`);
+    return;
   } finally {
-    ui.busy = false;
+    if (epoch === ui.stateEpoch) ui.busy = false;
   }
+  if (epoch !== ui.stateEpoch) return;
   render();
   pumpBots();
 }
 
 async function onHumanPlay(code) {
   if (ui.busy) return;
+  const epoch = ui.stateEpoch;
   ui.busy = true;
   ui.hintCards.clear();
   try {
     const res = await rpc("play_card", { card: code });
+    if (epoch !== ui.stateEpoch) return;
     ui.state = res.state;
     if (res.trick_completed && res.state.last_trick) {
-      await showCompletedTrick(res.state.last_trick);
+      await showCompletedTrick(res.state.last_trick, epoch);
+      if (epoch !== ui.stateEpoch) return;
     }
   } catch (e) {
-    setBanner(`Play error: ${e.message}`);
+    if (epoch === ui.stateEpoch) setBanner(`Play error: ${e.message}`);
+    return;
   } finally {
-    ui.busy = false;
+    if (epoch === ui.stateEpoch) ui.busy = false;
   }
+  if (epoch !== ui.stateEpoch) return;
   render();
   pumpBots();
 }
 
-async function showCompletedTrick(lastTrick) {
+async function showCompletedTrick(lastTrick, epoch) {
+  if (epoch !== ui.stateEpoch) return;
   ui.displayTrick = lastTrick.plays;
   ui.displayWinner = lastTrick.winner;
   render();
   await sleep(Math.max(450, ui.botDelayMs + 250));
+  if (epoch !== ui.stateEpoch) return;
   ui.displayTrick = null;
   ui.displayWinner = null;
 }
 
 async function stepSingleBot() {
   if (ui.busy || !ui.state || ui.state.phase !== "playing") return false;
+  const epoch = ui.stateEpoch;
   const seat = ui.state.expected_to_play;
   ui.busy = true;
   setBanner(`${SEAT_LABEL[seat]} (${ui.state.seat_difficulties[seat]}) thinking…`, true);
   try {
     const res = await rpc("step_bot");
+    if (epoch !== ui.stateEpoch) return false;
     ui.state = res.state;
     if (res.explain) ui.lastExplain = res.explain;
     if (res.trick_completed && res.state.last_trick) {
-      await showCompletedTrick(res.state.last_trick);
+      await showCompletedTrick(res.state.last_trick, epoch);
+      if (epoch !== ui.stateEpoch) return false;
     }
     return true;
   } catch (e) {
-    setBanner(`Bot error: ${e.message}`);
+    if (epoch === ui.stateEpoch) setBanner(`Bot error: ${e.message}`);
     return false;
   } finally {
-    ui.busy = false;
-    render();
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+    }
   }
 }
 
 async function pumpBots() {
   const token = ++ui.loopToken;
-  while (token === ui.loopToken && ui.state) {
+  const epoch = ui.stateEpoch;
+  while (token === ui.loopToken && epoch === ui.stateEpoch && ui.state) {
     const st = ui.state;
     if (st.phase === "passing") {
       if (st.human_seat === null && !ui.watchPaused) {
         await sleep(ui.botDelayMs);
-        if (token !== ui.loopToken) return;
+        if (token !== ui.loopToken || epoch !== ui.stateEpoch) return;
         await onAutoPass();
+        if (token !== ui.loopToken || epoch !== ui.stateEpoch) return;
         continue;
       }
       return;
@@ -682,30 +750,46 @@ async function pumpBots() {
     if (st.human_seat === null && ui.watchPaused) return;
 
     await sleep(ui.botDelayMs);
-    if (token !== ui.loopToken) return;
+    if (token !== ui.loopToken || epoch !== ui.stateEpoch) return;
     const ok = await stepSingleBot();
-    if (!ok) return;
+    if (!ok || token !== ui.loopToken || epoch !== ui.stateEpoch) return;
   }
 }
 
 async function onFinishRound() {
   if (ui.busy) return;
-  ui.loopToken++;
-  ui.summaryDismissedRound = -1;
-  ui.selectedPass.clear();
-  ui.hintCards.clear();
-  ui.lastExplain = null;
   if (ui.state && ui.state.phase === "match_over") {
     await startNewMatch(null);
     return;
   }
-  ui.state = await rpc("finish_round");
+  const epoch = ++ui.stateEpoch;
+  ui.loopToken++;
+  ui.busy = true;
+  ui.summaryDismissedRound = -1;
+  ui.selectedPass.clear();
+  ui.hintCards.clear();
+  ui.lastExplain = null;
+  ui.displayTrick = null;
+  ui.displayWinner = null;
+  try {
+    const nextState = await rpc("finish_round");
+    if (epoch !== ui.stateEpoch) return;
+    ui.state = nextState;
+  } catch (e) {
+    if (epoch === ui.stateEpoch) setBanner(`Finish round error: ${e.message}`);
+    return;
+  } finally {
+    if (epoch === ui.stateEpoch) ui.busy = false;
+  }
+  if (epoch !== ui.stateEpoch) return;
   render();
   pumpBots();
 }
 
 async function startNewMatch(seed) {
+  const epoch = ++ui.stateEpoch;
   ui.loopToken++;
+  ui.busy = true;
   ui.summaryDismissedRound = -1;
   ui.selectedPass.clear();
   ui.hintCards.clear();
@@ -713,7 +797,17 @@ async function startNewMatch(seed) {
   ui.displayTrick = null;
   ui.displayWinner = null;
   const diff = $("global-difficulty").value;
-  ui.state = await rpc("new_match", { seed, difficulty: diff });
+  try {
+    const nextState = await rpc("new_match", { seed, difficulty: diff });
+    if (epoch !== ui.stateEpoch) return;
+    ui.state = nextState;
+  } catch (e) {
+    if (epoch === ui.stateEpoch) setBanner(`New match error: ${e.message}`);
+    return;
+  } finally {
+    if (epoch === ui.stateEpoch) ui.busy = false;
+  }
+  if (epoch !== ui.stateEpoch) return;
   render();
   pumpBots();
 }
@@ -725,18 +819,22 @@ async function runEvaluate(seat, diffOverride) {
     return;
   }
   if (ui.state.phase !== "playing") return;
+  const epoch = ui.stateEpoch;
   ui.busy = true;
   setBanner(`Evaluating ${SEAT_LABEL[seat]}…`, true);
   try {
     const exp = await rpc("explain_seat", { seat, difficulty: diffOverride || null });
+    if (epoch !== ui.stateEpoch) return;
     ui.lastExplain = exp;
     ui.hintCards = exp.chosen ? new Set([exp.chosen]) : new Set();
     switchTab("ai");
   } catch (e) {
-    setBanner(`Explain error: ${e.message}`);
+    if (epoch === ui.stateEpoch) setBanner(`Explain error: ${e.message}`);
   } finally {
-    ui.busy = false;
-    render();
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+    }
   }
 }
 
@@ -761,7 +859,7 @@ function buildBackPicker() {
     btn.innerHTML = `<img src="./assets/${item.id}" alt="${item.label}" /><span>${item.label}</span>`;
     btn.addEventListener("click", () => {
       ui.cardBack = item.id;
-      localStorage.setItem("mdhearts.cardBack", item.id);
+      saveCardBack(item.id);
       buildBackPicker();
       render();
     });
@@ -772,8 +870,15 @@ function buildBackPicker() {
 // ── Event Wiring ──────────────────────────────────────────────────────
 function wireEvents() {
   $("global-difficulty").addEventListener("change", async (e) => {
-    ui.state = await rpc("set_difficulty", { difficulty: e.target.value });
-    render();
+    const epoch = ui.stateEpoch;
+    try {
+      const nextState = await rpc("set_difficulty", { difficulty: e.target.value });
+      if (epoch !== ui.stateEpoch) return;
+      ui.state = nextState;
+      render();
+    } catch (err) {
+      if (epoch === ui.stateEpoch) setBanner(`Difficulty update error: ${err.message}`);
+    }
   });
 
   $("btn-new-match").addEventListener("click", () => startNewMatch(null));
@@ -817,35 +922,76 @@ function wireEvents() {
       setBanner("Seed must be a non-negative integer");
       return;
     }
+    if (BigInt(raw) > MAX_U64) {
+      setBanner("Seed must be at most 18446744073709551615 (u64 max)");
+      return;
+    }
     startNewMatch(raw);
   });
 
   $("btn-random-seed").addEventListener("click", () => startNewMatch(null));
 
   $("btn-restart-round").addEventListener("click", async () => {
+    const epoch = ++ui.stateEpoch;
     ui.loopToken++;
+    ui.busy = true;
     ui.selectedPass.clear();
     ui.hintCards.clear();
     ui.lastExplain = null;
-    ui.state = await rpc("restart_round");
+    ui.displayTrick = null;
+    ui.displayWinner = null;
+    ui.summaryDismissedRound = -1;
+    try {
+      const nextState = await rpc("restart_round");
+      if (epoch !== ui.stateEpoch) return;
+      ui.state = nextState;
+    } catch (e) {
+      if (epoch === ui.stateEpoch) setBanner(`Restart round error: ${e.message}`);
+      return;
+    } finally {
+      if (epoch === ui.stateEpoch) ui.busy = false;
+    }
+    if (epoch !== ui.stateEpoch) return;
     render();
     pumpBots();
   });
 
   $("select-mode").addEventListener("change", async (e) => {
+    const epoch = ++ui.stateEpoch;
     ui.loopToken++;
+    ui.busy = true;
     ui.watchPaused = false;
+    ui.displayTrick = null;
+    ui.displayWinner = null;
+    ui.summaryDismissedRound = -1;
     const seat = e.target.value === "watch" ? null : "south";
     if (seat === null) ui.revealHands = true;
-    ui.state = await rpc("set_human_seat", { seat });
+    try {
+      const nextState = await rpc("set_human_seat", { seat });
+      if (epoch !== ui.stateEpoch) return;
+      ui.state = nextState;
+    } catch (err) {
+      if (epoch === ui.stateEpoch) setBanner(`Mode switch error: ${err.message}`);
+      return;
+    } finally {
+      if (epoch === ui.stateEpoch) ui.busy = false;
+    }
+    if (epoch !== ui.stateEpoch) return;
     render();
     pumpBots();
   });
 
   $("think-limit").addEventListener("change", async (e) => {
+    const epoch = ui.stateEpoch;
     const ms = Math.max(0, Number.parseInt(e.target.value, 10) || 0);
-    ui.state = await rpc("set_think_limit_ms", { ms });
-    render();
+    try {
+      const nextState = await rpc("set_think_limit_ms", { ms });
+      if (epoch !== ui.stateEpoch) return;
+      ui.state = nextState;
+      render();
+    } catch (err) {
+      if (epoch === ui.stateEpoch) setBanner(`Think limit error: ${err.message}`);
+    }
   });
 
   $("bot-delay").addEventListener("input", (e) => {
@@ -855,21 +1001,37 @@ function wireEvents() {
 
   document.querySelectorAll(".seat-diff-select").forEach((sel) => {
     sel.addEventListener("change", async (e) => {
-      ui.state = await rpc("set_seat_difficulty", {
-        seat: e.target.dataset.seat,
-        difficulty: e.target.value,
-      });
-      render();
+      const epoch = ui.stateEpoch;
+      try {
+        const nextState = await rpc("set_seat_difficulty", {
+          seat: e.target.dataset.seat,
+          difficulty: e.target.value,
+        });
+        if (epoch !== ui.stateEpoch) return;
+        ui.state = nextState;
+        render();
+      } catch (err) {
+        if (epoch === ui.stateEpoch) setBanner(`Seat difficulty error: ${err.message}`);
+      }
     });
   });
 
   $("btn-export-snap").addEventListener("click", async () => {
-    $("snapshot-json").value = await rpc("export_snapshot");
+    try {
+      $("snapshot-json").value = await rpc("export_snapshot");
+    } catch (e) {
+      setBanner(`Export failed: ${e.message}`);
+    }
   });
 
   $("btn-copy-snap").addEventListener("click", async () => {
     const box = $("snapshot-json");
-    if (!box.value.trim()) box.value = await rpc("export_snapshot");
+    try {
+      if (!box.value.trim()) box.value = await rpc("export_snapshot");
+    } catch (e) {
+      setBanner(`Export failed: ${e.message}`);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(box.value);
       setBanner("Snapshot JSON copied to clipboard");
@@ -881,17 +1043,28 @@ function wireEvents() {
   $("btn-import-snap").addEventListener("click", async () => {
     const raw = $("snapshot-json").value.trim();
     if (!raw) return;
+    const epoch = ++ui.stateEpoch;
+    ui.loopToken++;
+    ui.busy = true;
+    ui.selectedPass.clear();
+    ui.hintCards.clear();
+    ui.lastExplain = null;
+    ui.displayTrick = null;
+    ui.displayWinner = null;
+    ui.summaryDismissedRound = -1;
     try {
-      ui.loopToken++;
-      ui.selectedPass.clear();
-      ui.hintCards.clear();
-      ui.lastExplain = null;
-      ui.state = await rpc("import_snapshot", { json: raw });
-      render();
-      pumpBots();
+      const nextState = await rpc("import_snapshot", { json: raw });
+      if (epoch !== ui.stateEpoch) return;
+      ui.state = nextState;
     } catch (e) {
-      setBanner(`Import failed: ${e.message}`);
+      if (epoch === ui.stateEpoch) setBanner(`Import failed: ${e.message}`);
+      return;
+    } finally {
+      if (epoch === ui.stateEpoch) ui.busy = false;
     }
+    if (epoch !== ui.stateEpoch) return;
+    render();
+    pumpBots();
   });
 }
 
@@ -899,14 +1072,20 @@ function wireEvents() {
 async function boot() {
   buildBackPicker();
   wireEvents();
+  const epoch = ui.stateEpoch;
   try {
-    ui.state = await rpc("init", { difficulty: "normal" });
+    const initState = await rpc("init", { difficulty: "normal" });
+    if (epoch !== ui.stateEpoch) return;
+    ui.state = initState;
     const weights = await rpc("weights_info");
+    if (epoch !== ui.stateEpoch) return;
     $("weights-pre").textContent = `Normal:\n${weights.normal}\n\nHard:\n${weights.hard}`;
     render();
     pumpBots();
   } catch (e) {
-    setBanner(`Failed to initialize WASM engine: ${e.message}`);
+    if (epoch === ui.stateEpoch) {
+      setBanner(`Failed to initialize WASM engine: ${e.message}`);
+    }
   }
 }
 

@@ -3,7 +3,7 @@ use hearts_app::bot::{
     search::{self, ContParts, Stats},
 };
 use hearts_app::controller::{AutoplayOutcome, GameController, ThinkConfig, TimeoutFallback};
-use hearts_core::game::serialization::MatchSnapshot;
+use hearts_core::game::serialization::{MatchSnapshot, RoundPhaseSnapshot, TrickSnapshot};
 use hearts_core::model::card::Card;
 use hearts_core::model::passing::PassingDirection;
 use hearts_core::model::player::PlayerPosition;
@@ -81,10 +81,14 @@ fn suit_name(suit: Suit) -> &'static str {
 
 fn parse_card(code: &str) -> Result<Card, String> {
     let raw = code.trim().to_ascii_uppercase();
-    if raw.len() < 2 {
+    let mut chars = raw.chars();
+    let Some(suit_char) = chars.next_back() else {
+        return Err(format!("invalid card code: {code}"));
+    };
+    let rank_str = chars.as_str();
+    if rank_str.is_empty() {
         return Err(format!("invalid card code: {code}"));
     }
-    let (rank_str, suit_str) = raw.split_at(raw.len() - 1);
     let rank = match rank_str {
         "2" => Rank::Two,
         "3" => Rank::Three,
@@ -101,14 +105,152 @@ fn parse_card(code: &str) -> Result<Card, String> {
         "A" => Rank::Ace,
         _ => return Err(format!("invalid card rank in {code}")),
     };
-    let suit = match suit_str {
-        "C" => Suit::Clubs,
-        "D" => Suit::Diamonds,
-        "S" => Suit::Spades,
-        "H" => Suit::Hearts,
+    let suit = match suit_char {
+        'C' => Suit::Clubs,
+        'D' => Suit::Diamonds,
+        'S' => Suit::Spades,
+        'H' => Suit::Hearts,
         _ => return Err(format!("invalid card suit in {code}")),
     };
     Ok(Card::new(rank, suit))
+}
+
+/// Validates a card code strictly against the ASCII format accepted by
+/// `hearts_core::game::serialization` so `MatchSnapshot::restore_full()` cannot panic.
+fn validate_snapshot_card(code: &str) -> Result<Card, String> {
+    if !code.is_ascii() || code.len() < 2 {
+        return Err(format!("invalid snapshot card code: {code}"));
+    }
+    let (rank_str, suit_str) = code.split_at(code.len() - 1);
+    let suit = match suit_str.as_bytes()[0] {
+        b'C' | b'c' => Suit::Clubs,
+        b'D' | b'd' => Suit::Diamonds,
+        b'S' | b's' => Suit::Spades,
+        b'H' | b'h' => Suit::Hearts,
+        _ => return Err(format!("invalid snapshot card suit in {code}")),
+    };
+    let rank = match rank_str {
+        "A" | "a" => Rank::Ace,
+        "K" | "k" => Rank::King,
+        "Q" | "q" => Rank::Queen,
+        "J" | "j" => Rank::Jack,
+        "10" => Rank::Ten,
+        "9" | "09" => Rank::Nine,
+        "8" | "08" => Rank::Eight,
+        "7" | "07" => Rank::Seven,
+        "6" | "06" => Rank::Six,
+        "5" | "05" => Rank::Five,
+        "4" | "04" => Rank::Four,
+        "3" | "03" => Rank::Three,
+        "2" | "02" => Rank::Two,
+        _ => return Err(format!("invalid snapshot card rank in {code}")),
+    };
+    Ok(Card::new(rank, suit))
+}
+
+fn validate_trick_snapshot(
+    trick: &TrickSnapshot,
+    require_complete: bool,
+    seen: &mut HashSet<Card>,
+) -> Result<(), String> {
+    if require_complete && trick.plays.len() != 4 {
+        return Err(format!(
+            "completed trick in snapshot must have 4 plays, got {}",
+            trick.plays.len()
+        ));
+    }
+    if trick.plays.len() > 4 {
+        return Err(format!(
+            "trick in snapshot has too many plays: {}",
+            trick.plays.len()
+        ));
+    }
+    let mut expected = trick.leader;
+    for play in &trick.plays {
+        if play.position != expected {
+            return Err(format!(
+                "trick play out of order: expected {:?}, got {:?}",
+                expected, play.position
+            ));
+        }
+        let card = validate_snapshot_card(&play.card)?;
+        if !seen.insert(card) {
+            return Err(format!("duplicate card in snapshot: {card}"));
+        }
+        expected = expected.next();
+    }
+    Ok(())
+}
+
+fn validate_snapshot(snap: &MatchSnapshot) -> Result<(), String> {
+    const MAX_SNAPSHOT_ROUND: u32 = 1000;
+    if snap.round_number == 0 || snap.round_number > MAX_SNAPSHOT_ROUND {
+        return Err(format!(
+            "invalid round_number {} (expected 1..={MAX_SNAPSHOT_ROUND})",
+            snap.round_number
+        ));
+    }
+    let direction = snap
+        .passing_direction
+        .parse::<PassingDirection>()
+        .map_err(|_| format!("invalid passing_direction: {}", snap.passing_direction))?;
+    if let Some(idx) = snap.passing_index
+        && idx >= PassingDirection::CYCLE.len()
+    {
+        return Err(format!("invalid passing_index: {idx}"));
+    }
+
+    if let Some(round) = &snap.round {
+        if round.trick_history.len() > 13 {
+            return Err(format!(
+                "too many tricks in history: {}",
+                round.trick_history.len()
+            ));
+        }
+        if round.trick_history.len() == 13 && !round.current_trick.plays.is_empty() {
+            return Err("completed round cannot have plays in current_trick".to_string());
+        }
+
+        let mut seen = HashSet::with_capacity(52);
+        for hand in &round.hands {
+            if hand.len() > 13 {
+                return Err(format!("hand has too many cards: {}", hand.len()));
+            }
+            for code in hand {
+                let card = validate_snapshot_card(code)?;
+                if !seen.insert(card) {
+                    return Err(format!("duplicate card in snapshot hands: {card}"));
+                }
+            }
+        }
+
+        match &round.phase {
+            RoundPhaseSnapshot::Passing { submissions } => {
+                if !direction.requires_selection() {
+                    return Err("passing phase is invalid for Hold direction".to_string());
+                }
+                if !round.trick_history.is_empty() || !round.current_trick.plays.is_empty() {
+                    return Err("passing phase cannot contain played tricks".to_string());
+                }
+                for sub in submissions.iter().flatten() {
+                    for code in sub {
+                        let card = validate_snapshot_card(code)?;
+                        if !seen.insert(card) {
+                            return Err(format!("duplicate card in snapshot submissions: {card}"));
+                        }
+                    }
+                }
+            }
+            RoundPhaseSnapshot::Playing => {}
+        }
+
+        for trick in &round.trick_history {
+            validate_trick_snapshot(trick, true, &mut seen)?;
+        }
+        validate_trick_snapshot(&round.current_trick, false, &mut seen)?;
+    }
+
+    Ok(())
 }
 
 fn sort_cards(cards: &mut [Card]) {
@@ -689,7 +831,7 @@ impl HeartsEngine {
     }
 
     fn finish_round_internal(&mut self) -> EngineStateDto {
-        if self.controller.is_round_ready_for_scoring() {
+        if self.controller.is_round_ready_for_scoring() && !self.controller.match_over() {
             let round_number = self.controller.round_number();
             let before = self.controller.standings();
             let raw_pens = self.controller.penalties_this_round();
@@ -717,6 +859,38 @@ impl HeartsEngine {
         }
         self.build_state_dto()
     }
+
+    fn new_match_internal(
+        &mut self,
+        seed: Option<u64>,
+        difficulty: BotDifficulty,
+    ) -> EngineStateDto {
+        let think_config = self.controller.think_config();
+        let mut ctrl = Self::build_controller(seed, difficulty);
+        ctrl.set_think_config(think_config);
+        self.controller = ctrl;
+        self.seat_difficulties = [difficulty; 4];
+        self.last_bot_explain = None;
+        self.pass_received = None;
+        self.round_history.clear();
+        self.build_state_dto()
+    }
+
+    fn import_snapshot_internal(&mut self, json: &str) -> Result<EngineStateDto, String> {
+        let snap: MatchSnapshot =
+            serde_json::from_str(json).map_err(|e| format!("invalid snapshot: {e}"))?;
+        validate_snapshot(&snap)?;
+        let state = snap.restore_full();
+        let diff = self.seat_difficulties[0];
+        let mut ctrl = GameController::new_from_match_state(state);
+        ctrl.set_bot_difficulty(diff);
+        ctrl.set_think_config(self.controller.think_config());
+        self.controller = ctrl;
+        self.last_bot_explain = None;
+        self.pass_received = None;
+        self.round_history.clear();
+        Ok(self.build_state_dto())
+    }
 }
 
 #[wasm_bindgen]
@@ -730,12 +904,8 @@ impl HeartsEngine {
 
     pub fn new_match(&mut self, seed: Option<u64>, difficulty: &str) -> Result<String, JsValue> {
         let diff = parse_difficulty(difficulty).map_err(|e| JsValue::from_str(&e))?;
-        self.controller = Self::build_controller(seed, diff);
-        self.seat_difficulties = [diff; 4];
-        self.last_bot_explain = None;
-        self.pass_received = None;
-        self.round_history.clear();
-        Ok(self.state_json())
+        let state = self.new_match_internal(seed, diff);
+        Ok(serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string()))
     }
 
     pub fn restart_round(&mut self) -> String {
@@ -848,17 +1018,10 @@ impl HeartsEngine {
     }
 
     pub fn import_snapshot(&mut self, json: &str) -> Result<String, JsValue> {
-        let snap: MatchSnapshot = serde_json::from_str(json)
-            .map_err(|e| JsValue::from_str(&format!("invalid snapshot: {e}")))?;
-        let state = snap.restore_full();
-        let diff = self.seat_difficulties[0];
-        let mut ctrl = GameController::new_from_match_state(state);
-        ctrl.set_bot_difficulty(diff);
-        ctrl.set_think_config(self.controller.think_config());
-        self.controller = ctrl;
-        self.last_bot_explain = None;
-        self.pass_received = None;
-        Ok(self.state_json())
+        let state = self
+            .import_snapshot_internal(json)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string()))
     }
 
     pub fn weights_info(&self) -> String {
@@ -914,9 +1077,139 @@ mod tests {
         engine.step_bot_internal().unwrap();
         let snap = engine.export_snapshot();
         let mut restored = HeartsEngine::new_internal(Some(9999), BotDifficulty::NormalHeuristic);
-        let parsed: MatchSnapshot = serde_json::from_str(&snap).unwrap();
-        restored.controller = GameController::new_from_match_state(parsed.restore_full());
+        restored.import_snapshot_internal(&snap).unwrap();
         assert_eq!(restored.controller.seed(), 1234);
         assert_eq!(restored.controller.trick_plays().len(), 1);
+    }
+
+    #[test]
+    fn parse_card_rejects_multibyte_utf8_without_panicking() {
+        assert!(parse_card("Q♠").is_err());
+        assert!(parse_card("♠").is_err());
+        assert!(parse_card("♥2").is_err());
+        assert!(parse_card("").is_err());
+        assert_eq!(
+            parse_card("10H").unwrap(),
+            Card::new(Rank::Ten, Suit::Hearts)
+        );
+        assert_eq!(
+            parse_card("ts").unwrap(),
+            Card::new(Rank::Ten, Suit::Spades)
+        );
+    }
+
+    #[test]
+    fn finish_round_is_idempotent_at_match_end() {
+        let mut engine = HeartsEngine::new_internal(Some(77), BotDifficulty::EasyLegacy);
+        // Set scores high enough that the very first completed round ends the match (>= 100).
+        let mut snap: MatchSnapshot = serde_json::from_str(&engine.export_snapshot()).unwrap();
+        snap.scores = [95, 95, 95, 95];
+        engine
+            .import_snapshot_internal(&serde_json::to_string(&snap).unwrap())
+            .unwrap();
+
+        engine.auto_pass_all_internal().unwrap();
+        while !engine.controller.is_round_ready_for_scoring() {
+            engine.step_bot_internal().unwrap();
+        }
+
+        let first = engine.finish_round_internal();
+        assert!(first.match_over);
+        assert_eq!(first.phase, "match_over");
+        assert_eq!(first.round_history.len(), 1);
+
+        // Calling finish_round a second time must be a no-op (no double-scoring or duplicate row).
+        let second = engine.finish_round_internal();
+        assert!(second.match_over);
+        assert_eq!(second.standings, first.standings);
+        assert_eq!(second.round_history.len(), 1);
+    }
+
+    #[test]
+    fn new_match_preserves_think_limit_ms() {
+        let mut engine = HeartsEngine::new_internal(Some(10), BotDifficulty::NormalHeuristic);
+        engine.set_think_limit_ms(420);
+        assert_eq!(engine.build_state_dto().think_limit_ms, 420);
+
+        let st = engine.new_match_internal(Some(20), BotDifficulty::FutureHard);
+        assert_eq!(st.think_limit_ms, 420);
+        assert_eq!(st.seed, "20");
+    }
+
+    #[test]
+    fn import_snapshot_rejects_malformed_inputs_and_clears_history() {
+        let mut engine = HeartsEngine::new_internal(Some(55), BotDifficulty::EasyLegacy);
+        engine.auto_pass_all_internal().unwrap();
+        while !engine.controller.is_round_ready_for_scoring() {
+            engine.step_bot_internal().unwrap();
+        }
+        engine.finish_round_internal();
+        assert_eq!(engine.build_state_dto().round_history.len(), 1);
+
+        // Capture a valid snapshot as baseline for corruption tests.
+        let valid_json = engine.export_snapshot();
+        let base_snap: MatchSnapshot = serde_json::from_str(&valid_json).unwrap();
+
+        // 1. Multi-byte UTF-8 card code in hand.
+        let mut bad_utf8 = base_snap.clone();
+        bad_utf8.round.as_mut().unwrap().hands[0][0] = "Q♠".to_string();
+        assert!(
+            engine
+                .import_snapshot_internal(&serde_json::to_string(&bad_utf8).unwrap())
+                .is_err()
+        );
+
+        // 2. Duplicate card across hands.
+        let mut dup_card = base_snap.clone();
+        let first_card = dup_card.round.as_ref().unwrap().hands[0][0].clone();
+        dup_card.round.as_mut().unwrap().hands[1][0] = first_card;
+        assert!(
+            engine
+                .import_snapshot_internal(&serde_json::to_string(&dup_card).unwrap())
+                .is_err()
+        );
+
+        // 3. Hold direction while in Passing phase.
+        let mut bad_hold = base_snap.clone();
+        bad_hold.passing_direction = "Hold".to_string();
+        bad_hold.round.as_mut().unwrap().phase = RoundPhaseSnapshot::Passing {
+            submissions: Box::new([None, None, None, None]),
+        };
+        assert!(
+            engine
+                .import_snapshot_internal(&serde_json::to_string(&bad_hold).unwrap())
+                .is_err()
+        );
+
+        // 4. Huge round_number that would hang RNG fast-forward.
+        let mut huge_round = base_snap.clone();
+        huge_round.round_number = 999_999_999;
+        assert!(
+            engine
+                .import_snapshot_internal(&serde_json::to_string(&huge_round).unwrap())
+                .is_err()
+        );
+
+        // 5. Invalid passing submission card (would panic on unwrap in restore_full).
+        let mut bad_sub = base_snap.clone();
+        bad_sub.passing_direction = "Left".to_string();
+        bad_sub.round.as_mut().unwrap().phase = RoundPhaseSnapshot::Passing {
+            submissions: Box::new([
+                Some(["BAD".to_string(), "2C".to_string(), "3C".to_string()]),
+                None,
+                None,
+                None,
+            ]),
+        };
+        assert!(
+            engine
+                .import_snapshot_internal(&serde_json::to_string(&bad_sub).unwrap())
+                .is_err()
+        );
+
+        // History is still intact after rejected imports, and cleared on valid import.
+        assert_eq!(engine.build_state_dto().round_history.len(), 1);
+        let imported = engine.import_snapshot_internal(&valid_json).unwrap();
+        assert!(imported.round_history.is_empty());
     }
 }

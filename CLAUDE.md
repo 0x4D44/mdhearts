@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**mdhearts** is a Rust reimplementation of Microsoft Hearts with sophisticated AI (4 difficulty levels), Win32/Direct2D UI, and extensive CLI tools for AI evaluation. Uses a 3-crate Cargo workspace architecture.
+**mdhearts** is a Rust reimplementation of Microsoft Hearts with sophisticated AI (4 difficulty levels), Win32/Direct2D UI, a WebAssembly browser UI (`web/`), and extensive CLI tools for AI evaluation. Uses a 4-crate Cargo workspace architecture (`https://github.com/0x4D44/mdhearts`).
 
 ## Build and Test Commands
 
@@ -25,6 +25,10 @@ cargo clippy --workspace -- -D warnings
 # Run the game
 cargo run -p hearts-app --bin mdhearts
 
+# Build WASM frontend (requires wasm32-unknown-unknown target & wasm-bindgen-cli)
+cargo build --target wasm32-unknown-unknown --release -p hearts-wasm
+bash tools/build-web.sh
+
 # Benchmarks
 cargo bench -p hearts-app --bench heuristic_decision  # Normal AI
 cargo bench -p hearts-app --bench hard_decision       # Hard AI
@@ -39,15 +43,18 @@ cargo bench -p hearts-app --bench hard_decision       # Hard AI
    - Types: `Card`, `Rank`, `Suit`, `Hand`, `Trick`, `RoundState`, `ScoreBoard`
    - All game logic must remain deterministic and testable
 
-2. **hearts-ui** (`crates/hearts-ui/`) - Presentation layer
-   - View models, theme metadata, resource definitions
-   - No direct Win32/WinUI API calls
+2. **hearts-ui** (`crates/hearts-ui/`) - UI metadata & resources
+   - Theme palette and logical asset metadata (`resource.rs`, `theme.rs`)
+   - No direct Win32/Direct2D/WinUI API calls
 
 3. **hearts-app** (`crates/hearts-app/`) - Platform + AI + CLI
    - Win32/Direct2D UI in `platform/` module
    - AI implementation in `bot/` module
    - CLI tools for evaluation and tuning
    - All `unsafe` code isolated in `platform/` with documented invariants
+
+4. **hearts-wasm** (`crates/hearts-wasm/`) - WebAssembly bridge
+   - `wasm-bindgen` wrapper (`HeartsEngine`) backing the browser UI in `web/`
 
 ### AI System
 
@@ -140,7 +147,8 @@ mdhearts --explain-json <seed> <seat> output.json hard
 - `assets/`: Card atlas, layout JSON, adviser bias files
 - `designs/`: Design docs and tuning reports (prefix: `YYYY.MM.DD - `)
 - `docs/`: Setup guides, CLI reference, contributing guides
-- `tools/`: Evaluation scripts (PowerShell and Bash)
+- `tools/`: Evaluation scripts (PowerShell and Bash) and WASM web packager (`tools/build-web.sh`)
+- `web/`: Static browser UI (`index.html`, `style.css`, `app.js`, `worker.js`) powered by `hearts-wasm`
 - `snapshots/`: Game state snapshots for testing
 - `wrk_docs/`: Component architecture documentation
 
@@ -150,6 +158,7 @@ mdhearts --explain-json <seed> <seat> output.json hard
 ```bash
 MDH_BOT_DIFFICULTY=normal          # easy | normal | hard | search
 MDH_DEBUG_LOGS=1                   # Enable detailed AI logging
+MDH_HARD_TIME_CAP_MS=50            # Hard AI wall-clock think cap in ms (default: 50ms)
 MDH_HARD_DETERMINISTIC=1           # Use step budget instead of wall-clock
 MDH_HARD_TEST_STEPS=120            # Step budget when deterministic
 ```

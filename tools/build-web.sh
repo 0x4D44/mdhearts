@@ -6,6 +6,36 @@ OUT="${1:-$ROOT/web/dist}"
 
 cd "$ROOT"
 
+if ! command -v rustup >/dev/null 2>&1; then
+  echo "[mdhearts] Error: rustup not found. Install Rust via https://rustup.rs" >&2
+  exit 1
+fi
+
+if ! rustup target list --installed | grep -qx "wasm32-unknown-unknown"; then
+  echo "[mdhearts] Error: Rust target wasm32-unknown-unknown is not installed." >&2
+  echo "  Install it with: rustup target add wasm32-unknown-unknown" >&2
+  exit 1
+fi
+
+EXPECTED_WBG_VER="$(awk '/^name = "wasm-bindgen"$/{getline; if (match($0, /"[^"]+"/)) { print substr($0, RSTART+1, RLENGTH-2); exit }}' "$ROOT/Cargo.lock")"
+if [ -z "$EXPECTED_WBG_VER" ]; then
+  echo "[mdhearts] Error: could not determine wasm-bindgen version from Cargo.lock" >&2
+  exit 1
+fi
+
+if ! command -v wasm-bindgen >/dev/null 2>&1; then
+  echo "[mdhearts] Error: wasm-bindgen CLI not found." >&2
+  echo "  Install matching version with: cargo install --locked wasm-bindgen-cli --version $EXPECTED_WBG_VER" >&2
+  exit 1
+fi
+
+INSTALLED_WBG_VER="$(wasm-bindgen --version | awk '{print $2}')"
+if [ "$INSTALLED_WBG_VER" != "$EXPECTED_WBG_VER" ]; then
+  echo "[mdhearts] Error: wasm-bindgen CLI version mismatch (installed: $INSTALLED_WBG_VER, Cargo.lock: $EXPECTED_WBG_VER)." >&2
+  echo "  Install matching version with: cargo install --locked wasm-bindgen-cli --version $EXPECTED_WBG_VER" >&2
+  exit 1
+fi
+
 echo "[mdhearts] Building hearts-wasm (wasm32-unknown-unknown --release)..."
 cargo build --target wasm32-unknown-unknown --release -p hearts-wasm
 
@@ -15,6 +45,7 @@ wasm-bindgen --target web --no-typescript --out-dir "$ROOT/web/pkg" \
   "$ROOT/target/wasm32-unknown-unknown/release/hearts_wasm.wasm"
 
 echo "[mdhearts] Staging site into $OUT..."
+rm -rf "$OUT/pkg" "$OUT/assets"
 mkdir -p "$OUT/pkg" "$OUT/assets"
 
 cp "$ROOT/web/index.html" "$ROOT/web/style.css" "$ROOT/web/app.js" "$ROOT/web/worker.js" "$OUT/"
