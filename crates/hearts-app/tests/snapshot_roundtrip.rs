@@ -24,9 +24,9 @@ fn full_snapshot_fixture_restores_round_state() {
     );
     assert_eq!(state.round().starting_player(), PlayerPosition::North);
 
-    // Hands should match fixture (3 cards each, sorted).
+    // Hands should match fixture (13 cards each, sorted).
     for seat in PlayerPosition::LOOP.iter().copied() {
-        assert_eq!(state.round().hand(seat).len(), 3);
+        assert_eq!(state.round().hand(seat).len(), 13);
     }
 
     // Phase should still be Passing with no submissions.

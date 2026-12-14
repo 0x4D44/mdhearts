@@ -424,6 +424,17 @@ impl Drop for OwnerDisableGuard {
     }
 }
 
+fn close_modal_dialog(hwnd: HWND, owner: HWND) {
+    if !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() } {
+        unsafe {
+            let _ = EnableWindow(owner, true);
+        }
+    }
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
 pub fn run() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
@@ -473,7 +484,7 @@ pub fn run() -> Result<()> {
         bottom: scaled_height,
     };
     unsafe {
-        let _ = AdjustWindowRectEx(&mut window_rect, style, false, WINDOW_EX_STYLE::default());
+        let _ = AdjustWindowRectEx(&mut window_rect, style, true, WINDOW_EX_STYLE::default());
     }
     let width_px = window_rect.right - window_rect.left;
     let height_px = window_rect.bottom - window_rect.top;
@@ -499,10 +510,10 @@ pub fn run() -> Result<()> {
     // Ensure difficulty radiomarks reflect persisted/default state now that menu exists
     let initial_diff = load_bot_difficulty().unwrap_or(crate::bot::BotDifficulty::EasyLegacy);
     update_difficulty_menu(hwnd, initial_diff);
-    let limit_cfg = load_think_limit().map_or(ThinkConfig::default(), |limit| ThinkConfig {
-        max_duration: limit,
-        ..Default::default()
-    });
+    let mut limit_cfg = ThinkConfig::from_env();
+    if let Some(limit) = load_think_limit() {
+        limit_cfg.max_duration = limit;
+    }
     update_think_limit_menu(hwnd, limit_cfg);
     if let Some(cell) = state_cell(hwnd) {
         let initial_title = cell
@@ -520,7 +531,7 @@ pub fn run() -> Result<()> {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if TranslateAcceleratorW(hwnd, haccel.0, std::ptr::addr_of_mut!(msg)) != 0 {
                 continue;
             }
@@ -553,6 +564,7 @@ struct AppState {
     rotate_sides: bool,
     dpi: DpiScale,
     thinking: Option<ThinkingState>,
+    bot_halted: bool,
     timeout_banner: Option<TimeoutBanner>,
     last_window_title: String,
     cursor_arrow: HCURSOR,
@@ -683,6 +695,15 @@ fn spawn_bot_worker(
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<BotThinkResult>,
 ) -> thread::JoinHandle<()> {
+    spawn_bot_worker_with_deadline(request, cancel, tx, None)
+}
+
+fn spawn_bot_worker_with_deadline(
+    request: BotThinkRequest,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<BotThinkResult>,
+    deadline_override: Option<Instant>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let BotThinkRequest {
             seat,
@@ -693,11 +714,13 @@ fn spawn_bot_worker(
             config,
         } = request;
         let start = Instant::now();
-        let deadline = if config.max_duration.is_zero() {
-            None
-        } else {
-            Some(start + config.max_duration)
-        };
+        let deadline = deadline_override.or_else(|| {
+            if config.max_duration.is_zero() {
+                None
+            } else {
+                Some(start + config.max_duration)
+            }
+        });
         let decision_limit = DecisionLimit {
             deadline,
             cancel: Some(&*cancel),
@@ -711,6 +734,7 @@ fn spawn_bot_worker(
             }
         }
         let mut controller_bias_delta: Option<i32> = None;
+        let mut ran_hard_planner = false;
         if choice.is_none() {
             let ctx = snapshot.bot_context(seat, difficulty);
             choice = match difficulty {
@@ -720,6 +744,7 @@ fn spawn_bot_worker(
                     let picked =
                         PlayPlannerHard::choose_with_limit(&legal, &ctx, Some(&decision_limit));
                     controller_bias_delta = ctx.controller_bias_delta;
+                    ran_hard_planner = picked.is_some();
                     picked
                 }
                 crate::bot::BotDifficulty::NormalHeuristic => {
@@ -768,10 +793,7 @@ fn spawn_bot_worker(
         } else {
             Some(config.max_duration.as_millis().min(u32::MAX as u128) as u32)
         };
-        let search_stats = if matches!(
-            difficulty,
-            crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
-        ) {
+        let search_stats = if ran_hard_planner {
             crate::bot::search::last_stats()
                 .map(|stats| crate::telemetry::hard::SearchTelemetrySnapshot::from_stats(&stats))
         } else {
@@ -879,6 +901,7 @@ impl AppState {
             rotate_sides,
             dpi: DpiScale::uniform(initial_dpi),
             thinking: None,
+            bot_halted: false,
             timeout_banner: None,
             last_window_title: String::new(),
             cursor_arrow,
@@ -951,7 +974,7 @@ impl AppState {
     }
 
     fn start_thinking_if_needed(&mut self, hwnd: HWND) {
-        if self.controller.match_over() {
+        if self.controller.match_over() || self.bot_halted {
             return;
         }
         if self.thinking.is_some()
@@ -1025,6 +1048,18 @@ impl AppState {
                     if let Some(handle) = thinking.handle.take() {
                         let _ = handle.join();
                     }
+                    let fallback_card = self.controller.legal_moves(thinking.seat).first().copied();
+                    if thinking.seat == self.controller.expected_to_play()
+                        && let Some(card) = fallback_card
+                        && let Ok((seat, played)) =
+                            self.controller.apply_bot_move(thinking.seat, card)
+                    {
+                        self.timeout_banner =
+                            Some(TimeoutBanner::new(seat, Some(TimeoutFallback::FirstLegal)));
+                        self.begin_bot_animation(hwnd, seat, played);
+                    } else {
+                        self.bot_halted = true;
+                    }
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -1088,7 +1123,17 @@ impl AppState {
                         "mdhearts: ",
                         &format!("apply_bot_move error for {:?}: {:?}", result.seat, err),
                     );
+                    self.bot_halted = true;
                 }
+            }
+        } else if result.timed_out {
+            self.timeout_banner = Some(TimeoutBanner::new(
+                result.seat,
+                Some(self.controller.think_config().fallback),
+            ));
+            self.bot_halted = true;
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
             }
         }
         self.thinking = None;
@@ -1134,10 +1179,12 @@ impl AppState {
                         &format!("Timeout fallback play error for {:?}: {:?}", seat, err),
                     );
                     self.timeout_banner = Some(TimeoutBanner::new(seat, Some(fallback_kind)));
+                    self.bot_halted = true;
                 }
             }
         } else {
             self.timeout_banner = Some(TimeoutBanner::new(seat, Some(fallback_kind)));
+            self.bot_halted = true;
         }
         self.thinking = None;
         unsafe {
@@ -1180,6 +1227,7 @@ impl AppState {
         self.pass = None;
         self.await_pass_ack = None;
         self.timeout_banner = None;
+        self.bot_halted = false;
     }
 
     fn start_new_game(&mut self) {
@@ -1554,29 +1602,6 @@ impl AppState {
         let from_rect = compute_collect_target_rect_for(layout, &self.controller, from_seat);
         let to_rect_in =
             compute_collect_target_rect_for(layout, &self.controller, PlayerPosition::South);
-        let mut inn_sprites: Vec<PassSprite> = Vec::new();
-        let incoming_cards = self.controller.simple_pass_for(from_seat);
-        for i in 0..3 {
-            let mut fr = from_rect;
-            let mut tr = to_rect_in;
-            let off = (i as f32 - 1.0) * 8.0;
-            fr.left += off;
-            fr.right += off;
-            tr.left += off;
-            tr.right += off;
-            let delay = (i as u64) * 60;
-            let face = incoming_cards.map(|arr| arr[i]);
-            let jx = (i as f32 - 1.0) * 1.2;
-            let jy = (1.0 - (i as f32 - 1.0).abs()) * 0.6;
-            inn_sprites.push(PassSprite {
-                from: fr,
-                to: tr,
-                card: face,
-                delay_ms: delay,
-                jx,
-                jy,
-            });
-        }
         let cards = [
             self.passing_select[0],
             self.passing_select[1],
@@ -1594,6 +1619,34 @@ impl AppState {
             let _ = self
                 .controller
                 .submit_auto_passes_for_others(PlayerPosition::South);
+            let incoming_cards = match self.controller.match_state().round().phase() {
+                hearts_core::model::round::RoundPhase::Passing(ps) => {
+                    ps.submissions()[from_seat.index()]
+                }
+                hearts_core::model::round::RoundPhase::Playing => None,
+            };
+            let mut inn_sprites: Vec<PassSprite> = Vec::new();
+            for i in 0..3 {
+                let mut fr = from_rect;
+                let mut tr = to_rect_in;
+                let off = (i as f32 - 1.0) * 8.0;
+                fr.left += off;
+                fr.right += off;
+                tr.left += off;
+                tr.right += off;
+                let delay = (i as u64) * 60;
+                let face = incoming_cards.map(|arr| arr[i]);
+                let jx = (i as f32 - 1.0) * 1.2;
+                let jy = (1.0 - (i as f32 - 1.0).abs()) * 0.6;
+                inn_sprites.push(PassSprite {
+                    from: fr,
+                    to: tr,
+                    card: face,
+                    delay_ms: delay,
+                    jx,
+                    jy,
+                });
+            }
             self.pass = Some(PassAnim {
                 phase: PassPhase::Outgoing,
                 start: std::time::Instant::now(),
@@ -3244,6 +3297,7 @@ fn window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LR
                     && let Ok(mut state) = cell.try_borrow_mut()
                 {
                     state.cancel_thinking();
+                    state.bot_halted = false;
                     state.controller.set_bot_difficulty(diff);
                 }
                 save_bot_difficulty(diff);
@@ -3252,6 +3306,7 @@ fn window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LR
             if let Some(limit) = think_limit_request {
                 let config = state_cell(hwnd).and_then(|cell| {
                     cell.try_borrow_mut().ok().map(|mut state| {
+                        state.bot_halted = false;
                         let mut config = state.controller.think_config();
                         config.max_duration = limit;
                         state.controller.set_think_config(config);
@@ -3386,6 +3441,7 @@ impl AboutDialog {
 }
 
 struct AboutDialogState {
+    owner: HWND,
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
     header_format: IDWriteTextFormat,
@@ -3523,7 +3579,7 @@ impl AboutDialogState {
 
         let mut owner_guard = OwnerDisableGuard::new(owner);
         let mut init_state: Option<Box<RefCell<AboutDialogState>>> =
-            Some(Box::new(RefCell::new(Self::new()?)));
+            Some(Box::new(RefCell::new(Self::new(owner)?)));
 
         let style = WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX & !WS_MINIMIZEBOX;
         let dpi_scale = unsafe {
@@ -3590,7 +3646,7 @@ impl AboutDialogState {
         Ok(())
     }
 
-    fn new() -> Result<Self> {
+    fn new(owner: HWND) -> Result<Self> {
         let factory: ID2D1Factory = unsafe {
             D2D1CreateFactory::<ID2D1Factory>(
                 D2D1_FACTORY_TYPE_MULTI_THREADED,
@@ -3632,6 +3688,7 @@ impl AboutDialogState {
         let atlas = AtlasMeta::load_from_assets().unwrap_or_default();
         let initial_dpi = unsafe { GetDpiForSystem() };
         let mut this = Self {
+            owner,
             factory,
             dwrite,
             header_format,
@@ -4027,9 +4084,10 @@ fn about_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(1)
         },
         WM_CLOSE => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            let owner = about_state_cell(hwnd)
+                .and_then(|c| c.try_borrow().ok().map(|s| s.owner))
+                .unwrap_or_default();
+            close_modal_dialog(hwnd, owner);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -4095,16 +4153,18 @@ fn about_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_KEYDOWN => {
             let key = wparam.0 as u32;
             if key == VK_ESCAPE || key == VK_RETURN {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                let owner = about_state_cell(hwnd)
+                    .and_then(|c| c.try_borrow().ok().map(|s| s.owner))
+                    .unwrap_or_default();
+                close_modal_dialog(hwnd, owner);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            let owner = about_state_cell(hwnd)
+                .and_then(|c| c.try_borrow().ok().map(|s| s.owner))
+                .unwrap_or_default();
+            close_modal_dialog(hwnd, owner);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -4950,6 +5010,7 @@ struct AtlasMeta {
 }
 
 struct CardBackDialogState {
+    owner: HWND,
     factory: ID2D1Factory,
     list_format: IDWriteTextFormat,
     detail_format: IDWriteTextFormat,
@@ -4999,9 +5060,12 @@ impl CardBackDialog {
 
         let mut owner_guard = OwnerDisableGuard::new(owner);
         let result_sink = Rc::new(RefCell::new(None));
-        let mut init_state: Option<Box<RefCell<CardBackDialogState>>> = Some(Box::new(
-            RefCell::new(CardBackDialogState::new(current, result_sink.clone())?),
-        ));
+        let mut init_state: Option<Box<RefCell<CardBackDialogState>>> =
+            Some(Box::new(RefCell::new(CardBackDialogState::new(
+                owner,
+                current,
+                result_sink.clone(),
+            )?)));
 
         let dpi_scale = unsafe {
             if !owner.0.is_null() {
@@ -5071,7 +5135,11 @@ impl CardBackDialog {
 }
 
 impl CardBackDialogState {
-    fn new(initial: CardBackId, result_sink: Rc<RefCell<Option<CardBackId>>>) -> Result<Self> {
+    fn new(
+        owner: HWND,
+        initial: CardBackId,
+        result_sink: Rc<RefCell<Option<CardBackId>>>,
+    ) -> Result<Self> {
         let factory: ID2D1Factory = unsafe {
             D2D1CreateFactory::<ID2D1Factory>(
                 D2D1_FACTORY_TYPE_MULTI_THREADED,
@@ -5112,6 +5180,7 @@ impl CardBackDialogState {
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
         let initial_dpi = unsafe { GetDpiForSystem() };
         Ok(Self {
+            owner,
             factory,
             list_format,
             detail_format,
@@ -5729,15 +5798,15 @@ fn card_back_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(1)
         },
         WM_CLOSE => {
+            let mut owner = HWND::default();
             if let Some(cell) = card_back_state_cell(hwnd)
                 && let Ok(mut state) = cell.try_borrow_mut()
             {
                 state.result = None;
                 state.store_result();
+                owner = state.owner;
             }
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            close_modal_dialog(hwnd, owner);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -5803,9 +5872,11 @@ fn card_back_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_KEYDOWN => {
             let key = wparam.0 as u32;
             let mut should_destroy = false;
+            let mut owner = HWND::default();
             if let Some(cell) = card_back_state_cell(hwnd)
                 && let Ok(mut state) = cell.try_borrow_mut()
             {
+                owner = state.owner;
                 match key {
                     VK_ESCAPE => {
                         state.result = None;
@@ -5836,9 +5907,7 @@ fn card_back_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             // Drop RefMut before DestroyWindow triggers WM_NCDESTROY (which frees the RefCell).
             if should_destroy {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                close_modal_dialog(hwnd, owner);
             }
             LRESULT(0)
         }
@@ -5846,9 +5915,11 @@ fn card_back_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let raw_x = (lparam.0 & 0xFFFF) as i16 as f32;
             let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut should_destroy = false;
+            let mut owner = HWND::default();
             if let Some(cell) = card_back_state_cell(hwnd)
                 && let Ok(mut state) = cell.try_borrow_mut()
             {
+                owner = state.owner;
                 let (sx, sy) = state.dpi.inv_scales();
                 let layout = state.layout_size(client_size(hwnd));
                 let metrics = state.list_metrics(layout);
@@ -5877,9 +5948,7 @@ fn card_back_window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             if should_destroy {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                close_modal_dialog(hwnd, owner);
             }
             LRESULT(0)
         }
@@ -6038,13 +6107,13 @@ mod worker_tests {
     use crate::controller::{GameController, TimeoutFallback};
     use hearts_core::model::player::PlayerPosition;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
 
-    #[test]
-    fn spawn_worker_records_first_legal_timeout_fallback() {
-        crate::telemetry::hard::reset();
-        let mut controller = GameController::new_with_seed(Some(424242), PlayerPosition::North);
+    static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn setup_mid_trick_bot(seed: u64) -> (GameController, PlayerPosition) {
+        let mut controller = GameController::new_with_seed(Some(seed), PlayerPosition::North);
         controller.set_bot_difficulty(BotDifficulty::SearchLookahead);
         if controller.in_passing_phase() {
             let south_pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
@@ -6056,12 +6125,69 @@ mod worker_tests {
                 .unwrap();
             controller.resolve_passes().unwrap();
         }
+        // Play Trick-1 lead (2C) so `enforce_two` is false for the next seat.
+        let leader = controller.expected_to_play();
+        let lead_card = controller.legal_moves(leader)[0];
+        controller.play(leader, lead_card).unwrap();
+        // If South is next, play one card so we test a non-South bot seat.
+        if controller.expected_to_play() == PlayerPosition::South {
+            let card = controller.legal_moves(PlayerPosition::South)[0];
+            controller.play(PlayerPosition::South, card).unwrap();
+        }
         let seat = controller.expected_to_play();
         assert_ne!(seat, PlayerPosition::South, "bot seat should not be South");
+        (controller, seat)
+    }
+
+    #[test]
+    fn spawn_worker_records_first_legal_timeout_fallback() {
+        let _lock = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::telemetry::hard::reset();
+        let (controller, seat) = setup_mid_trick_bot(424242);
         let mut request = controller
             .prepare_bot_think(seat)
             .expect("prepare bot think request");
+        assert!(
+            !request.enforce_two,
+            "trick-1 lead must already be played so planner runs"
+        );
         request.config.max_duration = Duration::from_millis(5);
+        request.config.fallback = TimeoutFallback::FirstLegal;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_bot_worker_with_deadline(request, cancel, tx, Some(expired));
+        let result = rx.recv().expect("worker result");
+        handle.join().expect("join worker thread");
+        assert!(
+            result.chosen.is_some(),
+            "worker should still produce a fallback card"
+        );
+        assert!(result.timed_out, "expired deadline should set timed_out");
+
+        let records = crate::telemetry::hard::sink().snapshot();
+        let last = records.last().expect("post decision record");
+        assert_eq!(last.fallback.as_deref(), Some("first_legal"));
+        assert_eq!(last.timed_out, Some(true));
+        crate::telemetry::hard::reset();
+    }
+
+    #[test]
+    fn spawn_worker_cancelled_skips_fallback_and_marks_not_timed_out() {
+        let _lock = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::telemetry::hard::reset();
+        let (controller, seat) = setup_mid_trick_bot(424242);
+        let mut request = controller
+            .prepare_bot_think(seat)
+            .expect("prepare bot think request");
+        assert!(
+            !request.enforce_two,
+            "trick-1 lead must already be played so planner checks cancel"
+        );
+        request.config.max_duration = Duration::from_secs(5);
         request.config.fallback = TimeoutFallback::FirstLegal;
 
         let cancel = Arc::new(AtomicBool::new(true));
@@ -6070,14 +6196,18 @@ mod worker_tests {
         let result = rx.recv().expect("worker result");
         handle.join().expect("join worker thread");
         assert!(
-            result.chosen.is_some(),
-            "worker should still produce a fallback card"
+            result.chosen.is_none(),
+            "cancelled worker must not apply timeout fallback"
+        );
+        assert!(
+            !result.timed_out,
+            "cancelled worker must not mark timed_out"
         );
 
         let records = crate::telemetry::hard::sink().snapshot();
         let last = records.last().expect("post decision record");
-        assert_eq!(last.fallback.as_deref(), Some("first_legal"));
-        assert_eq!(last.timed_out, Some(true));
+        assert_eq!(last.timed_out, Some(false));
+        assert_eq!(last.fallback, None);
         crate::telemetry::hard::reset();
     }
 }

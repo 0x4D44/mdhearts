@@ -67,5 +67,5 @@ fn test_invalid_arg() {
     cmd.arg("--invalid-flag")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("Unknown command: --invalid-flag"));
+        .stderr(predicate::str::contains("Unknown command: --invalid-flag"));
 }

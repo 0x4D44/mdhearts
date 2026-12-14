@@ -826,4 +826,13 @@ textarea {
   .opp-fan.side-fan .card-el {
     margin-top: -34px;
   }
+
+  .opp-fan.side-fan.revealed .card-el {
+    margin-top: -26px;
+  }
+
+  .opp-fan.side-fan .card-el:first-child,
+  .opp-fan.side-fan.revealed .card-el:first-child {
+    margin-top: 0;
+  }
 }

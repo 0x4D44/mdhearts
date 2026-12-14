@@ -323,6 +323,18 @@ function renderActionBar(st) {
       hintBtn.disabled = ui.busy;
       hintBtn.addEventListener("click", onPassHint);
       bar.appendChild(hintBtn);
+    } else if (st.human_seat === null) {
+      const playPause = document.createElement("button");
+      playPause.type = "button";
+      playPause.className = "btn primary";
+      playPause.textContent = ui.watchPaused ? "Resume Bots" : "Pause Bots";
+      playPause.addEventListener("click", () => {
+        ui.watchPaused = !ui.watchPaused;
+        ui.loopToken++;
+        render();
+        if (!ui.watchPaused) pumpBots();
+      });
+      bar.appendChild(playPause);
     }
 
     const autoBtn = document.createElement("button");
@@ -351,6 +363,7 @@ function renderActionBar(st) {
     stepBtn.textContent = "Step 1 Move";
     stepBtn.disabled = ui.busy;
     stepBtn.addEventListener("click", async () => {
+      if (ui.busy) return;
       ui.watchPaused = true;
       ui.loopToken++;
       await stepSingleBot();
@@ -652,6 +665,8 @@ async function onPassHint() {
   if (ui.busy) return;
   const epoch = ui.stateEpoch;
   ui.busy = true;
+  render();
+  setBanner("Computing pass hint…", true);
   let errMsg = null;
   try {
     const cards = await rpc("suggest_pass", { seat: "south" });
@@ -675,6 +690,8 @@ async function onSubmitPass() {
   const epoch = ui.stateEpoch;
   ui.busy = true;
   ui.hintCards.clear();
+  render();
+  setBanner("Submitting passes…", true);
   try {
     const nextState = await rpc("submit_pass", { cards: Array.from(ui.selectedPass) });
     if (epoch !== ui.stateEpoch) return;
@@ -701,6 +718,8 @@ async function onAutoPass(fromPump = false) {
   const epoch = ui.stateEpoch;
   ui.busy = true;
   ui.hintCards.clear();
+  render();
+  setBanner("Bots choosing passes…", true);
   try {
     const nextState = await rpc("auto_pass_all");
     if (epoch !== ui.stateEpoch) return false;
@@ -767,6 +786,7 @@ async function stepSingleBot() {
   const epoch = ui.stateEpoch;
   const seat = ui.state.expected_to_play;
   ui.busy = true;
+  render();
   setBanner(`${SEAT_LABEL[seat]} (${ui.state.seat_difficulties[seat]}) thinking…`, true);
   try {
     const res = await rpc("step_bot");
@@ -793,6 +813,10 @@ async function pumpBots() {
   const token = ++ui.loopToken;
   const epoch = ui.stateEpoch;
   while (token === ui.loopToken && epoch === ui.stateEpoch && ui.state) {
+    if (ui.busy) {
+      await sleep(40);
+      continue;
+    }
     const st = ui.state;
     if (st.phase === "passing") {
       if (st.human_seat === null && !ui.watchPaused) {
@@ -805,6 +829,7 @@ async function pumpBots() {
         ) {
           return;
         }
+        if (ui.busy) continue;
         const ok = await onAutoPass(true);
         if (!ok || token !== ui.loopToken || epoch !== ui.stateEpoch) return;
         continue;
@@ -823,6 +848,7 @@ async function pumpBots() {
     ) {
       return;
     }
+    if (ui.busy) continue;
     const ok = await stepSingleBot();
     if (!ok || token !== ui.loopToken || epoch !== ui.stateEpoch) return;
   }
@@ -1152,6 +1178,8 @@ function wireEvents() {
     const raw = $("snapshot-json").value.trim();
     if (!raw) return;
     const epoch = ++ui.stateEpoch;
+    ui.displayTrick = null;
+    ui.displayWinner = null;
     ui.loopToken++;
     ui.busy = true;
     try {
@@ -1193,9 +1221,18 @@ function wireEvents() {
 async function boot() {
   buildBackPicker();
   wireEvents();
+  const delayInput = $("bot-delay");
+  if (delayInput) {
+    const parsedDelay = Number.parseInt(delayInput.value, 10);
+    ui.botDelayMs = Number.isNaN(parsedDelay) ? 420 : parsedDelay;
+    delayInput.value = String(ui.botDelayMs);
+    $("bot-delay-label").textContent = `${ui.botDelayMs} ms`;
+  }
+  const diffSelect = $("global-difficulty");
+  const initialDiff = diffSelect?.value || "normal";
   const epoch = ui.stateEpoch;
   try {
-    const initState = await rpc("init", { difficulty: "normal" });
+    const initState = await rpc("init", { difficulty: initialDiff });
     const weightsPromise = rpc("weights_info")
       .then((weights) => {
         $("weights-pre").textContent = `Normal:\n${weights.normal}\n\nHard:\n${weights.hard}`;
@@ -1208,6 +1245,9 @@ async function boot() {
       return;
     }
     ui.state = initState;
+    if (diffSelect && initState.seat_difficulties?.north) {
+      diffSelect.value = initState.seat_difficulties.north;
+    }
     render();
     pumpBots();
     await weightsPromise;

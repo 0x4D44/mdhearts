@@ -408,22 +408,28 @@ impl HeartsEngine {
                         &ctx,
                         decision_limit.as_ref(),
                     );
-                    rows.sort_by_key(|a| std::cmp::Reverse(a.3));
-                    let pick = rows
-                        .first()
-                        .map(|(c, _, _, _)| *c)
-                        .or_else(|| legal.first().copied());
-                    let cands = rows
-                        .into_iter()
-                        .map(|(c, base, parts, total)| CandidateDto {
-                            card: c.to_string(),
-                            base_score: base,
-                            total_score: total,
-                            parts: Some(parts.into()),
-                        })
-                        .collect();
-                    let st = search::last_stats().map(SearchStatsDto::from);
-                    (pick, cands, st)
+                    if rows.is_empty() {
+                        let pick =
+                            PlayPlanner::choose(&legal, &ctx).or_else(|| legal.first().copied());
+                        (pick, Vec::new(), None)
+                    } else {
+                        rows.sort_by_key(|a| std::cmp::Reverse(a.3));
+                        let pick = rows
+                            .first()
+                            .map(|(c, _, _, _)| *c)
+                            .or_else(|| legal.first().copied());
+                        let cands = rows
+                            .into_iter()
+                            .map(|(c, base, parts, total)| CandidateDto {
+                                card: c.to_string(),
+                                base_score: base,
+                                total_score: total,
+                                parts: Some(parts.into()),
+                            })
+                            .collect();
+                        let st = search::last_stats().map(SearchStatsDto::from);
+                        (pick, cands, st)
+                    }
                 }
             }
         };
@@ -775,6 +781,17 @@ impl HeartsEngine {
     }
 
     fn restart_round_internal(&mut self) -> EngineStateDto {
+        let was_match_over = self.controller.match_over();
+        let round_num = self.controller.round_number();
+        self.controller.restart_round();
+        if was_match_over
+            && self
+                .round_history
+                .last()
+                .is_some_and(|row| row.round_number == round_num)
+        {
+            self.round_history.pop();
+        }
         if self.controller.match_over() {
             let seed = self.controller.seed();
             let seat_diffs = self.seat_difficulties;
@@ -784,8 +801,6 @@ impl HeartsEngine {
             self.controller = ctrl;
             self.seat_difficulties = seat_diffs;
             self.round_history.clear();
-        } else {
-            self.controller.restart_round();
         }
         self.last_bot_explain = None;
         self.pass_received = None;
@@ -1181,6 +1196,7 @@ mod tests {
         let mut engine = HeartsEngine::new_internal(Some(88), BotDifficulty::EasyLegacy);
         let mut snap: MatchSnapshot = serde_json::from_str(&engine.export_snapshot()).unwrap();
         snap.scores = [90, 95, 96, 97];
+        snap.round_start_scores = Some([90, 95, 96, 97]);
         engine
             .import_snapshot_internal(&serde_json::to_string(&snap).unwrap())
             .unwrap();
@@ -1190,11 +1206,23 @@ mod tests {
         }
         let ended = engine.finish_round_internal();
         assert_eq!(ended.phase, "match_over");
+        assert_eq!(ended.round_history.len(), 1);
 
+        // Restarting after match_over replays the final round with pre-round scores and pops the row.
         let restarted = engine.restart_round_internal();
         assert!(!restarted.match_over);
         assert_eq!(restarted.phase, "passing");
         assert_eq!(restarted.seed, "88");
-        assert_eq!(restarted.standings, [0, 0, 0, 0]);
+        assert_eq!(restarted.standings, [90, 95, 96, 97]);
+        assert!(restarted.round_history.is_empty());
+
+        // Replaying the final round after restart yields a single round_history row (no duplicate).
+        engine.auto_pass_all_internal().unwrap();
+        while !engine.controller.is_round_ready_for_scoring() {
+            engine.step_bot_internal().unwrap();
+        }
+        let re_ended = engine.finish_round_internal();
+        assert_eq!(re_ended.phase, "match_over");
+        assert_eq!(re_ended.round_history.len(), 1);
     }
 }

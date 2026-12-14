@@ -69,6 +69,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
     let Some(cmd) = args.next() else {
         return Ok(CliOutcome::NotHandled);
     };
+    let _cli_env_guard = EnvRestoreGuard::capture(CLI_MUTATED_ENV_VARS);
 
     match cmd.as_str() {
         "--show-hard-telemetry" => {
@@ -151,6 +152,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                         break;
                     }
                 }
+                if controller.expected_to_play() != seat {
+                    return Err(CliError::SimulationFailed(format!(
+                        "failed to reach {seat:?}'s turn for seed {seed}"
+                    )));
+                }
                 if let Some(sample) = crate::dataset::collect_play_sample(&controller, seat, seed) {
                     let line = serde_json::to_string(&sample)?;
                     use std::io::Write as _;
@@ -174,6 +180,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 .ok_or(CliError::MissingArgument(
                     "--export-endgame <seed> <seat> <out>",
                 ))?;
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnknownCommand(extra));
+            }
 
             let mut controller =
                 crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
@@ -185,6 +194,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 let _ = controller.resolve_passes();
             }
             let mut guard = 0u32;
+            let mut reached = false;
             loop {
                 if guard > 600 {
                     break;
@@ -205,11 +215,17 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     }
                 }
                 if ok_small && to_play == seat {
+                    reached = true;
                     break;
                 }
                 if controller.autoplay_one(to_play.next()).is_none() {
                     break;
                 }
+            }
+            if !reached {
+                return Err(CliError::SimulationFailed(format!(
+                    "failed to reach <=3-card endgame for {seat:?} on seed {seed}"
+                )));
             }
             let export = EndgameExport::capture(&controller, seat, Some(seed));
             ensure_parent_dir(&out)?;
@@ -309,7 +325,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
-                std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
+                std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
                 println!("Wrote DP flip seek CSV to {}", path.display());
             } else {
                 for line in rows {
@@ -330,6 +346,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 } else {
                     return Err(CliError::UnknownCommand(flag));
                 }
+            }
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnknownCommand(extra));
             }
             let norm = crate::bot::debug_weights_string();
             let hard = crate::bot::debug_hard_weights_string();
@@ -379,6 +398,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 if controller.autoplay_one(seat).is_none() {
                     break;
                 }
+            }
+            if controller.expected_to_play() != seat {
+                return Err(CliError::SimulationFailed(format!(
+                    "failed to reach {seat:?}'s turn for seed {seed}"
+                )));
             }
             let legal = controller.legal_moves(seat);
             if legal.is_empty() {
@@ -526,6 +550,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     if controller.autoplay_one(seat).is_none() {
                         break;
                     }
+                }
+                if controller.expected_to_play() != seat {
+                    return Err(CliError::SimulationFailed(format!(
+                        "failed to reach {seat:?}'s turn for seed {seed}"
+                    )));
                 }
                 let explained = controller.explain_candidates_for(seat);
                 println!("Explain {:?} (seed {}):", seat, seed);
@@ -779,6 +808,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let seat = args.next().map(|s| parse_seat(&s)).transpose()?.ok_or(
                 CliError::MissingArgument("--explain-pass-once <seed> <seat>"),
             )?;
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnknownCommand(extra));
+            }
 
             let controller =
                 crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
@@ -817,6 +849,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let count = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or(
                 CliError::MissingArgument("--explain-pass-batch <seat> <seed_start> <count>"),
             )?;
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnknownCommand(extra));
+            }
 
             for i in 0..count {
                 let seed = seed_start.wrapping_add(i);
@@ -878,6 +913,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 if controller.autoplay_one(seat).is_none() {
                     break;
                 }
+            }
+            if controller.expected_to_play() != seat {
+                return Err(CliError::SimulationFailed(format!(
+                    "failed to reach {seat:?}'s turn for seed {seed}"
+                )));
             }
             let normal_expl = controller.explain_candidates_for(seat);
             let normal_top = normal_expl.first().map(|(c, _)| *c);
@@ -1014,6 +1054,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                         break;
                     }
                 }
+                if controller.expected_to_play() != seat {
+                    return Err(CliError::SimulationFailed(format!(
+                        "failed to reach {seat:?}'s turn for seed {seed}"
+                    )));
+                }
                 let diff_a_top = controller
                     .explain_candidates_for(seat)
                     .first()
@@ -1091,6 +1136,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 if controller.autoplay_one(seat).is_none() {
                     break;
                 }
+            }
+            if controller.expected_to_play() != seat {
+                return Err(CliError::SimulationFailed(format!(
+                    "failed to reach {seat:?}'s turn for seed {seed}"
+                )));
             }
             let explained = controller.explain_candidates_for(seat);
             let diff = format!("{:?}", controller.bot_difficulty());
@@ -1253,6 +1303,11 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                         break;
                     }
                 }
+                if controller.expected_to_play() != seat {
+                    return Err(CliError::SimulationFailed(format!(
+                        "failed to reach {seat:?}'s turn for seed {seed}"
+                    )));
+                }
                 let t0 = web_time::Instant::now();
                 let _ = controller.explain_candidates_for(seat);
                 let dt = t0.elapsed();
@@ -1369,6 +1424,10 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             parse_hard_cli_flags(&mut tail_tokens.into_iter())?;
 
+            if telemetry_out.is_some() {
+                crate::telemetry::hard::reset();
+            }
+
             let mut rows = Vec::new();
             if include_stats {
                 rows.push(
@@ -1409,7 +1468,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
-                std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
+                std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
                 println!("Wrote match CSV to {}", path.display());
             } else {
                 for line in rows {
@@ -1538,7 +1597,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
-                std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
+                std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
                 println!("Wrote mixed-match CSV to {}", path.display());
             } else {
                 for line in rows {
@@ -1676,7 +1735,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
-                std::fs::write(&path, rows.join("\n")).map_err(CliError::Io)?;
+                std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
                 println!("Wrote mixed-match CSV to {}", path.display());
             } else {
                 for line in rows {
@@ -1836,7 +1895,6 @@ fn parse_optional_difficulty(
 pub fn show_error_box(message: &str) {
     if !popups_enabled() {
         eprintln!("{message}");
-        println!("mdhearts CLI: {}", message);
         return;
     }
     show_box("mdhearts CLI", message, MB_ICONERROR | MB_OK);
@@ -1845,22 +1903,18 @@ pub fn show_error_box(message: &str) {
 #[cfg(not(windows))]
 pub fn show_error_box(message: &str) {
     eprintln!("{message}");
-    println!("mdhearts CLI: {}", message);
 }
 
 #[cfg(windows)]
 fn show_info_box(title: &str, message: &str) {
     if !popups_enabled() {
-        println!("{}: {}", title, message);
         return;
     }
     show_box(title, message, MB_ICONINFORMATION | MB_OK);
 }
 
 #[cfg(not(windows))]
-fn show_info_box(title: &str, message: &str) {
-    println!("{}: {}", title, message);
-}
+fn show_info_box(_title: &str, _message: &str) {}
 
 #[cfg(windows)]
 fn show_box(title: &str, message: &str, flags: MESSAGEBOX_STYLE) {
@@ -2020,6 +2074,26 @@ fn parse_hard_cli_flags(args: &mut impl Iterator<Item = String>) -> Result<(), C
     }
     Ok(())
 }
+
+const CLI_MUTATED_ENV_VARS: &[&str] = &[
+    "MDH_THINK_LIMIT_MS",
+    "MDH_FEATURE_HARD_STAGE1",
+    "MDH_FEATURE_HARD_STAGE2",
+    "MDH_FEATURE_HARD_STAGE12",
+    "MDH_HARD_DETERMINISTIC",
+    "MDH_HARD_TEST_STEPS",
+    "MDH_HARD_DET_ENABLE",
+    "MDH_HARD_DET_SAMPLE_K",
+    "MDH_HARD_DET_PROBE_WIDE_LIKE",
+    "MDH_HARD_PHASEB_TOPK",
+    "MDH_HARD_BRANCH_LIMIT",
+    "MDH_HARD_NEXT_BRANCH_LIMIT",
+    "MDH_HARD_TIME_CAP_MS",
+    "MDH_HARD_EARLY_CUTOFF_MARGIN",
+    "MDH_HARD_CONT_BOOST_GAP",
+    "MDH_HARD_CONT_BOOST_FACTOR",
+    "MDH_HARD_VERBOSE_CONT",
+];
 
 struct EnvRestoreGuard {
     entries: Vec<(&'static str, Option<String>)>,
@@ -2351,5 +2425,44 @@ mod tests {
             round_score_delta_for_seat([13, 5, 8, 0], PlayerPosition::North),
             13
         );
+    }
+
+    #[test]
+    fn cli_rejects_trailing_args_and_restores_hard_env_vars() {
+        assert!(
+            run_cli_with_args(["--show-weights", "stray"].map(String::from).into_iter()).is_err()
+        );
+        assert!(
+            run_cli_with_args(
+                ["--explain-pass-once", "1", "north", "stray"]
+                    .map(String::from)
+                    .into_iter()
+            )
+            .is_err()
+        );
+        assert!(
+            run_cli_with_args(
+                ["--explain-pass-batch", "north", "1", "1", "stray"]
+                    .map(String::from)
+                    .into_iter()
+            )
+            .is_err()
+        );
+
+        let before = std::env::var("MDH_HARD_TEST_STEPS").ok();
+        let res = run_cli_with_args(
+            [
+                "--explain-once",
+                "42",
+                "south",
+                "normal",
+                "--hard-steps",
+                "77",
+            ]
+            .map(String::from)
+            .into_iter(),
+        );
+        assert!(matches!(res, Ok(CliOutcome::Handled)));
+        assert_eq!(std::env::var("MDH_HARD_TEST_STEPS").ok(), before);
     }
 }

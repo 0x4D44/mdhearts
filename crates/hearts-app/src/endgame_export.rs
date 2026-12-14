@@ -227,6 +227,9 @@ impl EndgameExport {
                 .hands
                 .get(key)
                 .ok_or(EndgameLoadError::MissingField("hands"))?;
+            if texts.len() > 13 {
+                return Err(EndgameLoadError::InvalidTrick("hand exceeds 13 cards"));
+            }
             let mut cards = Vec::with_capacity(texts.len());
             for text in texts {
                 let card = parse_card(text)?;
@@ -249,9 +252,13 @@ impl EndgameExport {
                 "current_trick must not have 4 plays",
             ));
         }
+        let mut penalty_played = false;
         for play in current_trick.plays() {
             if !seen_cards.insert(play.card) {
                 return Err(EndgameLoadError::DuplicateCard(play.card.to_string()));
+            }
+            if play.card.is_penalty() {
+                penalty_played = true;
             }
         }
 
@@ -270,7 +277,16 @@ impl EndgameExport {
                 if !seen_cards.insert(play.card) {
                     return Err(EndgameLoadError::DuplicateCard(play.card.to_string()));
                 }
+                if play.card.is_penalty() {
+                    penalty_played = true;
+                }
             }
+        }
+
+        if !self.hearts_broken && penalty_played {
+            return Err(EndgameLoadError::InvalidTrick(
+                "hearts_broken is false despite a penalty card already played",
+            ));
         }
 
         let phase = match self
@@ -346,6 +362,13 @@ impl EndgameExport {
 
         let mut tracker = UnseenTracker::new();
         tracker.reset_for_round(&round);
+        if let RoundPhase::Passing(ps) = round.phase() {
+            for seat in PlayerPosition::LOOP.iter().copied() {
+                if let Some(cards) = ps.submissions()[seat.index()] {
+                    tracker.note_pass_selection(seat, passing_direction.target(seat), cards);
+                }
+            }
+        }
 
         if let Some(voids) = &self.voids {
             for seat in PlayerPosition::LOOP.iter().copied() {
@@ -368,10 +391,18 @@ impl EndgameExport {
             }
         }
 
+        let expected = expected_player(round.current_trick());
         let next_to_play = if let Some(next_seat) = &self.next_to_play {
-            parse_seat(next_seat)?
+            let parsed = parse_seat(next_seat)?;
+            if matches!(round.phase(), RoundPhase::Playing)
+                && round.tricks_completed() < 13
+                && parsed != expected
+            {
+                return Err(EndgameLoadError::TrickOutOfOrder);
+            }
+            parsed
         } else {
-            expected_player(round.current_trick())
+            expected
         };
 
         Ok(EndgameRehydrate {
@@ -572,5 +603,53 @@ mod tests {
 
         let rehydrated = export.rehydrate().expect("rehydrate passing phase");
         assert!(matches!(rehydrated.round.phase(), RoundPhase::Passing(_)));
+    }
+
+    #[test]
+    fn test_endgame_rehydrate_validation_and_pass_tracker_replay() {
+        let mut controller = GameController::new_with_seed(Some(12345), PlayerPosition::North);
+        let north_pass = controller.simple_pass_for(PlayerPosition::North).unwrap();
+        controller
+            .submit_pass(PlayerPosition::North, north_pass)
+            .unwrap();
+        let passing_export =
+            EndgameExport::capture(&controller, PlayerPosition::South, Some(12345));
+        let rehydrated_pass = passing_export.rehydrate().expect("rehydrate partial pass");
+        let target = rehydrated_pass
+            .passing_direction
+            .target(PlayerPosition::North);
+        assert_eq!(
+            rehydrated_pass
+                .tracker
+                .known_passed_cards_to(PlayerPosition::North, target)
+                .len(),
+            3
+        );
+
+        // Advance to Playing and check validation rejections.
+        let south_pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
+        controller
+            .submit_pass(PlayerPosition::South, south_pass)
+            .unwrap();
+        controller
+            .submit_auto_passes_for_others(PlayerPosition::South)
+            .unwrap();
+        controller.resolve_passes().unwrap();
+
+        let base = EndgameExport::capture(&controller, PlayerPosition::South, Some(12345));
+
+        // 1. Wrong next_to_play rejected.
+        let mut bad_next: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        let wrong_seat = controller.expected_to_play().next();
+        bad_next.next_to_play = Some(format!("{wrong_seat:?}"));
+        assert!(bad_next.rehydrate().is_err());
+
+        // 2. Hand with >13 cards rejected.
+        let mut overfull: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        let extra = overfull.hands.get_mut("E").unwrap().pop().unwrap();
+        overfull.hands.get_mut("N").unwrap().push(extra);
+        assert!(overfull.rehydrate().is_err());
     }
 }

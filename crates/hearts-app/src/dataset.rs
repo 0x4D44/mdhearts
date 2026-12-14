@@ -96,6 +96,28 @@ pub fn collect_play_sample(
                 });
             }
         }
+        BotDifficulty::EasyLegacy => {
+            for (idx, &card) in legal.iter().enumerate() {
+                let base = (legal.len() - idx) as i32;
+                let belief_prob = belief.card_probability(card);
+                let void_in_lead = lead_suit
+                    .map(|s| ctx.tracker.is_void(seat, s))
+                    .unwrap_or(false);
+                let adviser_bias = play_bias(card, &ctx);
+                candidates.push(PlayCandidateRecord {
+                    card: card.to_string(),
+                    base,
+                    continuation: None,
+                    total: base,
+                    penalty_value: card.penalty_value(),
+                    belief_prob,
+                    void_in_lead,
+                    is_best: false,
+                    cont_breakdown: None,
+                    adviser_bias,
+                });
+            }
+        }
         _ => {
             let explained = PlayPlanner::explain_candidates(&legal, &ctx);
             for (card, base) in explained.into_iter() {

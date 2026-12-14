@@ -288,9 +288,9 @@ fn now_millis() -> u128 {
 fn resolve_destination(destination: Option<PathBuf>) -> io::Result<PathBuf> {
     match destination {
         Some(path) => {
-            if path.is_dir() || (path.exists() && path.is_dir()) {
+            if path.is_dir() {
                 Ok(path.join(default_filename()))
-            } else if path.extension().is_some() {
+            } else if path.is_file() || path.extension().is_some() {
                 Ok(path)
             } else {
                 let dir = path;
@@ -446,6 +446,15 @@ pub mod hard {
     where
         F: FnOnce() -> R,
     {
+        struct SinkGuard;
+        impl Drop for SinkGuard {
+            fn drop(&mut self) {
+                THREAD_LOCAL_SINK.with(|cell| {
+                    let _ = cell.borrow_mut().take();
+                });
+            }
+        }
+
         THREAD_LOCAL_SINK.with(|cell| {
             assert!(
                 cell.borrow().is_none(),
@@ -455,11 +464,17 @@ pub mod hard {
                 default_record_capacity(),
                 default_retention(),
             ));
-            let result = f();
-            let sink = cell.borrow_mut().take().unwrap();
-            let records = sink.snapshot();
-            (result, records)
-        })
+        });
+        let guard = SinkGuard;
+        let result = f();
+        let records = THREAD_LOCAL_SINK.with(|cell| {
+            cell.borrow_mut()
+                .take()
+                .map(|sink| sink.snapshot())
+                .unwrap_or_default()
+        });
+        drop(guard);
+        (result, records)
     }
 }
 
@@ -683,5 +698,36 @@ mod tests {
         assert_eq!(managed_after, 3);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resolve_destination_preserves_existing_extensionless_file_and_capture_recovers_from_panic() {
+        let temp_dir = std::env::temp_dir().join("mdhearts_telemetry_extless_test");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let extless_file = temp_dir.join("telemetry_out");
+        File::create(&extless_file).unwrap();
+
+        let resolved = resolve_destination(Some(extless_file.clone())).unwrap();
+        assert_eq!(resolved, extless_file);
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        // Panic inside capture_for_test must not poison THREAD_LOCAL_SINK for later calls.
+        let panicked = std::panic::catch_unwind(|| {
+            hard::capture_for_test(|| -> () {
+                panic!("simulated panic inside telemetry capture");
+            });
+        });
+        assert!(panicked.is_err());
+
+        let (_, records) = hard::capture_for_test(|| {
+            let tracker = UnseenTracker::new();
+            hard::record_pre_decision(
+                PlayerPosition::North,
+                &tracker,
+                crate::bot::BotDifficulty::FutureHard,
+            );
+        });
+        assert_eq!(records.len(), 1);
     }
 }

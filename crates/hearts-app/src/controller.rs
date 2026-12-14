@@ -278,7 +278,7 @@ impl GameController {
                 }
                 Self::update_moon_states_step(
                     &mut unseen_tracker,
-                    match_state.scores(),
+                    match_state.round_start_scores(),
                     replay_totals,
                     replay_tricks_won,
                     replay_high_wins,
@@ -289,15 +289,34 @@ impl GameController {
             }
         }
 
-        let trick_started_hearts_broken = if match_state.round().current_trick().plays().is_empty()
-        {
-            match_state.round().hearts_broken()
-        } else {
-            match_state
-                .round()
-                .trick_history()
-                .iter()
-                .any(|t| t.plays().iter().any(|p| p.card.penalty_value() > 0))
+        let trick_started_hearts_broken = {
+            let round = match_state.round();
+            if round.current_trick().plays().is_empty() {
+                round.hearts_broken()
+            } else {
+                let history_has_penalty = round
+                    .trick_history()
+                    .iter()
+                    .any(|t| t.plays().iter().any(|p| p.card.penalty_value() > 0));
+                let current_has_penalty = round
+                    .current_trick()
+                    .plays()
+                    .iter()
+                    .any(|p| p.card.penalty_value() > 0);
+                let two_of_clubs = Card::new(Rank::Two, Suit::Clubs);
+                let starts_from_trick_one = round
+                    .trick_history()
+                    .first()
+                    .is_some_and(|t| t.plays().first().is_some_and(|p| p.card == two_of_clubs))
+                    || (round.trick_history().is_empty()
+                        && round
+                            .current_trick()
+                            .plays()
+                            .first()
+                            .is_some_and(|p| p.card == two_of_clubs));
+                history_has_penalty
+                    || (!starts_from_trick_one && round.hearts_broken() && !current_has_penalty)
+            }
         };
         let this = Self {
             match_state,
@@ -585,7 +604,7 @@ impl GameController {
             }
 
             // 2. Abort checks (must run BEFORE promotion so late stalls / lost clean control clear!).
-            let near_end = cards_played >= cfg.abort_near_end_cards_played_min && my_total < 13;
+            let near_end = cards_played >= cfg.abort_near_end_cards_played_min && my_total == 0;
             let lost_control_recent = cfg.abort_on_lost_control_clean
                 && winner != seat
                 && penalties == 0
@@ -694,12 +713,20 @@ impl GameController {
 
     pub fn explain_candidates_for(&self, seat: PlayerPosition) -> Vec<(Card, i32)> {
         let legal = self.legal_moves(seat);
-        let ctx = self.bot_context(seat);
         match self.bot_difficulty {
+            BotDifficulty::EasyLegacy => legal
+                .iter()
+                .enumerate()
+                .map(|(idx, &card)| (card, (legal.len() - idx) as i32))
+                .collect(),
             BotDifficulty::SearchLookahead | BotDifficulty::FutureHard => {
+                let ctx = self.bot_context(seat);
                 crate::bot::PlayPlannerHard::explain_candidates(&legal, &ctx)
             }
-            _ => crate::bot::PlayPlanner::explain_candidates(&legal, &ctx),
+            _ => {
+                let ctx = self.bot_context(seat);
+                crate::bot::PlayPlanner::explain_candidates(&legal, &ctx)
+            }
         }
     }
 
@@ -967,6 +994,7 @@ impl GameController {
             });
         }
         let mut last_bias_delta: Option<i32> = None;
+        let mut ran_hard_planner = false;
         let mut card_to_play = if enforce_two {
             let two = Card::new(Rank::Two, Suit::Clubs);
             if legal.contains(&two) {
@@ -985,6 +1013,7 @@ impl GameController {
                         decision_limit.as_ref(),
                     );
                     last_bias_delta = ctx.controller_bias_delta;
+                    ran_hard_planner = result.is_some();
                     result
                 }
                 _ => {
@@ -1024,10 +1053,7 @@ impl GameController {
         }
 
         let elapsed_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
-        let search_stats = if matches!(
-            self.bot_difficulty,
-            BotDifficulty::SearchLookahead | BotDifficulty::FutureHard
-        ) {
+        let search_stats = if ran_hard_planner {
             crate::bot::search::last_stats()
                 .map(|stats| crate::telemetry::hard::SearchTelemetrySnapshot::from_stats(&stats))
         } else {
@@ -1123,7 +1149,9 @@ impl GameController {
     ) -> Result<(), hearts_core::model::passing::PassingError> {
         let already_submitted: [bool; 4] = match self.match_state.round().phase() {
             RoundPhase::Passing(ps) => std::array::from_fn(|i| ps.submissions()[i].is_some()),
-            _ => [false; 4],
+            RoundPhase::Playing => {
+                return Err(hearts_core::model::passing::PassingError::NotInPassingPhase);
+            }
         };
         for seat in PlayerPosition::LOOP.iter().copied() {
             if seat == except || already_submitted[seat.index()] {
@@ -1812,5 +1840,105 @@ mod tests {
         let second = controller.finish_round_if_ready();
         assert_eq!(second, first);
         assert_eq!(controller.standings(), scores_after);
+    }
+
+    #[test]
+    fn restart_round_after_restoring_finished_match_snapshot_restores_pre_round_scores() {
+        let mut controller = GameController::new_with_seed(Some(777), PlayerPosition::North);
+        controller.set_bot_difficulty(BotDifficulty::EasyLegacy);
+        if controller.in_passing_phase() {
+            let pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
+            controller.submit_pass(PlayerPosition::South, pass).unwrap();
+            controller
+                .submit_auto_passes_for_others(PlayerPosition::South)
+                .unwrap();
+            controller.resolve_passes().unwrap();
+        }
+        let pre_scores = [85, 90, 95, 40];
+        let round = controller.match_state().round().clone();
+        controller.set_round_and_scores_for_test(round, pre_scores);
+
+        while !controller.is_round_ready_for_scoring() {
+            let seat = controller.expected_to_play();
+            assert!(controller.autoplay_one(seat.next()).is_some());
+        }
+        assert!(controller.finish_round_if_ready().is_some());
+        assert!(controller.match_over());
+
+        let snap =
+            hearts_core::game::serialization::MatchSnapshot::capture_full(controller.match_state());
+        // 1. Explicit round_start_scores path.
+        let mut restored =
+            GameController::new_from_match_state(snap.clone().try_restore_full().unwrap());
+        assert!(restored.match_over());
+        restored.restart_round();
+        assert!(!restored.match_over());
+        assert_eq!(restored.standings(), pre_scores);
+
+        // 2. Legacy snapshot lacking round_start_scores derives pre-round scores.
+        let mut legacy = snap;
+        legacy.round_start_scores = None;
+        let mut legacy_ctrl =
+            GameController::new_from_match_state(legacy.try_restore_full().unwrap());
+        assert!(legacy_ctrl.match_over());
+        legacy_ctrl.restart_round();
+        assert!(!legacy_ctrl.match_over());
+        assert_eq!(legacy_ctrl.standings(), pre_scores);
+    }
+
+    #[test]
+    fn easy_legacy_explain_and_playing_phase_auto_pass_guard() {
+        let mut controller = GameController::new_with_seed(Some(42), PlayerPosition::North);
+        controller.set_bot_difficulty(BotDifficulty::EasyLegacy);
+        if controller.in_passing_phase() {
+            let pass = controller.simple_pass_for(PlayerPosition::South).unwrap();
+            controller.submit_pass(PlayerPosition::South, pass).unwrap();
+            controller
+                .submit_auto_passes_for_others(PlayerPosition::South)
+                .unwrap();
+            controller.resolve_passes().unwrap();
+        }
+
+        // Calling submit_auto_passes_for_others outside Passing must fail fast.
+        assert!(matches!(
+            controller.submit_auto_passes_for_others(PlayerPosition::South),
+            Err(hearts_core::model::passing::PassingError::NotInPassingPhase)
+        ));
+
+        // Play Trick-1 lead so next seat has multiple legal cards.
+        let leader = controller.expected_to_play();
+        let lead_card = controller.legal_moves(leader)[0];
+        controller.play(leader, lead_card).unwrap();
+
+        let next = controller.expected_to_play();
+        let legal = controller.legal_moves(next);
+        let explained = controller.explain_candidates_for(next);
+        assert_eq!(explained.len(), legal.len());
+        assert_eq!(explained[0].0, legal[0]);
+        assert!(explained.windows(2).all(|w| w[0].1 > w[1].1));
+    }
+
+    #[test]
+    fn moon_shooter_with_12_hearts_at_trick_9_is_not_aborted() {
+        let mut tracker = crate::bot::UnseenTracker::new();
+        let scores = hearts_core::model::score::ScoreBoard::new();
+        // 36 cards played (Trick 9 complete), North holds 12 hearts (QS still unplayed), others 0.
+        let totals = [12, 0, 0, 0];
+        let tricks_won = [6, 1, 1, 1];
+        let high_wins = [4, 0, 0, 0];
+        GameController::update_moon_states_step(
+            &mut tracker,
+            &scores,
+            totals,
+            tricks_won,
+            high_wins,
+            36,
+            PlayerPosition::North,
+            2,
+        );
+        assert_eq!(
+            tracker.moon_state(PlayerPosition::North),
+            crate::bot::MoonState::Committed
+        );
     }
 }
