@@ -27,6 +27,7 @@ pub enum CliError {
     Json(serde_json::Error),
     InvalidSeat(String),
     InvalidValue { flag: &'static str, value: String },
+    SimulationFailed(String),
 }
 
 impl std::fmt::Display for CliError {
@@ -40,6 +41,7 @@ impl std::fmt::Display for CliError {
             CliError::InvalidValue { flag, value } => {
                 write!(f, "Invalid value for {flag}: {value}")
             }
+            CliError::SimulationFailed(msg) => write!(f, "Simulation failed: {msg}"),
         }
     }
 }
@@ -126,7 +128,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mut file = std::fs::File::create(&out)?;
             let mut written = 0usize;
             for offset in 0..count {
-                let seed = seed_start + offset;
+                let seed = seed_start.wrapping_add(offset);
                 let mut controller = crate::controller::GameController::new_with_seed(
                     Some(seed),
                     PlayerPosition::North,
@@ -205,7 +207,9 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 if ok_small && to_play == seat {
                     break;
                 }
-                let _ = controller.autoplay_one(to_play.next());
+                if controller.autoplay_one(to_play.next()).is_none() {
+                    break;
+                }
             }
             let export = EndgameExport::capture(&controller, seat, Some(seed));
             ensure_parent_dir(&out)?;
@@ -291,7 +295,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mut rows = Vec::new();
             rows.push("seed,seat,legal,top_off,top_on".to_string());
             for i in 0..count {
-                let seed = seed_start + i;
+                let seed = seed_start.wrapping_add(i);
                 if let Some((legal_count, off, on)) = seek_dp_flip_for(seed, seat)? {
                     rows.push(format!(
                         "{}, {:?}, {}, {}, {}",
@@ -391,7 +395,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             // Show Hard planner stats if available
             if matches!(
                 controller.bot_difficulty(),
-                crate::bot::BotDifficulty::FutureHard
+                crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
             ) {
                 if let Some(flags) = hard_flags_summary() {
                     println!("  hard-flags: {}", flags);
@@ -438,7 +442,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             // Optional verbose breakdown for Hard when debug logs are enabled
             if matches!(
                 controller.bot_difficulty(),
-                crate::bot::BotDifficulty::FutureHard
+                crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
             ) && debug_enabled()
             {
                 let legal = controller.legal_moves(seat);
@@ -503,7 +507,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             parse_hard_cli_flags(&mut rest)?;
 
             for i in 0..count {
-                let seed = seed_start + i;
+                let seed = seed_start.wrapping_add(i);
                 let mut controller = crate::controller::GameController::new_with_seed(
                     Some(seed),
                     PlayerPosition::North,
@@ -533,6 +537,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 if matches!(
                     controller.bot_difficulty(),
                     crate::bot::BotDifficulty::FutureHard
+                        | crate::bot::BotDifficulty::SearchLookahead
                 ) {
                     if let Some(flags) = hard_flags_summary() {
                         println!("  hard-flags: {}", flags);
@@ -578,6 +583,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 if matches!(
                     controller.bot_difficulty(),
                     crate::bot::BotDifficulty::FutureHard
+                        | crate::bot::BotDifficulty::SearchLookahead
                 ) && debug_enabled()
                 {
                     let legal = controller.legal_moves(seat);
@@ -639,15 +645,20 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 .ok_or(CliError::MissingArgument(
                     "--export-snapshot <path> [seed] [seat]",
                 ))?;
-            let seed = args
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or_else(rand::random);
-            let seat = args
-                .next()
-                .map(|s| parse_seat(&s))
-                .transpose()?
-                .unwrap_or(PlayerPosition::North);
+            let seed = match args.next() {
+                Some(raw) => raw.parse::<u64>().map_err(|_| CliError::InvalidValue {
+                    flag: "seed",
+                    value: raw,
+                })?,
+                None => rand::random(),
+            };
+            let seat = match args.next() {
+                Some(raw) => parse_seat(&raw)?,
+                None => PlayerPosition::North,
+            };
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnknownCommand(extra));
+            }
             export_snapshot(path, seed, seat)?;
             Ok(CliOutcome::Handled)
         }
@@ -658,15 +669,20 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 .ok_or(CliError::MissingArgument(
                     "--export-seed <path> [seed] [seat]",
                 ))?;
-            let seed = args
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or_else(rand::random);
-            let seat = args
-                .next()
-                .map(|s| parse_seat(&s))
-                .transpose()?
-                .unwrap_or(PlayerPosition::North);
+            let seed = match args.next() {
+                Some(raw) => raw.parse::<u64>().map_err(|_| CliError::InvalidValue {
+                    flag: "seed",
+                    value: raw,
+                })?,
+                None => rand::random(),
+            };
+            let seat = match args.next() {
+                Some(raw) => parse_seat(&raw)?,
+                None => PlayerPosition::North,
+            };
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnknownCommand(extra));
+            }
             export_seed_snapshot(path, seed, seat)?;
             Ok(CliOutcome::Handled)
         }
@@ -726,7 +742,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             );
             if matches!(
                 controller.bot_difficulty(),
-                crate::bot::BotDifficulty::FutureHard
+                crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
             ) {
                 if let Some(flags) = hard_flags_summary() {
                     println!("  hard-flags: {}", flags);
@@ -743,7 +759,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             if matches!(
                 controller.bot_difficulty(),
-                crate::bot::BotDifficulty::FutureHard
+                crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
             ) && debug_enabled()
             {
                 let legal = controller.legal_moves(seat);
@@ -803,7 +819,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             )?;
 
             for i in 0..count {
-                let seed = seed_start + i;
+                let seed = seed_start.wrapping_add(i);
                 let controller = crate::controller::GameController::new_with_seed(
                     Some(seed),
                     PlayerPosition::North,
@@ -846,43 +862,29 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 .ok_or(CliError::MissingArgument("--compare-once <seed> <seat>"))?;
             parse_hard_cli_flags(&mut args)?;
 
-            // Normal
-            let mut normal =
+            // Advance a single controller to `seat`'s turn, then evaluate both difficulties
+            // on the exact same board position.
+            let mut controller =
                 crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
-            normal.set_bot_difficulty(crate::bot::BotDifficulty::NormalHeuristic);
-            if normal.in_passing_phase() {
-                if let Some(cards) = normal.simple_pass_for(seat) {
-                    let _ = normal.submit_pass(seat, cards);
+            controller.set_bot_difficulty(crate::bot::BotDifficulty::NormalHeuristic);
+            if controller.in_passing_phase() {
+                if let Some(cards) = controller.simple_pass_for(seat) {
+                    let _ = controller.submit_pass(seat, cards);
                 }
-                let _ = normal.submit_auto_passes_for_others(seat);
-                let _ = normal.resolve_passes();
+                let _ = controller.submit_auto_passes_for_others(seat);
+                let _ = controller.resolve_passes();
             }
-            while !normal.in_passing_phase() && normal.expected_to_play() != seat {
-                if normal.autoplay_one(seat).is_none() {
+            while !controller.in_passing_phase() && controller.expected_to_play() != seat {
+                if controller.autoplay_one(seat).is_none() {
                     break;
                 }
             }
-            let normal_expl = normal.explain_candidates_for(seat);
-            let normal_top = normal_expl.iter().max_by_key(|(_, s)| *s).map(|(c, _)| *c);
+            let normal_expl = controller.explain_candidates_for(seat);
+            let normal_top = normal_expl.first().map(|(c, _)| *c);
 
-            // Hard
-            let mut hard =
-                crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
-            hard.set_bot_difficulty(crate::bot::BotDifficulty::FutureHard);
-            if hard.in_passing_phase() {
-                if let Some(cards) = hard.simple_pass_for(seat) {
-                    let _ = hard.submit_pass(seat, cards);
-                }
-                let _ = hard.submit_auto_passes_for_others(seat);
-                let _ = hard.resolve_passes();
-            }
-            while !hard.in_passing_phase() && hard.expected_to_play() != seat {
-                if hard.autoplay_one(seat).is_none() {
-                    break;
-                }
-            }
-            let hard_expl = hard.explain_candidates_for(seat);
-            let hard_top = hard_expl.iter().max_by_key(|(_, s)| *s).map(|(c, _)| *c);
+            controller.set_bot_difficulty(crate::bot::BotDifficulty::FutureHard);
+            let hard_expl = controller.explain_candidates_for(seat);
+            let hard_top = hard_expl.first().map(|(c, _)| *c);
 
             println!("Compare {:?} (seed {}):", seat, seed);
             println!(
@@ -905,8 +907,8 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 );
             }
             if debug_enabled() {
-                let legal = hard.legal_moves(seat);
-                let ctx = hard.bot_context(seat);
+                let legal = controller.legal_moves(seat);
+                let ctx = controller.bot_context(seat);
                 let verbose = crate::bot::PlayPlannerHard::explain_candidates_verbose(&legal, &ctx);
                 println!("  hard-verbose (card base cont total):");
                 for (c, b, cont, t) in verbose {
@@ -993,53 +995,35 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 "seed,seat,diffA,diffB,diffA_top,diffB_top,agree,diffB_scanned,diffB_elapsed_ms\n",
             );
             for i in 0..count {
-                let seed = seed_start + i;
+                let seed = seed_start.wrapping_add(i);
 
-                let mut ctrl_a = crate::controller::GameController::new_with_seed(
+                let mut controller = crate::controller::GameController::new_with_seed(
                     Some(seed),
                     PlayerPosition::North,
                 );
-                ctrl_a.set_bot_difficulty(diff_a);
-                if ctrl_a.in_passing_phase() {
-                    if let Some(cards) = ctrl_a.simple_pass_for(seat) {
-                        let _ = ctrl_a.submit_pass(seat, cards);
+                controller.set_bot_difficulty(diff_a);
+                if controller.in_passing_phase() {
+                    if let Some(cards) = controller.simple_pass_for(seat) {
+                        let _ = controller.submit_pass(seat, cards);
                     }
-                    let _ = ctrl_a.submit_auto_passes_for_others(seat);
-                    let _ = ctrl_a.resolve_passes();
+                    let _ = controller.submit_auto_passes_for_others(seat);
+                    let _ = controller.resolve_passes();
                 }
-                while !ctrl_a.in_passing_phase() && ctrl_a.expected_to_play() != seat {
-                    if ctrl_a.autoplay_one(seat).is_none() {
+                while !controller.in_passing_phase() && controller.expected_to_play() != seat {
+                    if controller.autoplay_one(seat).is_none() {
                         break;
                     }
                 }
-                let diff_a_top = ctrl_a
+                let diff_a_top = controller
                     .explain_candidates_for(seat)
-                    .iter()
-                    .max_by_key(|(_, s)| *s)
+                    .first()
                     .map(|(c, _)| c.to_string())
                     .unwrap_or_else(|| "(none)".to_string());
 
-                let mut ctrl_b = crate::controller::GameController::new_with_seed(
-                    Some(seed),
-                    PlayerPosition::North,
-                );
-                ctrl_b.set_bot_difficulty(diff_b);
-                if ctrl_b.in_passing_phase() {
-                    if let Some(cards) = ctrl_b.simple_pass_for(seat) {
-                        let _ = ctrl_b.submit_pass(seat, cards);
-                    }
-                    let _ = ctrl_b.submit_auto_passes_for_others(seat);
-                    let _ = ctrl_b.resolve_passes();
-                }
-                while !ctrl_b.in_passing_phase() && ctrl_b.expected_to_play() != seat {
-                    if ctrl_b.autoplay_one(seat).is_none() {
-                        break;
-                    }
-                }
-                let diff_b_top_card = ctrl_b
+                controller.set_bot_difficulty(diff_b);
+                let diff_b_top_card = controller
                     .explain_candidates_for(seat)
-                    .iter()
-                    .max_by_key(|(_, s)| *s)
+                    .first()
                     .map(|(c, _)| *c);
                 let diff_b_top = diff_b_top_card
                     .map(|c| c.to_string())
@@ -1113,7 +1097,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mut stats_obj = serde_json::Value::Null;
             if matches!(
                 controller.bot_difficulty(),
-                crate::bot::BotDifficulty::FutureHard
+                crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
             ) && let Some(stats) = crate::bot::search::last_stats()
             {
                 let mut stats_map = serde_json::Map::new();
@@ -1186,7 +1170,8 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 stats_obj = serde_json::Value::Object(stats_map);
             }
             let weights = match controller.bot_difficulty() {
-                crate::bot::BotDifficulty::FutureHard => serde_json::json!({
+                crate::bot::BotDifficulty::FutureHard
+                | crate::bot::BotDifficulty::SearchLookahead => serde_json::json!({
                     "normal": crate::bot::debug_weights_string(),
                     "hard": crate::bot::debug_hard_weights_string(),
                 }),
@@ -1196,7 +1181,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             };
             let verbose = if matches!(
                 controller.bot_difficulty(),
-                crate::bot::BotDifficulty::FutureHard
+                crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
             ) {
                 let legal = controller.legal_moves(seat);
                 let ctx = controller.bot_context(seat);
@@ -1250,7 +1235,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
 
             let mut samples: Vec<u128> = Vec::new();
             for i in 0..count {
-                let seed = seed_start + i;
+                let seed = seed_start.wrapping_add(i);
                 let mut controller = crate::controller::GameController::new_with_seed(
                     Some(seed),
                     PlayerPosition::North,
@@ -1292,9 +1277,12 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 p95
             );
             let thr = match difficulty {
-                crate::bot::BotDifficulty::FutureHard => std::env::var("MDH_BENCH_WARN_US_HARD")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok()),
+                crate::bot::BotDifficulty::FutureHard
+                | crate::bot::BotDifficulty::SearchLookahead => {
+                    std::env::var("MDH_BENCH_WARN_US_HARD")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                }
                 _ => std::env::var("MDH_BENCH_WARN_US_HEUR")
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok()),
@@ -1391,35 +1379,31 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 rows.push("seed,seat,diffA,diffB,a_pen,b_pen,delta".to_string());
             }
             for i in 0..count {
-                let seed = seed_start + i;
-                let a_pen = simulate_one_round(seed, seat, diff_a)?;
-                let b_pen = simulate_one_round(seed, seat, diff_b)?;
-                let delta = (b_pen as i32) - (a_pen as i32);
+                let seed = seed_start.wrapping_add(i);
+                let a_res = simulate_one_round(seed, seat, diff_a)?;
+                let b_res = simulate_one_round(seed, seat, diff_b)?;
+                let delta = (b_res.penalty as i32) - (a_res.penalty as i32);
                 if include_stats {
-                    let stats = crate::bot::search::last_stats();
-                    let (nudges, nudge_trace) = collect_nudge_metrics(stats.as_ref());
-                    let (scanned, elapsed, dp) = stats
-                        .map(|s| (s.scanned, s.elapsed_ms, s.endgame_dp_hits))
-                        .unwrap_or((0usize, 0u32, 0usize));
+                    let nudge_trace = b_res.format_nudge_trace();
                     rows.push(format!(
                         "{}, {:?}, {:?}, {:?}, {}, {}, {}, {}, {}, {}, {}, {}",
                         seed,
                         seat,
                         diff_a,
                         diff_b,
-                        a_pen,
-                        b_pen,
+                        a_res.penalty,
+                        b_res.penalty,
                         delta,
-                        scanned,
-                        elapsed,
-                        dp,
-                        nudges,
+                        b_res.scanned,
+                        b_res.elapsed_ms,
+                        b_res.endgame_dp_hits,
+                        b_res.nudge_hits,
                         nudge_trace
                     ));
                 } else {
                     rows.push(format!(
                         "{}, {:?}, {:?}, {:?}, {}, {}, {}",
-                        seed, seat, diff_a, diff_b, a_pen, b_pen, delta
+                        seed, seat, diff_a, diff_b, a_res.penalty, b_res.penalty, delta
                     ));
                 }
             }
@@ -1532,20 +1516,24 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 rows.push("seed,seat,mix,pen".to_string());
             }
             for i in 0..count {
-                let seed = seed_start + i;
-                let pen = simulate_one_round_mixed(seed, seat, diffs)?;
+                let seed = seed_start.wrapping_add(i);
+                let res = simulate_one_round_mixed(seed, seat, diffs)?;
                 if include_stats {
-                    let stats = crate::bot::search::last_stats();
-                    let (nudges, nudge_trace) = collect_nudge_metrics(stats.as_ref());
-                    let (scanned, elapsed, dp) = stats
-                        .map(|s| (s.scanned, s.elapsed_ms, s.endgame_dp_hits))
-                        .unwrap_or((0usize, 0u32, 0usize));
+                    let nudge_trace = res.format_nudge_trace();
                     rows.push(format!(
                         "{}, {:?}, {}, {}, {}, {}, {}, {}, {}",
-                        seed, seat, mix, pen, scanned, elapsed, dp, nudges, nudge_trace
+                        seed,
+                        seat,
+                        mix,
+                        res.penalty,
+                        res.scanned,
+                        res.elapsed_ms,
+                        res.endgame_dp_hits,
+                        res.nudge_hits,
+                        nudge_trace
                     ));
                 } else {
-                    rows.push(format!("{}, {:?}, {}, {}", seed, seat, mix, pen));
+                    rows.push(format!("{}, {:?}, {}, {}", seed, seat, mix, res.penalty));
                 }
             }
             if let Some(path) = out_path {
@@ -1666,19 +1654,23 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     continue;
                 }
                 if let Ok(seed) = s.parse::<u64>() {
-                    let pen = simulate_one_round_mixed(seed, seat, diffs)?;
+                    let res = simulate_one_round_mixed(seed, seat, diffs)?;
                     if include_stats {
-                        let stats = crate::bot::search::last_stats();
-                        let (nudges, nudge_trace) = collect_nudge_metrics(stats.as_ref());
-                        let (scanned, elapsed, dp) = stats
-                            .map(|s| (s.scanned, s.elapsed_ms, s.endgame_dp_hits))
-                            .unwrap_or((0usize, 0u32, 0usize));
+                        let nudge_trace = res.format_nudge_trace();
                         rows.push(format!(
                             "{}, {:?}, {}, {}, {}, {}, {}, {}, {}",
-                            seed, seat, mix, pen, scanned, elapsed, dp, nudges, nudge_trace
+                            seed,
+                            seat,
+                            mix,
+                            res.penalty,
+                            res.scanned,
+                            res.elapsed_ms,
+                            res.endgame_dp_hits,
+                            res.nudge_hits,
+                            nudge_trace
                         ));
                     } else {
-                        rows.push(format!("{}, {:?}, {}, {}", seed, seat, mix, pen));
+                        rows.push(format!("{}, {:?}, {}, {}", seed, seat, mix, res.penalty));
                     }
                 }
             }
@@ -1922,16 +1914,20 @@ fn is_shared_cli_flag(flag: &str) -> bool {
 }
 
 fn parse_hard_cli_flags(args: &mut impl Iterator<Item = String>) -> Result<(), CliError> {
+    fn parse_num<T: std::str::FromStr>(
+        args: &mut impl Iterator<Item = String>,
+        flag: &'static str,
+        usage: &'static str,
+    ) -> Result<T, CliError> {
+        let raw = args.next().ok_or(CliError::MissingArgument(usage))?;
+        raw.parse::<T>()
+            .map_err(|_| CliError::InvalidValue { flag, value: raw })
+    }
+
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--think-limit-ms" => {
-                let raw = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--think-limit-ms <ms>"))?;
-                let ms = raw.parse::<u64>().map_err(|_| CliError::InvalidValue {
-                    flag: "--think-limit-ms",
-                    value: raw.clone(),
-                })?;
+                let ms: u32 = parse_num(args, "--think-limit-ms", "--think-limit-ms <ms>")?;
                 unsafe { std::env::set_var("MDH_THINK_LIMIT_MS", ms.to_string()) }
             }
             "--think-limit" => {
@@ -1969,71 +1965,84 @@ fn parse_hard_cli_flags(args: &mut impl Iterator<Item = String>) -> Result<(), C
             },
             "--hard-deterministic" => unsafe { std::env::set_var("MDH_HARD_DETERMINISTIC", "1") },
             "--hard-steps" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-steps <n>"))?;
-                unsafe { std::env::set_var("MDH_HARD_TEST_STEPS", v) }
+                let v: usize = parse_num(args, "--hard-steps", "--hard-steps <n>")?;
+                unsafe { std::env::set_var("MDH_HARD_TEST_STEPS", v.to_string()) }
             }
             "--hard-det" | "--hard-det-enable" => unsafe {
                 std::env::set_var("MDH_HARD_DET_ENABLE", "1")
             },
             "--hard-det-k" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-det-k <n>"))?;
-                unsafe { std::env::set_var("MDH_HARD_DET_SAMPLE_K", v) }
+                let v: usize = parse_num(args, "--hard-det-k", "--hard-det-k <n>")?;
+                unsafe { std::env::set_var("MDH_HARD_DET_SAMPLE_K", v.to_string()) }
             }
             "--hard-det-probe" => unsafe { std::env::set_var("MDH_HARD_DET_PROBE_WIDE_LIKE", "1") },
             "--hard-phaseb-topk" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-phaseb-topk <k>"))?;
-                unsafe { std::env::set_var("MDH_HARD_PHASEB_TOPK", v) }
+                let v: usize = parse_num(args, "--hard-phaseb-topk", "--hard-phaseb-topk <k>")?;
+                unsafe { std::env::set_var("MDH_HARD_PHASEB_TOPK", v.to_string()) }
             }
             "--hard-branch-limit" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-branch-limit <n>"))?;
-                unsafe { std::env::set_var("MDH_HARD_BRANCH_LIMIT", v) }
+                let v: usize = parse_num(args, "--hard-branch-limit", "--hard-branch-limit <n>")?;
+                unsafe { std::env::set_var("MDH_HARD_BRANCH_LIMIT", v.to_string()) }
             }
             "--hard-next-branch-limit" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-next-branch-limit <n>"))?;
-                unsafe { std::env::set_var("MDH_HARD_NEXT_BRANCH_LIMIT", v) }
+                let v: usize = parse_num(
+                    args,
+                    "--hard-next-branch-limit",
+                    "--hard-next-branch-limit <n>",
+                )?;
+                unsafe { std::env::set_var("MDH_HARD_NEXT_BRANCH_LIMIT", v.to_string()) }
             }
             "--hard-time-cap-ms" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-time-cap-ms <ms>"))?;
-                unsafe { std::env::set_var("MDH_HARD_TIME_CAP_MS", v) }
+                let v: u64 = parse_num(args, "--hard-time-cap-ms", "--hard-time-cap-ms <ms>")?;
+                unsafe { std::env::set_var("MDH_HARD_TIME_CAP_MS", v.to_string()) }
             }
             "--hard-cutoff" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-cutoff <margin>"))?;
-                unsafe { std::env::set_var("MDH_HARD_EARLY_CUTOFF_MARGIN", v) }
+                let v: i32 = parse_num(args, "--hard-cutoff", "--hard-cutoff <margin>")?;
+                unsafe { std::env::set_var("MDH_HARD_EARLY_CUTOFF_MARGIN", v.to_string()) }
             }
             "--hard-cont-boost-gap" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-cont-boost-gap <n>"))?;
-                unsafe { std::env::set_var("MDH_HARD_CONT_BOOST_GAP", v) }
+                let v: i32 = parse_num(args, "--hard-cont-boost-gap", "--hard-cont-boost-gap <n>")?;
+                unsafe { std::env::set_var("MDH_HARD_CONT_BOOST_GAP", v.to_string()) }
             }
             "--hard-cont-boost-factor" => {
-                let v = args
-                    .next()
-                    .ok_or(CliError::MissingArgument("--hard-cont-boost-factor <n>"))?;
-                unsafe { std::env::set_var("MDH_HARD_CONT_BOOST_FACTOR", v) }
+                let v: i32 = parse_num(
+                    args,
+                    "--hard-cont-boost-factor",
+                    "--hard-cont-boost-factor <n>",
+                )?;
+                unsafe { std::env::set_var("MDH_HARD_CONT_BOOST_FACTOR", v.to_string()) }
             }
             "--hard-verbose" => unsafe { std::env::set_var("MDH_HARD_VERBOSE_CONT", "1") },
-            other if other.starts_with("--") => {
+            other => {
                 return Err(CliError::UnknownCommand(other.to_string()));
             }
-            _ => break,
         }
     }
     Ok(())
+}
+
+struct EnvRestoreGuard {
+    entries: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestoreGuard {
+    fn capture(keys: &[&'static str]) -> Self {
+        let entries = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        Self { entries }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        for (k, prev) in &self.entries {
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
 }
 
 fn seek_dp_flip_for(seed: u64, target_seat: PlayerPosition) -> Result<DpFlipResult, CliError> {
@@ -2073,7 +2082,9 @@ fn seek_dp_flip_for(seed: u64, target_seat: PlayerPosition) -> Result<DpFlipResu
         if ok_small && to_play == target_seat {
             break;
         }
-        let _ = controller.autoplay_one(to_play.next());
+        if controller.autoplay_one(to_play.next()).is_none() {
+            return Ok(None);
+        }
     }
     // Build legal set and context
     let legal = controller.legal_moves(target_seat);
@@ -2081,13 +2092,17 @@ fn seek_dp_flip_for(seed: u64, target_seat: PlayerPosition) -> Result<DpFlipResu
         return Ok(None);
     }
     let ctx = controller.bot_context(target_seat);
-    // Toggle DP off, pick choose() top (Hard choose path uses DP when enabled)
+    let _env_guard =
+        EnvRestoreGuard::capture(&["MDH_ENDGAME_SOLVER_ENABLED", "MDH_HARD_ENDGAME_DP_ENABLE"]);
+    // Toggle endgame solver & micro-DP off, pick choose() top
     unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
+        std::env::set_var("MDH_ENDGAME_SOLVER_ENABLED", "0");
+        std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "0");
     }
     let off_top = crate::bot::PlayPlannerHard::choose(&legal, &ctx).map(|c| c.to_string());
-    // DP on, pick choose() top
+    // Toggle endgame solver & micro-DP on, pick choose() top
     unsafe {
+        std::env::set_var("MDH_ENDGAME_SOLVER_ENABLED", "1");
         std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
     }
     let on_top = crate::bot::PlayPlannerHard::choose(&legal, &ctx).map(|c| c.to_string());
@@ -2103,11 +2118,64 @@ fn round_score_delta_for_seat(penalties: [u8; 4], seat: PlayerPosition) -> u8 {
     board.score(seat) as u8
 }
 
+struct RoundSimOutcome {
+    penalty: u8,
+    scanned: usize,
+    elapsed_ms: u32,
+    endgame_dp_hits: usize,
+    nudge_hits: usize,
+    nudge_trace: std::collections::BTreeMap<String, usize>,
+}
+
+impl RoundSimOutcome {
+    fn format_nudge_trace(&self) -> String {
+        if self.nudge_trace.is_empty() {
+            String::new()
+        } else {
+            self.nudge_trace
+                .iter()
+                .map(|(reason, count)| format!("{reason}:{count}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        }
+    }
+}
+
+fn accumulate_move_stats(
+    active_diff: crate::bot::BotDifficulty,
+    had_choice: bool,
+    scanned: &mut usize,
+    elapsed_ms: &mut u32,
+    endgame_dp_hits: &mut usize,
+    nudge_hits: &mut usize,
+    nudge_trace: &mut std::collections::BTreeMap<String, usize>,
+) {
+    if !had_choice
+        || !matches!(
+            active_diff,
+            crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead
+        )
+    {
+        return;
+    }
+    if let Some(st) = crate::bot::search::last_stats() {
+        *scanned = scanned.saturating_add(st.scanned);
+        *elapsed_ms = elapsed_ms.saturating_add(st.elapsed_ms);
+        *endgame_dp_hits = endgame_dp_hits.saturating_add(st.endgame_dp_hits);
+        *nudge_hits = nudge_hits.saturating_add(st.planner_nudge_hits);
+        if let Some(ref trace) = st.planner_nudge_trace {
+            for (reason, count) in trace {
+                *nudge_trace.entry(reason.clone()).or_insert(0) += *count;
+            }
+        }
+    }
+}
+
 fn simulate_one_round(
     seed: u64,
     seat: PlayerPosition,
     difficulty: crate::bot::BotDifficulty,
-) -> Result<u8, CliError> {
+) -> Result<RoundSimOutcome, CliError> {
     let mut controller =
         crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
     controller.set_bot_difficulty(difficulty);
@@ -2118,27 +2186,50 @@ fn simulate_one_round(
         let _ = controller.submit_auto_passes_for_others(seat);
         let _ = controller.resolve_passes();
     }
+    let mut scanned = 0usize;
+    let mut elapsed_ms = 0u32;
+    let mut endgame_dp_hits = 0usize;
+    let mut nudge_hits = 0usize;
+    let mut nudge_trace = std::collections::BTreeMap::new();
     while !controller.is_round_ready_for_scoring() {
         let to_play = controller.expected_to_play();
+        let had_choice = controller.legal_moves(to_play).len() > 1;
         if !matches!(
             controller.autoplay_one_with_status(to_play.next()),
             crate::controller::AutoplayOutcome::Played(_, _)
         ) {
-            // No progress (timeout or no legal); bail out to avoid hang.
             break;
         }
+        accumulate_move_stats(
+            difficulty,
+            had_choice,
+            &mut scanned,
+            &mut elapsed_ms,
+            &mut endgame_dp_hits,
+            &mut nudge_hits,
+            &mut nudge_trace,
+        );
     }
-    Ok(round_score_delta_for_seat(
-        controller.penalties_this_round(),
-        seat,
-    ))
+    if !controller.is_round_ready_for_scoring() {
+        return Err(CliError::SimulationFailed(format!(
+            "round did not complete for seed {seed} ({difficulty:?})"
+        )));
+    }
+    Ok(RoundSimOutcome {
+        penalty: round_score_delta_for_seat(controller.penalties_this_round(), seat),
+        scanned,
+        elapsed_ms,
+        endgame_dp_hits,
+        nudge_hits,
+        nudge_trace,
+    })
 }
 
 fn simulate_one_round_mixed(
     seed: u64,
     seat: PlayerPosition,
     diffs: [crate::bot::BotDifficulty; 4],
-) -> Result<u8, CliError> {
+) -> Result<RoundSimOutcome, CliError> {
     let mut controller =
         crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
     // Passing: submit each seat's pass using that seat's own difficulty.
@@ -2151,20 +2242,45 @@ fn simulate_one_round_mixed(
         }
         let _ = controller.resolve_passes();
     }
+    let mut scanned = 0usize;
+    let mut elapsed_ms = 0u32;
+    let mut endgame_dp_hits = 0usize;
+    let mut nudge_hits = 0usize;
+    let mut nudge_trace = std::collections::BTreeMap::new();
     while !controller.is_round_ready_for_scoring() {
         let to_play = controller.expected_to_play();
-        controller.set_bot_difficulty(diffs[to_play.index()]);
+        let active_diff = diffs[to_play.index()];
+        controller.set_bot_difficulty(active_diff);
+        let had_choice = controller.legal_moves(to_play).len() > 1;
         if !matches!(
             controller.autoplay_one_with_status(to_play.next()),
             crate::controller::AutoplayOutcome::Played(_, _)
         ) {
             break;
         }
+        accumulate_move_stats(
+            active_diff,
+            had_choice,
+            &mut scanned,
+            &mut elapsed_ms,
+            &mut endgame_dp_hits,
+            &mut nudge_hits,
+            &mut nudge_trace,
+        );
     }
-    Ok(round_score_delta_for_seat(
-        controller.penalties_this_round(),
-        seat,
-    ))
+    if !controller.is_round_ready_for_scoring() {
+        return Err(CliError::SimulationFailed(format!(
+            "mixed round did not complete for seed {seed}"
+        )));
+    }
+    Ok(RoundSimOutcome {
+        penalty: round_score_delta_for_seat(controller.penalties_this_round(), seat),
+        scanned,
+        elapsed_ms,
+        endgame_dp_hits,
+        nudge_hits,
+        nudge_trace,
+    })
 }
 
 fn format_nudge_trace_summary(trace: Option<&Vec<(String, usize)>>) -> String {
@@ -2176,23 +2292,6 @@ fn format_nudge_trace_summary(trace: Option<&Vec<(String, usize)>>) -> String {
             .join("|"),
         _ => String::new(),
     }
-}
-
-fn collect_nudge_metrics(stats: Option<&crate::bot::search::Stats>) -> (usize, String) {
-    if let Some(s) = stats {
-        let hits = s.planner_nudge_hits;
-        let summary = match s.planner_nudge_trace.as_ref() {
-            Some(trace) => format_nudge_trace_summary(Some(trace)),
-            None => String::new(),
-        };
-        if hits > 0 || !summary.is_empty() {
-            return (hits, summary);
-        }
-    }
-    let hits = crate::bot::play::take_hard_nudge_hits();
-    let summary =
-        format_nudge_trace_summary(crate::bot::play::take_hard_nudge_trace_summary().as_ref());
-    (hits, summary)
 }
 
 fn hard_flags_summary() -> Option<String> {

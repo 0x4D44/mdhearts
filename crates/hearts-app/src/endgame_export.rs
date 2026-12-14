@@ -11,7 +11,7 @@ use hearts_core::model::suit::Suit;
 use hearts_core::model::trick::{Play, Trick};
 use serde::{Deserialize, Serialize};
 use std::array;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 const fn legacy_version() -> u32 {
@@ -51,6 +51,8 @@ pub struct EndgameExport {
     pub moon_states: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub voids: Option<BTreeMap<String, [bool; 4]>>,
+    #[serde(default)]
+    pub pass_submissions: Option<[Option<[String; 3]>; 4]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -95,6 +97,9 @@ pub enum EndgameLoadError {
     UnknownMoonState(String),
     MissingField(&'static str),
     TrickOutOfOrder,
+    DuplicateCard(String),
+    InvalidTrick(&'static str),
+    InvalidPassingState(&'static str),
 }
 
 impl fmt::Display for EndgameLoadError {
@@ -111,6 +116,11 @@ impl fmt::Display for EndgameLoadError {
             EndgameLoadError::UnknownMoonState(m) => write!(f, "unknown moon state '{m}'"),
             EndgameLoadError::MissingField(name) => write!(f, "missing field {name}"),
             EndgameLoadError::TrickOutOfOrder => write!(f, "invalid trick order in export"),
+            EndgameLoadError::DuplicateCard(c) => write!(f, "duplicate card '{c}' in export"),
+            EndgameLoadError::InvalidTrick(msg) => write!(f, "invalid trick in export: {msg}"),
+            EndgameLoadError::InvalidPassingState(msg) => {
+                write!(f, "invalid passing state in export: {msg}")
+            }
         }
     }
 }
@@ -151,6 +161,19 @@ impl EndgameExport {
             voids.insert(seat_key(seat).to_string(), suit_voids);
         }
 
+        let pass_submissions = match round.phase() {
+            RoundPhase::Passing(ps) => {
+                let mut subs: [Option<[String; 3]>; 4] = array::from_fn(|_| None);
+                for seat in PlayerPosition::LOOP.iter().copied() {
+                    if let Some(cards) = ps.submissions()[seat.index()] {
+                        subs[seat.index()] = Some(cards.map(|c| c.to_string()));
+                    }
+                }
+                Some(subs)
+            }
+            RoundPhase::Playing => None,
+        };
+
         Self {
             version: 2,
             seed,
@@ -172,6 +195,7 @@ impl EndgameExport {
             next_to_play: Some(format!("{:?}", next_to_play)),
             moon_states: Some(moon_states),
             voids: Some(voids),
+            pass_submissions,
         }
     }
 
@@ -195,6 +219,7 @@ impl EndgameExport {
             return Err(EndgameLoadError::MissingField("hands"));
         }
 
+        let mut seen_cards = HashSet::new();
         let mut parsed_cards: [Vec<Card>; 4] = array::from_fn(|_| Vec::new());
         for seat in PlayerPosition::LOOP.iter().copied() {
             let key = seat_key(seat);
@@ -202,10 +227,14 @@ impl EndgameExport {
                 .hands
                 .get(key)
                 .ok_or(EndgameLoadError::MissingField("hands"))?;
-            let cards = texts
-                .iter()
-                .map(|text| parse_card(text))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut cards = Vec::with_capacity(texts.len());
+            for text in texts {
+                let card = parse_card(text)?;
+                if !seen_cards.insert(card) {
+                    return Err(EndgameLoadError::DuplicateCard(card.to_string()));
+                }
+                cards.push(card);
+            }
             parsed_cards[seat.index()] = cards;
         }
         let hands_array: [Hand; 4] = parsed_cards.map(Hand::with_cards);
@@ -215,12 +244,34 @@ impl EndgameExport {
         } else {
             Trick::new(parse_seat(&self.leader)?)
         };
+        if current_trick.is_complete() {
+            return Err(EndgameLoadError::InvalidTrick(
+                "current_trick must not have 4 plays",
+            ));
+        }
+        for play in current_trick.plays() {
+            if !seen_cards.insert(play.card) {
+                return Err(EndgameLoadError::DuplicateCard(play.card.to_string()));
+            }
+        }
 
         let completed_tricks: Vec<Trick> = self
             .completed_tricks
             .iter()
             .map(trick_from_export)
             .collect::<Result<_, _>>()?;
+        for trick in &completed_tricks {
+            if !trick.is_complete() {
+                return Err(EndgameLoadError::InvalidTrick(
+                    "completed_tricks entry must have 4 plays",
+                ));
+            }
+            for play in trick.plays() {
+                if !seen_cards.insert(play.card) {
+                    return Err(EndgameLoadError::DuplicateCard(play.card.to_string()));
+                }
+            }
+        }
 
         let phase = match self
             .phase
@@ -235,7 +286,41 @@ impl EndgameExport {
                         passing_direction.as_str().to_string(),
                     ));
                 }
-                RoundPhase::Passing(PassingState::new(passing_direction))
+                if !completed_tricks.is_empty() || !current_trick.plays().is_empty() {
+                    return Err(EndgameLoadError::InvalidPassingState(
+                        "passing phase cannot contain trick plays",
+                    ));
+                }
+                let mut parsed_subs: [Option<[Card; 3]>; 4] = [None; 4];
+                if let Some(subs) = &self.pass_submissions {
+                    for (seat_idx, sub) in subs.iter().enumerate() {
+                        if let Some([c0, c1, c2]) = sub {
+                            if hands_array[seat_idx].len() + 3 > 13 {
+                                return Err(EndgameLoadError::InvalidPassingState(
+                                    "hand plus pass submission exceeds 13 cards",
+                                ));
+                            }
+                            let cards = [parse_card(c0)?, parse_card(c1)?, parse_card(c2)?];
+                            for card in cards {
+                                if !seen_cards.insert(card) {
+                                    return Err(EndgameLoadError::DuplicateCard(card.to_string()));
+                                }
+                            }
+                            parsed_subs[seat_idx] = Some(cards);
+                        }
+                    }
+                    RoundPhase::Passing(PassingState::with_submissions(
+                        passing_direction,
+                        parsed_subs,
+                    ))
+                } else {
+                    if hands_array.iter().any(|h| h.len() != 13) {
+                        return Err(EndgameLoadError::InvalidPassingState(
+                            "mid-passing export missing pass_submissions",
+                        ));
+                    }
+                    RoundPhase::Passing(PassingState::new(passing_direction))
+                }
             }
             Some(_) => {
                 return Err(EndgameLoadError::UnknownPhase(

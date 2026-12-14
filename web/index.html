@@ -30,8 +30,8 @@
       </select>
       <button class="btn primary" id="btn-new-match" type="button">New Match</button>
       <button class="btn gold" id="btn-hint" type="button" title="Ask the AI to evaluate your hand">Hint</button>
-      <button class="btn" id="btn-reveal" type="button" title="Reveal all 4 hands">Reveal</button>
-      <button class="btn active" id="btn-toggle-inspector" type="button" title="Toggle AI Inspector &amp; Lab">Inspector</button>
+      <button class="btn" id="btn-reveal" type="button" aria-pressed="false" title="Reveal all 4 hands">Reveal</button>
+      <button class="btn active" id="btn-toggle-inspector" type="button" aria-pressed="true" title="Toggle AI Inspector &amp; Lab">Inspector</button>
     </div>
   </header>
 
@@ -107,7 +107,7 @@
 
       <!-- Round / Match Summary Modal -->
       <div class="overlay" id="summary-overlay" hidden>
-        <div class="modal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="summary-title" tabindex="-1">
           <h2 id="summary-title">Round Complete</h2>
           <div id="summary-body"></div>
           <div class="form-row">
@@ -121,14 +121,14 @@
     <!-- AI Inspector & Match Lab -->
     <aside class="inspector" id="inspector" aria-label="AI Inspector and Match Lab">
       <nav class="tab-bar" role="tablist">
-        <button class="tab-btn active" data-tab="ai" role="tab" aria-selected="true" type="button">AI Brain</button>
-        <button class="tab-btn" data-tab="tracker" role="tab" aria-selected="false" type="button">Tracker</button>
-        <button class="tab-btn" data-tab="scores" role="tab" aria-selected="false" type="button">Scores</button>
-        <button class="tab-btn" data-tab="lab" role="tab" aria-selected="false" type="button">Lab</button>
+        <button class="tab-btn active" id="tab-btn-ai" data-tab="ai" role="tab" aria-selected="true" aria-controls="tab-ai" type="button">AI Brain</button>
+        <button class="tab-btn" id="tab-btn-tracker" data-tab="tracker" role="tab" aria-selected="false" aria-controls="tab-tracker" type="button">Tracker</button>
+        <button class="tab-btn" id="tab-btn-scores" data-tab="scores" role="tab" aria-selected="false" aria-controls="tab-scores" type="button">Scores</button>
+        <button class="tab-btn" id="tab-btn-lab" data-tab="lab" role="tab" aria-selected="false" aria-controls="tab-lab" type="button">Lab</button>
       </nav>
 
       <!-- Tab 1: AI Brain -->
-      <div class="tab-pane active" id="tab-ai">
+      <div class="tab-pane active" id="tab-ai" role="tabpanel" aria-labelledby="tab-btn-ai">
         <div class="card-box">
           <h3>
             <span>Move Evaluator</span>
@@ -166,7 +166,7 @@
       </div>
 
       <!-- Tab 2: Tracker & Beliefs -->
-      <div class="tab-pane" id="tab-tracker">
+      <div class="tab-pane" id="tab-tracker" role="tabpanel" aria-labelledby="tab-btn-tracker">
         <div class="card-box">
           <h3>
             <span>Unseen &amp; Belief State</span>
@@ -182,7 +182,7 @@
       </div>
 
       <!-- Tab 3: Scoreboard -->
-      <div class="tab-pane" id="tab-scores">
+      <div class="tab-pane" id="tab-scores" role="tabpanel" aria-labelledby="tab-btn-scores">
         <div class="card-box">
           <h3><span>Match Standings (to 100)</span></h3>
           <div class="data-table-wrap" id="scoreboard-table"></div>
@@ -190,7 +190,7 @@
       </div>
 
       <!-- Tab 4: Match Lab & Config -->
-      <div class="tab-pane" id="tab-lab">
+      <div class="tab-pane" id="tab-lab" role="tabpanel" aria-labelledby="tab-btn-lab">
         <div class="card-box">
           <h3><span>Seed &amp; Replay</span></h3>
           <div class="form-row">
@@ -214,7 +214,7 @@
           </div>
           <div class="form-row">
             <label for="think-limit">Think limit (ms)</label>
-            <input class="input" id="think-limit" type="number" min="0" max="10000" step="100" value="1500" style="width:90px" />
+            <input class="input" id="think-limit" type="number" min="0" max="60000" step="100" value="1500" style="width:90px" />
           </div>
           <div class="form-row">
             <label for="bot-delay">Bot pace (ms)</label>

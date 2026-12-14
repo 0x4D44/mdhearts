@@ -150,7 +150,10 @@ function render() {
   hp.textContent = st.hearts_broken ? "♥ Hearts Broken" : "Hearts Unbroken";
   hp.classList.toggle("hearts-broken", st.hearts_broken);
   $("pill-seed").textContent = `Seed ${st.seed}`;
-  $("input-seed").value = String(st.seed);
+  const seedInput = $("input-seed");
+  if (seedInput && document.activeElement !== seedInput) {
+    seedInput.value = String(st.seed);
+  }
 
   // Sync per-seat difficulty dropdowns
   SEATS.forEach((seat, idx) => {
@@ -191,6 +194,7 @@ function render() {
   $("label-south").textContent = st.human_seat === "south" ? "South (You)" : "South (Bot)";
   $("select-mode").value = st.human_seat === "south" ? "south" : "watch";
   $("btn-reveal").classList.toggle("active", ui.revealHands);
+  $("btn-reveal").setAttribute("aria-pressed", String(ui.revealHands));
   const thinkInput = $("think-limit");
   if (thinkInput && document.activeElement !== thinkInput) {
     thinkInput.value = String(st.think_limit_ms ?? 1500);
@@ -326,7 +330,7 @@ function renderActionBar(st) {
     autoBtn.className = "btn";
     autoBtn.textContent = "Auto Pass";
     autoBtn.disabled = ui.busy;
-    autoBtn.addEventListener("click", onAutoPass);
+    autoBtn.addEventListener("click", () => onAutoPass(false));
     bar.appendChild(autoBtn);
   } else if (st.phase === "playing" && st.human_seat === null) {
     const playPause = document.createElement("button");
@@ -335,6 +339,7 @@ function renderActionBar(st) {
     playPause.textContent = ui.watchPaused ? "Resume Bots" : "Pause Bots";
     playPause.addEventListener("click", () => {
       ui.watchPaused = !ui.watchPaused;
+      ui.loopToken++;
       render();
       if (!ui.watchPaused) pumpBots();
     });
@@ -347,14 +352,20 @@ function renderActionBar(st) {
     stepBtn.disabled = ui.busy;
     stepBtn.addEventListener("click", async () => {
       ui.watchPaused = true;
+      ui.loopToken++;
       await stepSingleBot();
     });
     bar.appendChild(stepBtn);
   } else if (st.phase === "round_over") {
+    const { endsMatch, isTiebreaker } = roundEndInfo(st);
     const nextBtn = document.createElement("button");
     nextBtn.type = "button";
     nextBtn.className = "btn primary";
-    nextBtn.textContent = "Score & Deal Next Round";
+    nextBtn.textContent = endsMatch
+      ? "Finish Match"
+      : isTiebreaker
+        ? "Play Tiebreaker Round"
+        : "Score & Deal Next Round";
     nextBtn.disabled = ui.busy;
     nextBtn.addEventListener("click", onFinishRound);
     bar.appendChild(nextBtn);
@@ -500,6 +511,20 @@ function appliedRoundDeltas(penalties) {
   return penalties.slice();
 }
 
+function roundEndInfo(st) {
+  const roundDeltas = appliedRoundDeltas(st.penalties_this_round);
+  const totals = st.standings.map((s, i) => s + roundDeltas[i]);
+  const anyOver100 = totals.some((t) => t >= 100);
+  const minScore = Math.min(...totals);
+  const uniqueMin = totals.filter((t) => t === minScore).length === 1;
+  return {
+    roundDeltas,
+    totals,
+    endsMatch: anyOver100 && uniqueMin,
+    isTiebreaker: anyOver100 && !uniqueMin,
+  };
+}
+
 function renderScoreboard(st) {
   const hist = st.round_history || [];
   const rows = hist
@@ -562,6 +587,7 @@ function renderSummaryOverlay(st) {
     return;
   }
 
+  const wasHidden = overlay.hidden;
   overlay.hidden = false;
   const title = $("summary-title");
   const body = $("summary-body");
@@ -570,6 +596,7 @@ function renderSummaryOverlay(st) {
 
   let roundDeltas;
   let totals;
+  let tieNote = "";
   if (st.phase === "match_over") {
     const last = (st.round_history || []).at(-1);
     roundDeltas = last ? last.deltas : appliedRoundDeltas(st.penalties_this_round);
@@ -578,13 +605,22 @@ function renderSummaryOverlay(st) {
     nextBtn.textContent = "New Match";
   } else {
     const moonIdx = st.penalties_this_round.findIndex((p) => p === 26);
-    roundDeltas = appliedRoundDeltas(st.penalties_this_round);
-    totals = st.standings.map((s, i) => s + roundDeltas[i]);
+    const info = roundEndInfo(st);
+    roundDeltas = info.roundDeltas;
+    totals = info.totals;
     title.textContent =
       moonIdx >= 0
         ? `Round ${st.round_number} — 🌙 ${SEAT_LABEL[SEATS[moonIdx]]} Shot the Moon!`
         : `Round ${st.round_number} Complete`;
-    nextBtn.textContent = totals.some((t) => t >= 100) ? "Finish Match" : "Next Round";
+    nextBtn.textContent = info.endsMatch
+      ? "Finish Match"
+      : info.isTiebreaker
+        ? "Play Tiebreaker Round"
+        : "Next Round";
+    if (info.isTiebreaker) {
+      tieNote =
+        '<p class="parts-line">Lowest score is tied at 100+ — play a tiebreaker round to determine the winner.</p>';
+    }
   }
 
   const rows = SEATS.map(
@@ -594,11 +630,16 @@ function renderSummaryOverlay(st) {
   body.innerHTML = `<table class="data-table">
     <thead><tr><th>Seat</th><th>Round</th><th>Total</th></tr></thead>
     <tbody>${rows}</tbody>
-  </table>`;
+  </table>${tieNote}`;
+
+  if (wasHidden) {
+    nextBtn.focus();
+  }
 }
 
 // ── Game Actions ──────────────────────────────────────────────────────
 function togglePassCard(code) {
+  if (ui.busy) return;
   if (ui.selectedPass.has(code)) {
     ui.selectedPass.delete(code);
   } else if (ui.selectedPass.size < 3) {
@@ -611,17 +652,20 @@ async function onPassHint() {
   if (ui.busy) return;
   const epoch = ui.stateEpoch;
   ui.busy = true;
+  let errMsg = null;
   try {
     const cards = await rpc("suggest_pass", { seat: "south" });
     if (epoch !== ui.stateEpoch) return;
     ui.selectedPass = new Set(cards);
     ui.hintCards = new Set(cards);
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Pass hint error: ${e.message}`);
+    if (epoch === ui.stateEpoch) errMsg = `Pass hint error: ${e.message}`;
   } finally {
     if (epoch === ui.stateEpoch) {
       ui.busy = false;
       render();
+      if (errMsg) setBanner(errMsg);
+      pumpBots();
     }
   }
 }
@@ -637,7 +681,12 @@ async function onSubmitPass() {
     ui.state = nextState;
     ui.selectedPass.clear();
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Pass error: ${e.message}`);
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+      setBanner(`Pass error: ${e.message}`);
+      pumpBots();
+    }
     return;
   } finally {
     if (epoch === ui.stateEpoch) ui.busy = false;
@@ -647,25 +696,30 @@ async function onSubmitPass() {
   pumpBots();
 }
 
-async function onAutoPass() {
-  if (ui.busy) return;
+async function onAutoPass(fromPump = false) {
+  if (ui.busy) return false;
   const epoch = ui.stateEpoch;
   ui.busy = true;
   ui.hintCards.clear();
-  ui.selectedPass.clear();
   try {
     const nextState = await rpc("auto_pass_all");
-    if (epoch !== ui.stateEpoch) return;
+    if (epoch !== ui.stateEpoch) return false;
     ui.state = nextState;
+    ui.selectedPass.clear();
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Auto-pass error: ${e.message}`);
-    return;
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+      setBanner(`Auto-pass error: ${e.message}`);
+    }
+    return false;
   } finally {
     if (epoch === ui.stateEpoch) ui.busy = false;
   }
-  if (epoch !== ui.stateEpoch) return;
+  if (epoch !== ui.stateEpoch) return false;
   render();
-  pumpBots();
+  if (!fromPump) pumpBots();
+  return true;
 }
 
 async function onHumanPlay(code) {
@@ -682,7 +736,12 @@ async function onHumanPlay(code) {
       if (epoch !== ui.stateEpoch) return;
     }
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Play error: ${e.message}`);
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+      setBanner(`Play error: ${e.message}`);
+      pumpBots();
+    }
     return;
   } finally {
     if (epoch === ui.stateEpoch) ui.busy = false;
@@ -738,9 +797,16 @@ async function pumpBots() {
     if (st.phase === "passing") {
       if (st.human_seat === null && !ui.watchPaused) {
         await sleep(ui.botDelayMs);
-        if (token !== ui.loopToken || epoch !== ui.stateEpoch) return;
-        await onAutoPass();
-        if (token !== ui.loopToken || epoch !== ui.stateEpoch) return;
+        if (
+          token !== ui.loopToken ||
+          epoch !== ui.stateEpoch ||
+          ui.watchPaused ||
+          ui.state?.human_seat !== null
+        ) {
+          return;
+        }
+        const ok = await onAutoPass(true);
+        if (!ok || token !== ui.loopToken || epoch !== ui.stateEpoch) return;
         continue;
       }
       return;
@@ -750,7 +816,13 @@ async function pumpBots() {
     if (st.human_seat === null && ui.watchPaused) return;
 
     await sleep(ui.botDelayMs);
-    if (token !== ui.loopToken || epoch !== ui.stateEpoch) return;
+    if (
+      token !== ui.loopToken ||
+      epoch !== ui.stateEpoch ||
+      (ui.state?.human_seat === null && ui.watchPaused)
+    ) {
+      return;
+    }
     const ok = await stepSingleBot();
     if (!ok || token !== ui.loopToken || epoch !== ui.stateEpoch) return;
   }
@@ -776,7 +848,12 @@ async function onFinishRound() {
     if (epoch !== ui.stateEpoch) return;
     ui.state = nextState;
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Finish round error: ${e.message}`);
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+      setBanner(`Finish round error: ${e.message}`);
+      pumpBots();
+    }
     return;
   } finally {
     if (epoch === ui.stateEpoch) ui.busy = false;
@@ -802,7 +879,12 @@ async function startNewMatch(seed) {
     if (epoch !== ui.stateEpoch) return;
     ui.state = nextState;
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`New match error: ${e.message}`);
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+      setBanner(`New match error: ${e.message}`);
+      pumpBots();
+    }
     return;
   } finally {
     if (epoch === ui.stateEpoch) ui.busy = false;
@@ -821,6 +903,7 @@ async function runEvaluate(seat, diffOverride) {
   if (ui.state.phase !== "playing") return;
   const epoch = ui.stateEpoch;
   ui.busy = true;
+  let errMsg = null;
   setBanner(`Evaluating ${SEAT_LABEL[seat]}…`, true);
   try {
     const exp = await rpc("explain_seat", { seat, difficulty: diffOverride || null });
@@ -829,11 +912,13 @@ async function runEvaluate(seat, diffOverride) {
     ui.hintCards = exp.chosen ? new Set([exp.chosen]) : new Set();
     switchTab("ai");
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Explain error: ${e.message}`);
+    if (epoch === ui.stateEpoch) errMsg = `Explain error: ${e.message}`;
   } finally {
     if (epoch === ui.stateEpoch) {
       ui.busy = false;
       render();
+      if (errMsg) setBanner(errMsg);
+      pumpBots();
     }
   }
 }
@@ -903,6 +988,17 @@ function wireEvents() {
     const ws = $("workspace");
     const collapsed = ws.classList.toggle("inspector-collapsed");
     $("btn-toggle-inspector").classList.toggle("active", !collapsed);
+    $("btn-toggle-inspector").setAttribute("aria-pressed", String(!collapsed));
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const overlay = $("summary-overlay");
+      if (overlay && !overlay.hidden && ui.state) {
+        ui.summaryDismissedRound = ui.state.round_number;
+        render();
+      }
+    }
   });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -946,7 +1042,12 @@ function wireEvents() {
       if (epoch !== ui.stateEpoch) return;
       ui.state = nextState;
     } catch (e) {
-      if (epoch === ui.stateEpoch) setBanner(`Restart round error: ${e.message}`);
+      if (epoch === ui.stateEpoch) {
+        ui.busy = false;
+        render();
+        setBanner(`Restart round error: ${e.message}`);
+        pumpBots();
+      }
       return;
     } finally {
       if (epoch === ui.stateEpoch) ui.busy = false;
@@ -971,7 +1072,12 @@ function wireEvents() {
       if (epoch !== ui.stateEpoch) return;
       ui.state = nextState;
     } catch (err) {
-      if (epoch === ui.stateEpoch) setBanner(`Mode switch error: ${err.message}`);
+      if (epoch === ui.stateEpoch) {
+        ui.busy = false;
+        render();
+        setBanner(`Mode switch error: ${err.message}`);
+        pumpBots();
+      }
       return;
     } finally {
       if (epoch === ui.stateEpoch) ui.busy = false;
@@ -983,7 +1089,9 @@ function wireEvents() {
 
   $("think-limit").addEventListener("change", async (e) => {
     const epoch = ui.stateEpoch;
-    const ms = Math.max(0, Number.parseInt(e.target.value, 10) || 0);
+    const parsed = Number.parseInt(e.target.value, 10);
+    const ms = Math.min(60000, Math.max(0, Number.isNaN(parsed) ? 0 : parsed));
+    e.target.value = String(ms);
     try {
       const nextState = await rpc("set_think_limit_ms", { ms });
       if (epoch !== ui.stateEpoch) return;
@@ -1046,18 +1154,31 @@ function wireEvents() {
     const epoch = ++ui.stateEpoch;
     ui.loopToken++;
     ui.busy = true;
-    ui.selectedPass.clear();
-    ui.hintCards.clear();
-    ui.lastExplain = null;
-    ui.displayTrick = null;
-    ui.displayWinner = null;
-    ui.summaryDismissedRound = -1;
     try {
       const nextState = await rpc("import_snapshot", { json: raw });
       if (epoch !== ui.stateEpoch) return;
       ui.state = nextState;
+      ui.selectedPass.clear();
+      ui.hintCards.clear();
+      ui.lastExplain = null;
+      ui.displayTrick = null;
+      ui.displayWinner = null;
+      ui.summaryDismissedRound = -1;
     } catch (e) {
-      if (epoch === ui.stateEpoch) setBanner(`Import failed: ${e.message}`);
+      if (epoch === ui.stateEpoch) {
+        try {
+          const synced = await rpc("state");
+          if (epoch === ui.stateEpoch) ui.state = synced;
+        } catch {
+          // Keep existing ui.state if resync fails
+        }
+        if (epoch === ui.stateEpoch) {
+          ui.busy = false;
+          render();
+          setBanner(`Import failed: ${e.message}`);
+          pumpBots();
+        }
+      }
       return;
     } finally {
       if (epoch === ui.stateEpoch) ui.busy = false;
@@ -1075,13 +1196,21 @@ async function boot() {
   const epoch = ui.stateEpoch;
   try {
     const initState = await rpc("init", { difficulty: "normal" });
-    if (epoch !== ui.stateEpoch) return;
+    const weightsPromise = rpc("weights_info")
+      .then((weights) => {
+        $("weights-pre").textContent = `Normal:\n${weights.normal}\n\nHard:\n${weights.hard}`;
+      })
+      .catch(() => {
+        $("weights-pre").textContent = "Unavailable";
+      });
+    if (epoch !== ui.stateEpoch) {
+      await weightsPromise;
+      return;
+    }
     ui.state = initState;
-    const weights = await rpc("weights_info");
-    if (epoch !== ui.stateEpoch) return;
-    $("weights-pre").textContent = `Normal:\n${weights.normal}\n\nHard:\n${weights.hard}`;
     render();
     pumpBots();
+    await weightsPromise;
   } catch (e) {
     if (epoch === ui.stateEpoch) {
       setBanner(`Failed to initialize WASM engine: ${e.message}`);

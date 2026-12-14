@@ -263,3 +263,85 @@ fn test_import_snapshot_rejects_malformed_snapshot_without_panicking() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_cli_strict_flag_and_seed_validation() {
+    // Unknown trailing token after --explain-once must be rejected (not silently ignored).
+    let args_extra = vec![
+        "--explain-once".to_string(),
+        "42".to_string(),
+        "south".to_string(),
+        "normal".to_string(),
+        "stray-token".to_string(),
+    ];
+    assert!(run_cli_with_args(args_extra.into_iter()).is_err());
+
+    // Invalid numeric value for --hard-steps must be rejected.
+    let args_bad_num = vec![
+        "--explain-once".to_string(),
+        "42".to_string(),
+        "south".to_string(),
+        "hard".to_string(),
+        "--hard-steps".to_string(),
+        "not-a-number".to_string(),
+    ];
+    assert!(run_cli_with_args(args_bad_num.into_iter()).is_err());
+
+    // Overflowing u32 for --think-limit-ms must be rejected.
+    let args_bad_ms = vec![
+        "--explain-once".to_string(),
+        "42".to_string(),
+        "south".to_string(),
+        "hard".to_string(),
+        "--think-limit-ms".to_string(),
+        "999999999999".to_string(),
+    ];
+    assert!(run_cli_with_args(args_bad_ms.into_iter()).is_err());
+
+    // Invalid seed token on --export-snapshot must fail strictly.
+    let temp_dir = env::temp_dir().join("mdhearts_cli_test_bad_seed");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("snap.json");
+    let args_bad_seed = vec![
+        "--export-snapshot".to_string(),
+        path.to_string_lossy().to_string(),
+        "not-a-seed".to_string(),
+    ];
+    assert!(run_cli_with_args(args_bad_seed.into_iter()).is_err());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_match_batch_stats_aggregates_round_search_stats() {
+    let temp_dir = env::temp_dir().join("mdhearts_cli_test_match_stats");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("match_stats.csv");
+
+    let args = vec![
+        "--match-batch".to_string(),
+        "west".to_string(),
+        "100".to_string(),
+        "1".to_string(),
+        "normal".to_string(),
+        "hard".to_string(),
+        "--stats".to_string(),
+        "--out".to_string(),
+        path.to_string_lossy().to_string(),
+    ];
+    assert!(matches!(
+        run_cli_with_args(args.into_iter()),
+        Ok(CliOutcome::Handled)
+    ));
+    let csv = std::fs::read_to_string(&path).unwrap();
+    let data_line = csv.lines().nth(1).expect("data row");
+    let cols: Vec<&str> = data_line.split(',').map(|s| s.trim()).collect();
+    // columns: seed,seat,diffA,diffB,a_pen,b_pen,delta,scanned,elapsed_ms,dp_hits,nudge_hits,nudge_guard
+    let scanned: usize = cols[7].parse().expect("scanned integer");
+    assert!(
+        scanned > 0,
+        "expected aggregated scanned > 0 across Hard round, got row: {data_line}"
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

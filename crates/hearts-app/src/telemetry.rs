@@ -12,6 +12,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 static HARD_SINK: OnceLock<TelemetrySink> = OnceLock::new();
 static DECISION_COUNTER: AtomicU64 = AtomicU64::new(1);
+static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_RECORD_CAPACITY: usize = 512;
 
@@ -147,12 +148,13 @@ impl TelemetrySink {
         {
             fs::create_dir_all(parent)?;
         }
-        let mut file = File::create(&target)?;
-        for record in &records {
-            let json = serde_json::to_string(record).map_err(io::Error::other)?;
-            writeln!(file, "{json}")?;
+        {
+            let mut file = File::create(&target)?;
+            for record in &records {
+                let json = serde_json::to_string(record).map_err(io::Error::other)?;
+                writeln!(file, "{json}")?;
+            }
         }
-        drop(file);
         if is_managed_destination
             && let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
@@ -242,10 +244,25 @@ impl HardTelemetrySummary {
         let mut entropy_sum = 0.0f32;
         let mut hit_total: f32 = 0.0;
         let mut miss_total: f32 = 0.0;
+        let mut prev_hits: usize = 0;
+        let mut prev_misses: usize = 0;
         for record in records {
             entropy_sum += record.belief_entropy.iter().copied().sum::<f32>() / 4.0;
-            hit_total += record.belief_cache_hits as f32;
-            miss_total += record.belief_cache_misses as f32;
+            let (delta_hits, delta_misses) = if record.belief_cache_hits >= prev_hits
+                && record.belief_cache_misses >= prev_misses
+            {
+                (
+                    record.belief_cache_hits - prev_hits,
+                    record.belief_cache_misses - prev_misses,
+                )
+            } else {
+                // Tracker counters reset between rounds or sessions.
+                (record.belief_cache_hits, record.belief_cache_misses)
+            };
+            hit_total += delta_hits as f32;
+            miss_total += delta_misses as f32;
+            prev_hits = record.belief_cache_hits;
+            prev_misses = record.belief_cache_misses;
         }
         let avg_entropy = entropy_sum / record_count as f32;
         let cache_hit_rate = if (hit_total + miss_total) > f32::EPSILON {
@@ -292,7 +309,8 @@ fn default_output_dir() -> PathBuf {
 }
 
 fn default_filename() -> String {
-    format!("hard_{}.ndjson", now_millis())
+    let seq = EXPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("hard_{}_{seq}.ndjson", now_millis())
 }
 
 fn is_managed_telemetry_file(path: &Path) -> bool {
@@ -382,7 +400,7 @@ pub mod hard {
     }
 
     pub fn reset() {
-        sink().clear();
+        with_active_sink(|sink| sink.clear());
         DECISION_COUNTER.store(1, Ordering::Relaxed);
     }
 
@@ -415,12 +433,12 @@ pub mod hard {
     }
 
     pub fn export(destination: Option<PathBuf>) -> io::Result<(PathBuf, HardTelemetrySummary)> {
-        sink().export_ndjson(destination)
+        with_active_sink(|sink| sink.export_ndjson(destination))
     }
 
     #[allow(dead_code)]
     pub fn summary() -> HardTelemetrySummary {
-        sink().summarize()
+        with_active_sink(|sink| sink.summarize())
     }
 
     #[cfg(test)]
@@ -503,6 +521,42 @@ mod tests {
         assert_eq!(summary.record_count, 2);
         assert!((summary.avg_entropy - 0.75).abs() < 1e-6);
         assert!((summary.cache_hit_rate - (3.0 / 4.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn summary_uses_deltas_for_cumulative_cache_counters() {
+        let make = |idx: u64, hits: usize, misses: usize| HardTelemetryRecord {
+            timestamp_ms: idx as u128,
+            decision_index: idx,
+            seat: "North".to_string(),
+            belief_entropy: [0.5; 4],
+            belief_cache_size: 2,
+            belief_cache_capacity: 4,
+            belief_cache_hits: hits,
+            belief_cache_misses: misses,
+            difficulty: None,
+            phase: None,
+            think_limit_ms: None,
+            elapsed_ms: None,
+            timed_out: None,
+            search_stats: None,
+            fallback: None,
+            notes: None,
+            controller_bias_delta: None,
+        };
+        // Cumulative within a single round: final counters are 3 hits, 1 miss -> 0.75.
+        let records = vec![make(1, 0, 1), make(2, 1, 1), make(3, 3, 1)];
+        let summary = HardTelemetrySummary::from_records(&records);
+        assert!((summary.cache_hit_rate - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_filename_is_unique_across_sub_ms_calls() {
+        let a = default_filename();
+        let b = default_filename();
+        assert_ne!(a, b);
+        assert!(is_managed_telemetry_file(Path::new(&a)));
+        assert!(is_managed_telemetry_file(Path::new(&b)));
     }
 
     #[test]

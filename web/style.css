@@ -421,11 +421,11 @@ textarea {
 
 .human-hand {
   display: flex;
-  justify-content: center;
+  justify-content: safe center;
   align-items: flex-end;
-  padding: 18px 8px 6px;
+  padding: 28px 8px 6px;
   max-width: 100%;
-  min-height: calc(var(--card-h) + 26px);
+  min-height: calc(var(--card-h) + 36px);
   overflow-x: auto;
 }
 
@@ -442,6 +442,14 @@ textarea {
 
 .human-hand .card-btn:first-child {
   margin-left: 0;
+}
+
+.human-hand .card-btn:focus-visible {
+  outline: none;
+}
+
+.human-hand .card-btn:focus-visible .card-el {
+  box-shadow: 0 0 0 3px var(--accent), 0 8px 18px rgba(56, 189, 248, 0.55);
 }
 
 .human-hand .card-btn.legal:hover,

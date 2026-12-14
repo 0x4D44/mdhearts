@@ -1,7 +1,6 @@
 ﻿[workspace]
 members = [
     "crates/hearts-core",
-    "crates/hearts-ui",
     "crates/hearts-app",
     "crates/hearts-wasm"
 ]

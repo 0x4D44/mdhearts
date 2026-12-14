@@ -6,7 +6,7 @@
 
 ### Key Characteristics
 - **Language:** Rust (2024 edition)
-- **Architecture:** 4-crate Cargo workspace (`hearts-core`, `hearts-ui`, `hearts-app`, `hearts-wasm`)
+- **Architecture:** 3-crate Cargo workspace (`hearts-core`, `hearts-app`, `hearts-wasm`)
 - **UI:** Native Windows (Win32 API + Direct2D) with hardware acceleration, plus static WebAssembly UI in `web/` built via `tools/build-web.sh`.
 - **AI:** 4 levels, including Search (MCTS-like) and Hard (Shallow Search). Deterministic replay support.
 - **Tooling:** Extensive CLI for batch evaluation, regression testing, and AI tuning.
@@ -17,7 +17,6 @@
 mdhearts/
 ├── crates/
 │   ├── hearts-core/       # Pure game logic (Rules, State, Scoring) - Platform Agnostic
-│   ├── hearts-ui/         # Theme palette & logical resource metadata (resource.rs, theme.rs)
 │   ├── hearts-app/        # Application layer (Win32/Direct2D UI, AI System, Controller, CLI)
 │   └── hearts-wasm/       # WebAssembly bridge (HeartsEngine via wasm-bindgen)
 ├── web/                   # Browser UI (index.html, style.css, app.js, worker.js)

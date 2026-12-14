@@ -2,7 +2,7 @@
 
 **MDHearts** is a high-performance, modern implementation of the classic card game **Hearts**, written in **Rust**. 
 
-It features a native Windows (Direct2D) user interface, a browser-playable WebAssembly UI (`web/`), and a sophisticated, multi-tiered Artificial Intelligence system designed for competitive play and research. The project is structured as a 4-crate Cargo workspace, separating core game logic, UI metadata, the native/CLI application, and the WASM bridge.
+It features a native Windows (Direct2D) user interface, a browser-playable WebAssembly UI (`web/`), and a sophisticated, multi-tiered Artificial Intelligence system designed for competitive play and research. The project is structured as a 3-crate Cargo workspace, separating core game logic, the native/CLI application, and the WASM bridge.
 
 ---
 
@@ -16,12 +16,11 @@ It features a native Windows (Direct2D) user interface, a browser-playable WebAs
 
 ## 🏗️ Architecture
 
-The project is organized as a Cargo workspace with four crates:
+The project is organized as a Cargo workspace with three crates:
 
 | Crate | Description |
 | :--- | :--- |
 | **`hearts-core`** | **The Source of Truth.** Pure Rust implementation of Hearts rules, state management, scoring, and card models. Platform-agnostic. |
-| **`hearts-ui`** | **UI Metadata & Resources.** Theme palette definitions and logical resource metadata (`resource.rs`, `theme.rs`) with no OS/Direct2D dependencies. |
 | **`hearts-app`** | **Application Layer.** Entry point, Win32/Direct2D UI (`platform/`), `GameController`, AI planners (`bot/`), and CLI evaluation tooling. |
 | **`hearts-wasm`** | **WebAssembly Bridge.** `wasm-bindgen` bindings exposing `HeartsEngine` to the browser UI in `web/`. |
 
@@ -101,7 +100,7 @@ cargo run -p hearts-app --bin mdhearts -- --explain-once <path_to_snapshot.json>
 ## 📂 Project Structure
 
 *   `assets/`: Images and resources (card sprites and card backs).
-*   `crates/`: Source code for the 4 Rust workspace crates (`hearts-core`, `hearts-ui`, `hearts-app`, `hearts-wasm`).
+*   `crates/`: Source code for the 3 Rust workspace crates (`hearts-core`, `hearts-app`, `hearts-wasm`).
 *   `designs/`: Engineering journals, implementation plans, and AI tuning reports.
 *   `docs/`: Detailed documentation on CLI usage, setup, and coding standards.
 *   `tools/`: PowerShell and Shell scripts for automated evaluation pipelines and web builds (`tools/build-web.sh`, `tools/run_eval.ps1`).

@@ -11,6 +11,7 @@ pub const MAX_ROUND_NUMBER: u32 = 10_000;
 #[derive(Debug, Clone)]
 pub struct MatchState {
     scores: ScoreBoard,
+    round_start_scores: ScoreBoard,
     passing_index: usize,
     round_number: u32,
     current_round: RoundState,
@@ -35,11 +36,10 @@ impl MatchState {
         direction: PassingDirection,
         starting_player: PlayerPosition,
     ) -> Self {
-        let normalized_round = round_number.max(1);
+        let normalized_round = round_number.clamp(1, MAX_ROUND_NUMBER);
         let mut rng = StdRng::seed_from_u64(seed);
 
-        let advance_rounds = normalized_round.min(MAX_ROUND_NUMBER);
-        for _ in 1..advance_rounds {
+        for _ in 1..normalized_round {
             let _ = Deck::shuffled(&mut rng);
         }
 
@@ -50,9 +50,11 @@ impl MatchState {
             .unwrap_or(0);
 
         let current_round = RoundState::deal(&deck, starting_player, direction);
+        let scores = ScoreBoard::new();
 
         Self {
-            scores: ScoreBoard::new(),
+            scores,
+            round_start_scores: scores,
             passing_index,
             round_number: normalized_round,
             current_round,
@@ -83,6 +85,14 @@ impl MatchState {
         &mut self.scores
     }
 
+    pub fn round_start_scores(&self) -> &ScoreBoard {
+        &self.round_start_scores
+    }
+
+    pub fn set_round_start_scores(&mut self, scores: ScoreBoard) {
+        self.round_start_scores = scores;
+    }
+
     pub fn round(&self) -> &RoundState {
         &self.current_round
     }
@@ -111,6 +121,10 @@ impl MatchState {
         self.match_winner
     }
 
+    pub fn set_finished_winner(&mut self, winner: Option<PlayerPosition>) {
+        self.match_winner = winner;
+    }
+
     pub fn match_winner(&self) -> Option<PlayerPosition> {
         self.match_winner.or_else(|| {
             if self.scores.standings().iter().any(|&score| score >= 100) {
@@ -136,6 +150,7 @@ impl MatchState {
             return Some(winner);
         }
 
+        self.round_start_scores = self.scores;
         self.round_number = self.round_number.saturating_add(1);
         self.passing_index = (self.passing_index + 1) % Self::passing_sequence().len();
 

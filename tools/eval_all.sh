@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s nullglob
 
 # All-in-one eval helper: smokes, compares, thresholds, summary.
 # Usage: tools/eval_all.sh [seed_start]
@@ -9,7 +10,8 @@ SMOKE_COUNT=${SMOKE_COUNT:-2}
 SMALL_COUNT=${SMALL_COUNT:-3}
 MED_COUNT=${MED_COUNT:-6}
 
-BIN="target/release/mdhearts"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+BIN="$TARGET_DIR/release/mdhearts"
 if [ ! -x "$BIN" ]; then
   echo "Building release mdhearts…" >&2
   cargo build -p hearts-app --bin mdhearts --release >/dev/null
@@ -21,8 +23,8 @@ OUT_MD="$SUM_DIR/eval_${STAMP}.md"
 mkdir -p "$SUM_DIR"
 
 echo "Running ultra-fast smokes (SMOKE_COUNT=${SMOKE_COUNT})…" >&2
-SMOKE_COUNT=$SMOKE_COUNT ./tools/smoke_fast.sh "$SEED_START" >/dev/null || true
-./tools/index_stage1_smokes.sh designs/tuning/stage1/smoke_release >/dev/null || true
+SMOKE_COUNT=$SMOKE_COUNT ./tools/smoke_fast.sh "$SEED_START" >/dev/null
+./tools/index_stage1_smokes.sh designs/tuning/stage1/smoke_release >/dev/null
 
 echo "Checking smoke thresholds (>=2 lines)…" >&2
 SMOKE_OK=0
@@ -30,17 +32,18 @@ if ./tools/check_smoke_thresholds.sh designs/tuning/stage1/smoke_release >/dev/n
   SMOKE_OK=1
 fi
 
-echo "Running small compares (OFF/ON, ${SMALL_COUNT} seeds)…" >&2
-./tools/compare_small.sh "$SEED_START" "$SMALL_COUNT" >/dev/null || true
+echo "Running small compares (${SMALL_COUNT} seeds)…" >&2
+./tools/compare_small.sh "$SEED_START" "$SMALL_COUNT" >/dev/null
 
-echo "Running medium compares (OFF/ON, ${MED_COUNT} seeds)…" >&2
-./tools/compare_medium.sh "$SEED_START" "$MED_COUNT" >/dev/null || true
+echo "Running medium compares (${MED_COUNT} seeds)…" >&2
+./tools/compare_medium.sh "$SEED_START" "$MED_COUNT" >/dev/null
 
 count_rows() {
   local pattern=$1
   local total=0
   for f in designs/tuning/stage1/compare_release/${pattern}; do
-    local n=$(wc -l < "$f" | tr -d '[:space:]')
+    local n
+    n=$(wc -l < "$f" | tr -d '[:space:]')
     # subtract header
     if [ "$n" -gt 1 ]; then
       total=$(( total + (n - 1) ))
@@ -49,7 +52,7 @@ count_rows() {
   echo "$total"
 }
 
-SMALL_DISAG=$(count_rows 'compare_*_s'*)
+SMALL_DISAG=$(count_rows 'compare_*_s*')
 
 {
   echo "# Eval Summary (${STAMP})"

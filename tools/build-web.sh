@@ -3,6 +3,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-$ROOT/web/dist}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
+mkdir -p "$OUT"
+OUT_REAL="$(cd "$OUT" && pwd)"
+WEB_REAL="$(cd "$ROOT/web" && pwd)"
+if [ "$OUT_REAL" = "$WEB_REAL" ]; then
+  echo "[mdhearts] Error: output directory must not resolve to $ROOT/web (use a staging dir like $ROOT/web/dist)." >&2
+  exit 1
+fi
 
 cd "$ROOT"
 
@@ -42,7 +51,7 @@ cargo build --target wasm32-unknown-unknown --release -p hearts-wasm
 echo "[mdhearts] Running wasm-bindgen..."
 rm -rf "$ROOT/web/pkg"
 wasm-bindgen --target web --no-typescript --out-dir "$ROOT/web/pkg" \
-  "$ROOT/target/wasm32-unknown-unknown/release/hearts_wasm.wasm"
+  "$TARGET_DIR/wasm32-unknown-unknown/release/hearts_wasm.wasm"
 
 echo "[mdhearts] Staging site into $OUT..."
 rm -rf "$OUT/pkg" "$OUT/assets"
@@ -65,8 +74,8 @@ for back in \
   cp "$ROOT/assets/$back" "$OUT/assets/"
 done
 
-SHA="$(git rev-parse --short HEAD)"
-BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 cat > "$OUT/SOURCE.txt" <<EOF
 Source: github.com/0x4D44/mdhearts
 Branch: $BRANCH

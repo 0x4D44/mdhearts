@@ -15,8 +15,13 @@ function ensureWasm() {
 }
 
 async function handleMessage(event) {
-  const { id, cmd, args = {} } = event.data;
+  let id;
   try {
+    if (!event.data || typeof event.data !== "object") {
+      throw new Error("Malformed worker message");
+    }
+    const { id: msgId, cmd, args = {} } = event.data;
+    id = msgId;
     await ensureWasm();
     if (cmd !== "init" && !engine) {
       throw new Error("Engine not initialized");

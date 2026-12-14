@@ -14,14 +14,11 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 #[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
-mod bot;
-mod cli;
-mod controller;
-mod dataset;
-mod debug;
-mod endgame_export;
+use hearts_app::cli;
+#[cfg(windows)]
+use hearts_app::{bot, controller, debug, telemetry};
+
 mod platform;
-mod telemetry;
 
 fn write_panic_log(entry: &str) -> Option<PathBuf> {
     let primary = current_log_path();
@@ -149,14 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli::run_cli() {
         Ok(cli::CliOutcome::Handled) => Ok(()),
         Ok(cli::CliOutcome::NotHandled) => {
-            #[cfg(windows)]
-            {
-                platform::run()?;
-            }
-            #[cfg(not(windows))]
-            {
-                platform::run()?;
-            }
+            platform::run()?;
             Ok(())
         }
         Err(err) => {

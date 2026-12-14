@@ -1,7 +1,5 @@
 #[cfg(windows)]
 pub mod win32;
-#[cfg(all(windows, feature = "winui-host"))]
-pub mod winui;
 
 #[cfg(windows)]
 pub fn run() -> windows::core::Result<()> {

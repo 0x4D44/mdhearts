@@ -310,7 +310,6 @@ dependencies = [
  "embed-resource",
  "getrandom",
  "hearts-core",
- "hearts-ui",
  "once_cell",
  "parking_lot",
  "predicates",
@@ -329,15 +328,6 @@ version = "1.0.1"
 dependencies = [
  "getrandom",
  "rand",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hearts-ui"
-version = "1.0.1"
-dependencies = [
- "once_cell",
  "serde",
  "serde_json",
 ]

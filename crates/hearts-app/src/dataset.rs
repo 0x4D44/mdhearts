@@ -85,7 +85,7 @@ pub fn collect_play_sample(
                 candidates.push(PlayCandidateRecord {
                     card: card.to_string(),
                     base,
-                    continuation: Some(total - base),
+                    continuation: Some(total.saturating_sub(base)),
                     total,
                     penalty_value: card.penalty_value(),
                     belief_prob,

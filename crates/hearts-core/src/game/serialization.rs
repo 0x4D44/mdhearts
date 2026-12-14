@@ -21,6 +21,8 @@ pub struct MatchSnapshot {
     pub round: Option<RoundSnapshot>,
     #[serde(default)]
     pub passing_index: Option<usize>,
+    #[serde(default)]
+    pub match_winner: Option<PlayerPosition>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -63,6 +65,7 @@ impl MatchSnapshot {
             round_starting_player: state.round().starting_player(),
             round: None,
             passing_index: None,
+            match_winner: state.finished_winner(),
         }
     }
 
@@ -75,6 +78,7 @@ impl MatchSnapshot {
             round_starting_player: state.round().starting_player(),
             round: Some(RoundSnapshot::capture(state.round())),
             passing_index: Some(state.passing_index()),
+            match_winner: state.finished_winner(),
         }
     }
 
@@ -90,6 +94,8 @@ impl MatchSnapshot {
             self.round_starting_player,
         );
         state.scores_mut().set_totals(self.scores);
+        state.set_round_start_scores(*state.scores());
+        state.set_finished_winner(self.match_winner);
         state
     }
 
@@ -106,6 +112,25 @@ impl MatchSnapshot {
             .parse::<PassingDirection>()
             .map_err(|_| format!("invalid passing direction '{}'", self.passing_direction))?;
 
+        if let Some(idx) = self.passing_index {
+            match PassingDirection::CYCLE.get(idx).copied() {
+                Some(dir_from_index) if dir_from_index == direction => {}
+                Some(dir_from_index) => {
+                    return Err(format!(
+                        "passing_index {idx} ({}) contradicts passing_direction '{}'",
+                        dir_from_index.as_str(),
+                        direction.as_str()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "passing_index {idx} out of range (expected 0..{})",
+                        PassingDirection::CYCLE.len()
+                    ));
+                }
+            }
+        }
+
         let mut state = MatchState::with_seed_round_direction(
             self.seed,
             self.round_number,
@@ -113,6 +138,7 @@ impl MatchSnapshot {
             self.round_starting_player,
         );
         state.scores_mut().set_totals(self.scores);
+        state.set_round_start_scores(*state.scores());
 
         if let Some(round_snapshot) = self.round {
             let restored_round = round_snapshot.restore(direction)?;
@@ -120,13 +146,24 @@ impl MatchSnapshot {
         }
 
         if let Some(idx) = self.passing_index {
-            state.set_passing_index(idx % PassingDirection::CYCLE.len());
+            state.set_passing_index(idx);
         } else if let Some(idx) = PassingDirection::CYCLE
             .iter()
             .position(|d| d.as_str() == direction.as_str())
         {
             state.set_passing_index(idx);
         }
+
+        let restored_winner = self.match_winner.or_else(|| {
+            if state.round().tricks_completed() == 13
+                && state.scores().standings().iter().any(|&score| score >= 100)
+            {
+                state.scores().unique_leader()
+            } else {
+                None
+            }
+        });
+        state.set_finished_winner(restored_winner);
 
         Ok(state)
     }
@@ -195,6 +232,12 @@ impl RoundSnapshot {
         let mut seen_cards = HashSet::new();
         let mut hands_cards: [Vec<Card>; 4] = std::array::from_fn(|_| Vec::new());
         for (idx, hand_codes) in self.hands.iter().enumerate() {
+            if hand_codes.len() > 13 {
+                return Err(format!(
+                    "hand {idx} has {} cards, expected at most 13",
+                    hand_codes.len()
+                ));
+            }
             let mut cards = Vec::with_capacity(hand_codes.len());
             for code in hand_codes {
                 let card = parse_card(code)
@@ -214,9 +257,18 @@ impl RoundSnapshot {
             .current_trick
             .restore()
             .map_err(|e| format!("current trick restore failed: {e}"))?;
+        if current_trick.is_complete() {
+            return Err(
+                "current_trick has 4 plays (complete tricks must be in trick_history)".to_string(),
+            );
+        }
+        let mut penalty_played = false;
         for play in current_trick.plays() {
             if !seen_cards.insert(play.card) {
                 return Err(format!("duplicate card '{}' in current_trick", play.card));
+            }
+            if play.card.is_penalty() {
+                penalty_played = true;
             }
         }
 
@@ -245,7 +297,17 @@ impl RoundSnapshot {
                         play.card
                     ));
                 }
+                if play.card.is_penalty() {
+                    penalty_played = true;
+                }
             }
+        }
+
+        if !self.hearts_broken && penalty_played {
+            return Err(
+                "hearts_broken is false despite a penalty card already played in trick history or current trick"
+                    .to_string(),
+            );
         }
 
         let phase = match self.phase {
@@ -256,9 +318,21 @@ impl RoundSnapshot {
                         "cannot restore Passing phase with PassingDirection::Hold".to_string()
                     );
                 }
+                if !trick_history.is_empty() || !current_trick.plays().is_empty() {
+                    return Err(
+                        "Passing phase cannot have plays in current_trick or trick_history"
+                            .to_string(),
+                    );
+                }
                 let mut parsed_submissions: [Option<[Card; 3]>; 4] = [None; 4];
                 for (seat_idx, sub) in (*submissions).into_iter().enumerate() {
                     if let Some([c0, c1, c2]) = sub {
+                        if hands[seat_idx].len() + 3 > 13 {
+                            return Err(format!(
+                                "seat {seat_idx} hand ({}) plus pass submission (3) exceeds 13 cards",
+                                hands[seat_idx].len()
+                            ));
+                        }
                         let cards = [
                             parse_card(&c0).ok_or_else(|| {
                                 format!(
@@ -575,5 +649,168 @@ mod tests {
         let restored = snap.restore().unwrap();
         assert_eq!(restored.plays().len(), 2);
         assert_eq!(restored.leader(), PlayerPosition::North);
+    }
+
+    #[test]
+    fn finished_match_snapshot_roundtrip_does_not_double_score() {
+        let mut state = MatchState::with_seed_round_direction(
+            77,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+        state.scores_mut().set_totals([95, 40, 60, 70]);
+        // Play out all 13 tricks legally so round is completed with real penalties.
+        for _ in 0..52 {
+            let round = state.round();
+            let seat = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(seat);
+            let card = legal[0];
+            let _ = state.round_mut().play_card(seat, card).unwrap();
+        }
+        assert!(state.is_round_ready_for_scoring());
+        let winner = state.finish_round_and_start_next();
+        assert!(winner.is_some());
+        let final_scores = *state.scores().standings();
+
+        // 1. Roundtrip with explicit match_winner
+        let snap = MatchSnapshot::capture_full(&state);
+        assert_eq!(snap.match_winner, winner);
+        let json = serde_json::to_string(&snap).unwrap();
+        let mut restored = MatchSnapshot::from_json(&json)
+            .unwrap()
+            .try_restore_full()
+            .unwrap();
+        assert_eq!(restored.finished_winner(), winner);
+        assert_eq!(restored.finish_round_and_start_next(), winner);
+        assert_eq!(*restored.scores().standings(), final_scores);
+
+        // 2. Legacy snapshot missing match_winner still derives finished_winner
+        let mut legacy_snap = snap;
+        legacy_snap.match_winner = None;
+        let mut legacy_restored = legacy_snap.try_restore_full().unwrap();
+        assert_eq!(legacy_restored.finished_winner(), winner);
+        assert_eq!(legacy_restored.finish_round_and_start_next(), winner);
+        assert_eq!(*legacy_restored.scores().standings(), final_scores);
+    }
+
+    #[test]
+    fn try_restore_full_rejects_complete_current_trick_and_mismatched_passing_index() {
+        let state = MatchState::with_seed_round_direction(
+            11,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+
+        // 1. Complete 4-play current_trick rejected
+        let mut four_play = MatchSnapshot::capture_full(&state);
+        {
+            let round = four_play.round.as_mut().unwrap();
+            let c0 = round.hands[0].pop().unwrap();
+            let c1 = round.hands[1].pop().unwrap();
+            let c2 = round.hands[2].pop().unwrap();
+            let c3 = round.hands[3].pop().unwrap();
+            round.current_trick = super::TrickSnapshot {
+                leader: PlayerPosition::North,
+                plays: vec![
+                    super::PlaySnapshot {
+                        position: PlayerPosition::North,
+                        card: c0,
+                    },
+                    super::PlaySnapshot {
+                        position: PlayerPosition::East,
+                        card: c1,
+                    },
+                    super::PlaySnapshot {
+                        position: PlayerPosition::South,
+                        card: c2,
+                    },
+                    super::PlaySnapshot {
+                        position: PlayerPosition::West,
+                        card: c3,
+                    },
+                ],
+            };
+        }
+        assert!(four_play.try_restore_full().is_err());
+
+        // 2. Mismatched passing_index vs passing_direction rejected
+        let mut bad_index = MatchSnapshot::capture_full(&state);
+        bad_index.passing_index = Some(0); // Left != Hold
+        assert!(bad_index.try_restore_full().is_err());
+
+        let mut oob_index = MatchSnapshot::capture_full(&state);
+        oob_index.passing_index = Some(99);
+        assert!(oob_index.try_restore_full().is_err());
+
+        // 3. Passing phase with non-empty current_trick rejected
+        let passing_state = MatchState::with_seed(PlayerPosition::North, 12);
+        let mut passing_with_play = MatchSnapshot::capture_full(&passing_state);
+        {
+            let round = passing_with_play.round.as_mut().unwrap();
+            let c0 = round.hands[0].pop().unwrap();
+            round.current_trick = super::TrickSnapshot {
+                leader: PlayerPosition::North,
+                plays: vec![super::PlaySnapshot {
+                    position: PlayerPosition::North,
+                    card: c0,
+                }],
+            };
+        }
+        assert!(passing_with_play.try_restore_full().is_err());
+
+        // 4. Hand length > 13 rejected, and Passing hand + submission > 13 rejected
+        let mut overfull_hand = MatchSnapshot::capture_full(&state);
+        {
+            let round = overfull_hand.round.as_mut().unwrap();
+            let extra = round.hands[1].pop().unwrap();
+            round.hands[0].push(extra);
+        }
+        assert!(overfull_hand.try_restore_full().is_err());
+
+        let mut overfull_pass = MatchSnapshot::capture_full(&passing_state);
+        {
+            let round = overfull_pass.round.as_mut().unwrap();
+            let s0 = round.hands[1].pop().unwrap();
+            let s1 = round.hands[1].pop().unwrap();
+            let s2 = round.hands[1].pop().unwrap();
+            if let super::RoundPhaseSnapshot::Passing {
+                ref mut submissions,
+            } = round.phase
+            {
+                // Seat 0 still has 13 cards + 3 submitted = 16 > 13
+                submissions[0] = Some([s0, s1, s2]);
+            }
+        }
+        assert!(overfull_pass.try_restore_full().is_err());
+
+        // 5. hearts_broken == false when a penalty card is already played rejected
+        let mut broken_mismatch = MatchSnapshot::capture_full(&state);
+        {
+            let round = broken_mismatch.round.as_mut().unwrap();
+            // Find any heart or QS in hands and move it to current_trick
+            let mut moved = None;
+            for h in &mut round.hands {
+                if let Some(pos) = h.iter().position(|c| c.ends_with('H') || c == "QS") {
+                    moved = Some(h.remove(pos));
+                    break;
+                }
+            }
+            round.hearts_broken = false;
+            round.current_trick = super::TrickSnapshot {
+                leader: PlayerPosition::North,
+                plays: vec![super::PlaySnapshot {
+                    position: PlayerPosition::North,
+                    card: moved.unwrap(),
+                }],
+            };
+        }
+        assert!(broken_mismatch.try_restore_full().is_err());
     }
 }

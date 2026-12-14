@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**mdhearts** is a Rust reimplementation of Microsoft Hearts with sophisticated AI (4 difficulty levels), Win32/Direct2D UI, a WebAssembly browser UI (`web/`), and extensive CLI tools for AI evaluation. Uses a 4-crate Cargo workspace architecture (`https://github.com/0x4D44/mdhearts`).
+**mdhearts** is a Rust reimplementation of Microsoft Hearts with sophisticated AI (4 difficulty levels), Win32/Direct2D UI, a WebAssembly browser UI (`web/`), and extensive CLI tools for AI evaluation. Uses a 3-crate Cargo workspace architecture (`https://github.com/0x4D44/mdhearts`).
 
 ## Build and Test Commands
 
@@ -43,17 +43,13 @@ cargo bench -p hearts-app --bench hard_decision       # Hard AI
    - Types: `Card`, `Rank`, `Suit`, `Hand`, `Trick`, `RoundState`, `ScoreBoard`
    - All game logic must remain deterministic and testable
 
-2. **hearts-ui** (`crates/hearts-ui/`) - UI metadata & resources
-   - Theme palette and logical asset metadata (`resource.rs`, `theme.rs`)
-   - No direct Win32/Direct2D/WinUI API calls
-
-3. **hearts-app** (`crates/hearts-app/`) - Platform + AI + CLI
+2. **hearts-app** (`crates/hearts-app/`) - Platform + AI + CLI
    - Win32/Direct2D UI in `platform/` module
    - AI implementation in `bot/` module
    - CLI tools for evaluation and tuning
    - All `unsafe` code isolated in `platform/` with documented invariants
 
-4. **hearts-wasm** (`crates/hearts-wasm/`) - WebAssembly bridge
+3. **hearts-wasm** (`crates/hearts-wasm/`) - WebAssembly bridge
    - `wasm-bindgen` wrapper (`HeartsEngine`) backing the browser UI in `web/`
 
 ### AI System

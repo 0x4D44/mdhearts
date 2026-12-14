@@ -71,12 +71,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyAcceleratorTable, DestroyWindow, DispatchMessageW,
     DrawMenuBar, FCONTROL, FVIRTKEY, GWLP_USERDATA, GetClientRect, GetMenu, GetMessageW,
     GetScrollInfo, GetSubMenu, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, HACCEL, HCURSOR, HMENU, IDC_APPSTARTING, IDC_ARROW, IDI_APPLICATION, IsWindow,
-    LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK, MF_BYCOMMAND, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-    SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOW, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    GetWindowRect, HACCEL, HCURSOR, HMENU, HTCLIENT, IDC_APPSTARTING, IDC_ARROW, IDI_APPLICATION,
+    IsWindow, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK, MF_BYCOMMAND, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
+    SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS,
+    SIF_RANGE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_SHOW, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
     SetForegroundWindow, SetMenu, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateAcceleratorW, TranslateMessage,
@@ -389,7 +389,7 @@ struct OwnerDisableGuard {
 
 impl OwnerDisableGuard {
     fn new(owner: HWND) -> Self {
-        if !owner.0.is_null() {
+        if !owner.0.is_null() && unsafe { IsWindow(Some(owner)).as_bool() } {
             unsafe {
                 let _ = EnableWindow(owner, false);
             }
@@ -404,16 +404,23 @@ impl OwnerDisableGuard {
             }
         }
     }
+
+    fn restore(&mut self) {
+        if self.disabled {
+            self.disabled = false;
+            if !self.owner.0.is_null() && unsafe { IsWindow(Some(self.owner)).as_bool() } {
+                unsafe {
+                    let _ = EnableWindow(self.owner, true);
+                    let _ = SetForegroundWindow(self.owner);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for OwnerDisableGuard {
     fn drop(&mut self) {
-        if self.disabled {
-            unsafe {
-                let _ = EnableWindow(self.owner, true);
-                let _ = SetForegroundWindow(self.owner);
-            }
-        }
+        self.restore();
     }
 }
 
@@ -691,10 +698,10 @@ fn spawn_bot_worker(
         } else {
             Some(start + config.max_duration)
         };
-        let decision_limit = deadline.map(|deadline| DecisionLimit {
-            deadline: Some(deadline),
+        let decision_limit = DecisionLimit {
+            deadline,
             cancel: Some(&*cancel),
-        });
+        };
         let mut choice: Option<ModelCard> = None;
         let mut fallback_label: Option<&'static str> = None;
         if enforce_two {
@@ -711,32 +718,48 @@ fn spawn_bot_worker(
                 crate::bot::BotDifficulty::FutureHard
                 | crate::bot::BotDifficulty::SearchLookahead => {
                     let picked =
-                        PlayPlannerHard::choose_with_limit(&legal, &ctx, decision_limit.as_ref());
+                        PlayPlannerHard::choose_with_limit(&legal, &ctx, Some(&decision_limit));
                     controller_bias_delta = ctx.controller_bias_delta;
                     picked
                 }
                 crate::bot::BotDifficulty::NormalHeuristic => {
                     let picked =
-                        PlayPlanner::choose_with_limit(&legal, &ctx, decision_limit.as_ref());
+                        PlayPlanner::choose_with_limit(&legal, &ctx, Some(&decision_limit));
                     controller_bias_delta = ctx.controller_bias_delta;
                     picked
                 }
             };
         }
-        if choice.is_none() {
-            fallback_label = Some("first_legal");
-            choice = legal.first().copied();
-        }
+        let cancelled = cancel.load(Ordering::Relaxed);
         let elapsed = start.elapsed();
-        let timed_out = decision_limit
-            .as_ref()
-            .map(|limit| limit.expired())
-            .unwrap_or(false)
-            || (!config.max_duration.is_zero() && elapsed >= config.max_duration);
-        if timed_out {
-            fallback_label = Some(config.fallback.label());
+        let timed_out = !cancelled
+            && (deadline.is_some_and(|d| Instant::now() >= d)
+                || (!config.max_duration.is_zero() && elapsed >= config.max_duration));
+        let mut used_fallback = false;
+        if choice.is_none() && !cancelled {
+            used_fallback = true;
+            match config.fallback {
+                TimeoutFallback::HeuristicBest => {
+                    let ctx = snapshot.bot_context(seat, difficulty);
+                    choice = PlayPlanner::choose(&legal, &ctx).or_else(|| legal.first().copied());
+                    fallback_label = Some(TimeoutFallback::HeuristicBest.label());
+                }
+                TimeoutFallback::FirstLegal => {
+                    choice = legal.first().copied();
+                    fallback_label = Some(TimeoutFallback::FirstLegal.label());
+                }
+                TimeoutFallback::SkipAndLog => {
+                    if timed_out {
+                        choice = None;
+                        fallback_label = Some(TimeoutFallback::SkipAndLog.label());
+                    } else {
+                        choice = legal.first().copied();
+                        fallback_label = Some("first_legal");
+                    }
+                }
+            }
         }
-        if timed_out && fallback_label.is_none() {
+        if timed_out && !used_fallback && fallback_label.is_none() {
             fallback_label = Some("planner_result");
         }
         let elapsed_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
@@ -984,25 +1007,43 @@ impl AppState {
     fn poll_thinking(&mut self, hwnd: HWND) {
         let mut deliver: Option<BotThinkResult> = None;
         if let Some(mut thinking) = self.thinking.take() {
-            if let Ok(result) = thinking.rx.try_recv() {
-                if let Some(handle) = thinking.handle.take() {
-                    let _ = handle.join();
+            match thinking.rx.try_recv() {
+                Ok(result) => {
+                    if let Some(handle) = thinking.handle.take() {
+                        let _ = handle.join();
+                    }
+                    deliver = Some(result);
                 }
-                deliver = Some(result);
-            } else {
-                let now = Instant::now();
-                let timed_out = thinking
-                    .deadline
-                    .map(|deadline| now >= deadline)
-                    .unwrap_or(false);
-                if timed_out && !thinking.timed_out {
-                    thinking.timed_out = true;
-                    thinking.cancel.store(true, Ordering::Relaxed);
-                    self.apply_timeout_fallback(hwnd, thinking.seat);
-                    // Drop receiver so the worker notices cancellation.
-                    return;
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    debug_out(
+                        "mdhearts: ",
+                        &format!(
+                            "bot worker disconnected unexpectedly for {:?}",
+                            thinking.seat
+                        ),
+                    );
+                    if let Some(handle) = thinking.handle.take() {
+                        let _ = handle.join();
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
-                self.thinking = Some(thinking);
+                Err(mpsc::TryRecvError::Empty) => {
+                    let now = Instant::now();
+                    let timed_out = thinking
+                        .deadline
+                        .map(|deadline| now >= deadline)
+                        .unwrap_or(false);
+                    if timed_out && !thinking.timed_out {
+                        thinking.timed_out = true;
+                        thinking.cancel.store(true, Ordering::Relaxed);
+                        self.apply_timeout_fallback(hwnd, thinking.seat);
+                        // Drop receiver so the worker notices cancellation.
+                        return;
+                    }
+                    self.thinking = Some(thinking);
+                }
             }
         }
         if let Some(result) = deliver {
@@ -1753,6 +1794,7 @@ impl AppState {
             .map(|c| south_legal_set.contains(c))
             .collect();
 
+        let mut request_repaint = false;
         unsafe {
             rt.BeginDraw();
         }
@@ -2070,6 +2112,7 @@ impl AppState {
                 }
                 if t >= anim.dur_ms {
                     self.anim = None;
+                    request_repaint = true;
                 }
             }
 
@@ -2116,6 +2159,7 @@ impl AppState {
                 }
                 if elapsed >= coll.delay_ms + coll.dur_ms {
                     self.collect = None;
+                    request_repaint = true;
                 }
             }
 
@@ -2273,6 +2317,7 @@ impl AppState {
                             self.await_pass_ack = if recd.is_empty() { None } else { Some(recd) };
                             self.passing_select.clear();
                             self.pass = None;
+                            request_repaint = true;
                         }
                     }
                 }
@@ -2526,6 +2571,9 @@ impl AppState {
         if let Err(err) = end_result {
             if err.code().0 == D2DERR_RECREATE_TARGET {
                 self.discard_device_resources();
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return Ok(());
             }
             if draw_res.is_ok() {
@@ -2533,6 +2581,11 @@ impl AppState {
             }
         }
         draw_res?;
+        if request_repaint {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
         debug_out("mdhearts: ", "draw: end");
         self.maybe_clear_timeout_banner();
         Ok(())
@@ -2772,7 +2825,8 @@ unsafe extern "system" fn window_proc(
 fn window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_SETCURSOR => {
-            if let Some(cell) = state_cell(hwnd)
+            if (lparam.0 as usize & 0xFFFF) == HTCLIENT as usize
+                && let Some(cell) = state_cell(hwnd)
                 && let Ok(state) = cell.try_borrow()
             {
                 let cursor = if state.thinking.is_some() {
@@ -2785,7 +2839,7 @@ fn window_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LR
                 }
                 LRESULT(1)
             } else {
-                LRESULT(0)
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
         WM_NCCREATE => match AppState::new() {
@@ -3467,7 +3521,7 @@ impl AboutDialogState {
             }
         });
 
-        let _owner_guard = OwnerDisableGuard::new(owner);
+        let mut owner_guard = OwnerDisableGuard::new(owner);
         let mut init_state: Option<Box<RefCell<AboutDialogState>>> =
             Some(Box::new(RefCell::new(Self::new()?)));
 
@@ -3520,6 +3574,7 @@ impl AboutDialogState {
             while IsWindow(Some(hwnd)).as_bool() {
                 if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
+                        owner_guard.restore();
                         let _ = DestroyWindow(hwnd);
                         PostQuitMessage(msg.wParam.0 as i32);
                         break;
@@ -3869,6 +3924,9 @@ Built with Rust, Direct2D, and plenty of card shuffling.",
         if let Err(err) = end_result {
             if err.code().0 == D2DERR_RECREATE_TARGET {
                 self.discard_device_resources();
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return Ok(());
             }
             if draw_res.is_ok() {
@@ -4939,7 +4997,7 @@ impl CardBackDialog {
             }
         });
 
-        let _owner_guard = OwnerDisableGuard::new(owner);
+        let mut owner_guard = OwnerDisableGuard::new(owner);
         let result_sink = Rc::new(RefCell::new(None));
         let mut init_state: Option<Box<RefCell<CardBackDialogState>>> = Some(Box::new(
             RefCell::new(CardBackDialogState::new(current, result_sink.clone())?),
@@ -4995,6 +5053,7 @@ impl CardBackDialog {
             while IsWindow(Some(hwnd)).as_bool() {
                 if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
+                        owner_guard.restore();
                         let _ = DestroyWindow(hwnd);
                         PostQuitMessage(msg.wParam.0 as i32);
                         break;
@@ -5583,6 +5642,9 @@ impl CardBackDialogState {
         if let Err(err) = result {
             if err.code().0 == D2DERR_RECREATE_TARGET {
                 self.discard_device_resources();
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return Ok(());
             }
             if draw_res.is_ok() {

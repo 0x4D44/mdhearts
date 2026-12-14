@@ -28,8 +28,6 @@ jobs:
       CARGO_TERM_COLOR: always
       MDH_DEBUG_LOGS: "0"
       MDH_HARD_DETERMINISTIC: "1"
-      MDH_HARD_TEST_STEPS: "60"
-      MDH_FEATURE_HARD_STAGE12: "1"
       SMOKE_COUNT: ${{ github.event.inputs.smoke_count || '2' }}
       SMALL_COUNT: ${{ github.event.inputs.small_count || '3' }}
       MED_COUNT: ${{ github.event.inputs.med_count || '6' }}
