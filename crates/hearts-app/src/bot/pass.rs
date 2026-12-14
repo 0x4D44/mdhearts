@@ -120,7 +120,8 @@ impl PassPlanner {
             let candidates =
                 select_pimc_pass_candidates(&all_scored, best_score, orig_counts, hand_has_qs);
             if candidates.len() >= 2
-                && let Some(pimc_pick) = super::search_deep::choose_pass_pimc(ctx, &candidates)
+                && let Some(pimc_pick) =
+                    super::search_deep::choose_pass_pimc_scored(ctx, &candidates, None)
             {
                 if debug_enabled() {
                     eprintln!(
@@ -153,7 +154,7 @@ fn select_pimc_pass_candidates(
     best_score: i32,
     orig_counts: [usize; 4],
     hand_has_qs: bool,
-) -> Vec<[Card; 3]> {
+) -> Vec<([Card; 3], i32)> {
     if all_scored.len() < 2 || best_score - all_scored[1].0 > 3_500 {
         return Vec::new();
     }
@@ -215,7 +216,7 @@ fn select_pimc_pass_candidates(
         b.0.cmp(&a.0)
             .then_with(|| compare_sorted_triples(&a.2, &b.2))
     });
-    chosen.into_iter().map(|(_, t, _)| t).collect()
+    chosen.into_iter().map(|(s, t, _)| (t, s)).collect()
 }
 
 struct PassEvalContext {
@@ -1413,15 +1414,22 @@ mod tests {
         ];
         let pool = select_pimc_pass_candidates(&close, 10_000, [3, 3, 4, 3], true);
         assert_eq!(pool.len(), 6, "candidate pool capped at 6");
-        assert_eq!(pool[0], c1, "ordered by PassPlanner score descending");
-        assert!(
-            pool.contains(&club_void),
-            "must include best Club-void triple"
+        assert_eq!(
+            pool[0],
+            (c1, 10_000),
+            "ordered by PassPlanner score descending with exact score preserved"
         );
         assert!(
-            pool.contains(&diam_void),
-            "must include best Diamond-void triple"
+            pool.iter().any(|&(t, s)| t == club_void && s == 6_400),
+            "must include best Club-void triple with its score"
         );
-        assert!(pool.contains(&keep_qs), "must include best keep-Q♠ triple");
+        assert!(
+            pool.iter().any(|&(t, s)| t == diam_void && s == 6_200),
+            "must include best Diamond-void triple with its score"
+        );
+        assert!(
+            pool.iter().any(|&(t, s)| t == keep_qs && s == 7_000),
+            "must include best keep-Q♠ triple with its score"
+        );
     }
 }
