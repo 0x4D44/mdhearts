@@ -6,6 +6,7 @@ use crate::debug::debug_enabled;
 use hearts_core::model::card::Card;
 use hearts_core::model::hand::Hand;
 use hearts_core::model::passing::PassingDirection;
+use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::rank::Rank;
 use hearts_core::model::suit::Suit;
 use std::cmp::Ordering;
@@ -38,19 +39,31 @@ impl PassPlanner {
         };
         let passing_to_bust_target = style == BotStyle::HuntLeader
             && passing_target != ctx.seat
-            && target_score >= bust_threshold;
+            && target_score >= bust_threshold
+            && target_score < 100;
         let my_score = ctx.scores.score(ctx.seat);
+        let third_seat_beats_or_ties_us = PlayerPosition::LOOP
+            .iter()
+            .copied()
+            .any(|s| s != ctx.seat && s != passing_target && ctx.scores.score(s) <= my_score);
         let passing_to_kingmaker_target = non_tied
             && passing_target != ctx.seat
             && my_score > snapshot.min_score
-            && target_score >= 82;
+            && (82..100).contains(&target_score)
+            && third_seat_beats_or_ties_us;
 
         let cards: Vec<Card> = hand.iter().copied().collect();
         let orig_counts = suit_tally(&cards);
-        let orig_spade_guards = cards
+        let orig_raw_spade_guards = cards
             .iter()
             .filter(|c| c.suit == Suit::Spades && c.rank < Rank::Queen)
             .count();
+        let orig_low_spade_guards = cards
+            .iter()
+            .filter(|c| c.suit == Suit::Spades && c.rank <= Rank::Eight)
+            .count();
+        let orig_spade_guards =
+            compute_effective_spade_guards(orig_raw_spade_guards, orig_low_spade_guards);
         let n = cards.len();
 
         let eval_ctx = PassEvalContext {
@@ -306,16 +319,27 @@ fn score_pass_triple(
     let created_diamond_void = rem_counts[1] == 0 && eval.orig_counts[1] > 0;
     let has_minor_void = rem_counts[0] == 0 || rem_counts[1] == 0;
     let passed_qs = triple.iter().any(|c| c.is_queen_of_spades());
+    let passed_spade_honors = triple
+        .iter()
+        .filter(|c| c.suit == Suit::Spades && matches!(c.rank, Rank::Ace | Rank::King))
+        .count();
     // High-mid spades (9♠..=J♠) fail to duck under low spade leads when we lack at least
     // 2 true low guards (<= 8♠), so discount them to half value unless backed by >= 2 low spades.
-    let mid_spade_guards = spade_guards.saturating_sub(low_spade_guards);
-    let effective_spade_guards = if low_spade_guards >= 2 {
-        spade_guards
+    // When keeping Q♠, holding A♠ and/or K♠ removes the cards that can force Q♠ onto us,
+    // so each held A♠/K♠ counts as +1 effective guard.
+    let base_spade_guards = compute_effective_spade_guards(spade_guards, low_spade_guards);
+    let effective_spade_guards = if has_qs {
+        base_spade_guards + usize::from(has_as) + usize::from(has_ks)
     } else {
-        low_spade_guards + mid_spade_guards / 2
+        base_spade_guards
     };
 
     let mut score: i32 = 0;
+    if passed_qs && passed_spade_honors > 0 {
+        // Mild penalty for bundling A♠/K♠ with Q♠ in the same pass (hands the recipient
+        // spade control alongside Q♠ instead of forcing them to absorb an unprotected Q♠).
+        score -= (passed_spade_honors as i32) * 800;
+    }
 
     // 1. Evaluate remaining 10-card hand card-by-card (higher = healthier remaining hand).
     for (idx, &card) in cards.iter().enumerate() {
@@ -572,9 +596,9 @@ fn score_pass_triple(
         .sum();
 
     if eval.passing_to_kingmaker_target && passed_penalties > 0 {
-        // Don't feed penalties to an opponent near 100 when we trail min_player (kingmaking!).
+        // Don't feed penalties to an opponent near 100 when we trail a third seat (kingmaking!).
         score -= passed_penalties * 1_400;
-        if eval.target_score + (passed_penalties as u32) >= 100 {
+        if eval.target_score < 100 && eval.target_score + (passed_penalties as u32) >= 100 {
             score -= 10_000;
         }
     } else if targeted_penalties > 0 {
@@ -676,18 +700,30 @@ fn score_moon_pass(
                 }
             }
 
-            if suit == Suit::Spades
-                && rank == Rank::Queen
-                && (has_rank(Rank::Ace) || has_rank(Rank::King) || rem_len >= 3)
-            {
-                // Retain Q♠ for moon runs when protected by A♠/K♠ or spade length (>= 3),
-                // never hoarding a bare singleton Q♠ that loses to unseen A♠/K♠.
-                score += 4_500;
+            if suit == Suit::Spades && rank == Rank::Queen {
+                if has_rank(Rank::Ace) || has_rank(Rank::King) || rem_len >= 3 {
+                    // Retain Q♠ for moon runs when protected by A♠/K♠ or spade length (>= 3),
+                    // never hoarding a bare singleton Q♠ that loses to unseen A♠/K♠.
+                    score += 4_500;
+                } else if rem_len == 1 {
+                    // Bare unprotected Q♠ loses to unseen A♠/K♠ and breaks our moon: shed it!
+                    score -= 4_000;
+                }
             }
         }
     }
 
     score
+}
+
+#[inline]
+fn compute_effective_spade_guards(spade_guards: usize, low_spade_guards: usize) -> usize {
+    let mid_spade_guards = spade_guards.saturating_sub(low_spade_guards);
+    if low_spade_guards >= 2 {
+        spade_guards
+    } else {
+        low_spade_guards + mid_spade_guards / 2
+    }
 }
 
 fn suit_tally(cards: &[Card]) -> [usize; 4] {

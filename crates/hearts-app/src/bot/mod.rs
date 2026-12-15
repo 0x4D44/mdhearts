@@ -171,34 +171,43 @@ pub fn determine_style(ctx: &BotContext<'_>) -> BotStyle {
     }
 
     // HuntLeader (pushing an opponent >= 100 to end the match) ONLY makes sense
-    // when WE are in 1st place (lowest PROJECTED score including current-round penalties);
-    // otherwise ending the game hands victory to whoever is ahead of us.
+    // when WE are strictly in sole 1st place (unique lowest PROJECTED score including
+    // current-round penalties), nobody has already crossed 100 (no overtime / already-busted
+    // match), and an unbusted opponent is within striking distance of 100.
     let mut min_projected = u32::MAX;
-    let mut max_projected = 0u32;
-    let mut max_projected_player = ctx.seat;
+    let mut min_count = 0usize;
+    let mut max_unbusted_projected = 0u32;
+    let mut max_unbusted_player = ctx.seat;
+    let mut any_already_busted = false;
     for seat in PlayerPosition::LOOP {
         let p = ctx.scores.score(seat) + totals[seat.index()] as u32;
         if p < min_projected {
             min_projected = p;
+            min_count = 1;
+        } else if p == min_projected {
+            min_count += 1;
         }
-        if p > max_projected {
-            max_projected = p;
-            max_projected_player = seat;
+        if p >= 100 {
+            any_already_busted = true;
+        } else if p > max_unbusted_projected {
+            max_unbusted_projected = p;
+            max_unbusted_player = seat;
         }
     }
     let my_projected = my_score + totals[ctx.seat.index()] as u32;
-    let we_are_leading = my_projected == min_projected
-        && max_projected > min_projected
-        && max_projected_player != ctx.seat;
-    if we_are_leading {
+    let we_are_sole_leader = min_count == 1
+        && my_projected == min_projected
+        && max_unbusted_projected > min_projected
+        && max_unbusted_player != ctx.seat;
+    if we_are_sole_leader && !any_already_busted {
         if matches!(
             ctx.difficulty,
             BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
-        ) && max_projected >= 85
+        ) && max_unbusted_projected >= 85
         {
             return BotStyle::HuntLeader;
         }
-        if max_projected >= 90 {
+        if max_unbusted_projected >= 90 {
             return BotStyle::HuntLeader;
         }
     }
@@ -206,11 +215,22 @@ pub fn determine_style(ctx: &BotContext<'_>) -> BotStyle {
     BotStyle::Cautious
 }
 
-pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> (usize, usize, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MoonHandEval {
+    pub winners: usize,
+    pub losers: usize,
+    pub strict_losers: usize,
+    pub has_heart_control: bool,
+    pub heart_count: usize,
+}
+
+pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> MoonHandEval {
     let hand = ctx.hand();
     let mut winners = 0usize;
     let mut losers = 0usize;
+    let mut strict_losers = 0usize;
     let mut has_heart_control = false;
+    let mut heart_count = 0usize;
 
     for suit in Suit::ALL {
         let mut suit_cards: Vec<Rank> = hand
@@ -223,6 +243,18 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> (usize, usize, bool) {
         }
         suit_cards.sort_by_key(|a| std::cmp::Reverse(a.value()));
         let suit_len = suit_cards.len();
+        if suit == Suit::Hearts {
+            heart_count = suit_len;
+        }
+
+        let unseen_opp_in_suit = Rank::ORDERED
+            .iter()
+            .copied()
+            .filter(|&r| {
+                let c = Card::new(r, suit);
+                !hand.contains(c) && ctx.tracker.is_unseen(c)
+            })
+            .count();
 
         let live_ranks: Vec<Rank> = Rank::ORDERED
             .iter()
@@ -258,7 +290,10 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> (usize, usize, bool) {
         let long_running = suit_len >= 6
             && (top3_gaps == 0 || (top4_gaps <= 1 && (top5_gaps <= 1 || suit_len >= 7)));
 
-        for &rank in &suit_cards {
+        let mut top_solid = 0usize;
+        let mut suit_strict_non_top = 0usize;
+
+        for (idx, &rank) in suit_cards.iter().enumerate() {
             let higher_out = Rank::ORDERED
                 .iter()
                 .copied()
@@ -269,19 +304,39 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> (usize, usize, bool) {
                 })
                 .count();
 
+            if higher_out == 0 {
+                top_solid += 1;
+                if suit == Suit::Hearts && idx == 0 {
+                    // Require holding the highest live remaining Heart for true heart boss control.
+                    has_heart_control = true;
+                }
+            } else {
+                suit_strict_non_top += 1;
+            }
+
             let is_winner = higher_out == 0 || (higher_out == 1 && suit_len >= 4) || long_running;
             if is_winner {
                 winners += 1;
-                if suit == Suit::Hearts {
-                    has_heart_control = true;
-                }
             } else {
                 losers += 1;
             }
         }
+
+        // Strict losers: cards that are NOT guaranteed top-contiguous winners (`higher_out > 0`),
+        // unless our solid top run is at least as long as ALL remaining opponent cards in `suit`
+        // (cashing `top_solid` masters forces every opponent void in `suit`).
+        if top_solid < unseen_opp_in_suit {
+            strict_losers += suit_strict_non_top;
+        }
     }
 
-    (winners, losers, has_heart_control)
+    MoonHandEval {
+        winners,
+        losers,
+        strict_losers,
+        has_heart_control,
+        heart_count,
+    }
 }
 
 fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSnapshot) -> bool {
@@ -292,21 +347,21 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
 
     let totals = ctx.round.penalty_totals();
     let my_round_penalties = totals[ctx.seat.index()];
-    let (winners, losers, has_heart_control) = evaluate_moon_hand(ctx);
+    let eval = evaluate_moon_hand(ctx);
     let trailing = my_score > snapshot.min_score + 15;
 
     if matches!(
         ctx.round.phase(),
         hearts_core::model::round::RoundPhase::Passing(_)
     ) {
-        if !has_heart_control {
+        if !eval.has_heart_control {
             return false;
         }
-        let effective_losers = losers.saturating_sub(3);
+        let effective_losers = eval.losers.saturating_sub(3);
         if trailing {
-            return winners >= 7 && effective_losers <= 3;
+            return eval.winners >= 7 && effective_losers <= 3;
         }
-        return winners >= 8 && effective_losers <= 2;
+        return eval.winners >= 8 && effective_losers <= 2;
     }
 
     // If the current trick already carries penalties (or we are void and hold only penalty cards)
@@ -314,6 +369,7 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
     // penalties on this trick and break our moon. Abort immediately so `score_slough` sheds Q♠
     // and high hearts onto the moon-breaker instead of hoarding them for a dead moon.
     let trick = ctx.round.current_trick();
+    let mut on_lead_or_can_win = true;
     if !trick.plays().is_empty()
         && !trick.plays().iter().any(|p| p.position == ctx.seat)
         && let Some(lead_suit) = trick.lead_suit()
@@ -328,6 +384,7 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
         let can_win_trick = hand
             .iter()
             .any(|c| c.suit == lead_suit && c.rank.value() > prov_rank);
+        on_lead_or_can_win = can_win_trick;
         let must_drop_penalty =
             !hand.iter().any(|c| c.suit == lead_suit) && hand.iter().all(|c| c.penalty_value() > 0);
         if !can_win_trick && (trick.penalty_total() > 0 || must_drop_penalty) {
@@ -335,64 +392,95 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
         }
     }
 
-    // Verify all 26 penalty points are still attainable (already won by us, on the current
-    // trick, in our hand, or still unseen in opponents' hands).
-    let mut available_penalties: u32 = my_round_penalties as u32 + trick.penalty_total() as u32;
+    // Verify all 26 penalty points are still physically attainable (already won by us, on the
+    // current trick, in our hand, or playable by opponents within the remaining tricks).
     let on_table = |c: Card| trick.plays().iter().any(|p| p.card == c);
     let qs = Card::new(Rank::Queen, Suit::Spades);
-    if !on_table(qs) && (hand.contains(qs) || ctx.tracker.is_unseen(qs)) {
-        available_penalties += 13;
-    }
-    for rank in Rank::ORDERED {
-        let h = Card::new(rank, Suit::Hearts);
-        if !on_table(h) && (hand.contains(h) || ctx.tracker.is_unseen(h)) {
-            available_penalties += 1;
+    let mut my_hand_penalties: u32 = 0;
+    let mut qs_unseen_in_opp = false;
+    if !on_table(qs) {
+        if hand.contains(qs) {
+            my_hand_penalties += 13;
+        } else if ctx.tracker.is_unseen(qs) {
+            qs_unseen_in_opp = true;
         }
     }
+    let mut unseen_opp_hearts: u32 = 0;
+    for rank in Rank::ORDERED {
+        let h = Card::new(rank, Suit::Hearts);
+        if !on_table(h) {
+            if hand.contains(h) {
+                my_hand_penalties += 1;
+            } else if ctx.tracker.is_unseen(h) {
+                unseen_opp_hearts += 1;
+            }
+        }
+    }
+    let opp_plays_in_current = trick
+        .plays()
+        .iter()
+        .filter(|p| p.position != ctx.seat)
+        .count();
+    let opp_cards_to_play = (3 * hand.len()).saturating_sub(opp_plays_in_current) as u32;
+    let max_opp_penalties = if qs_unseen_in_opp && opp_cards_to_play > 0 {
+        13 + (opp_cards_to_play - 1).min(unseen_opp_hearts)
+    } else {
+        opp_cards_to_play.min(unseen_opp_hearts)
+    };
+    let available_penalties: u32 = my_round_penalties as u32
+        + trick.penalty_total() as u32
+        + my_hand_penalties
+        + max_opp_penalties;
     if available_penalties < 26 {
         return false;
     }
 
-    // 100%-locked moon (zero losers): never abort on Trick 5+ while cashing side masters,
-    // and never abort in 1..3-card locked endgames.
-    if losers == 0 && (my_round_penalties > 0 || has_heart_control) {
+    // 100%-locked moon (zero STRICT losers): bypasses `cards_played > 16` and `my_score >= 75`,
+    // and never requires `has_heart_control` when on lead or able to win the current trick
+    // (winning every remaining trick captures all 26 penalty points even with 0 hearts).
+    if eval.strict_losers == 0
+        && (on_lead_or_can_win || my_round_penalties > 0 || eval.has_heart_control)
+    {
         return true;
     }
 
     // Mid-round continuation once we already hold substantial sole penalties
     if my_round_penalties >= 6
-        && winners > 0
-        && losers <= 2
-        && winners >= hand.len().saturating_sub(2)
+        && eval.winners > 0
+        && eval.losers <= 2
+        && eval.winners >= hand.len().saturating_sub(2)
     {
         return true;
     }
 
-    if ctx.cards_played() > 16 && my_round_penalties == 0 {
+    // Allow a strong 1-loser moon run (holding boss heart control and >= 3 hearts or sole pts)
+    // to continue past Trick 4 while cashing clean side masters before running hearts.
+    let strong_one_loser_run = eval.losers <= 1
+        && eval.has_heart_control
+        && eval.winners >= hand.len().saturating_sub(1)
+        && (eval.heart_count >= 3 || my_round_penalties > 0);
+
+    if ctx.cards_played() > 16 && my_round_penalties == 0 && !strong_one_loser_run {
         return false;
     }
 
     // Avoid risking an immediate 100-point bust late in the match unless near-lock
-    if my_score >= 75 && my_round_penalties == 0 && (losers > 2 || ctx.cards_played() >= 8) {
+    if my_score >= 75 && my_round_penalties == 0 && (eval.losers > 2 || ctx.cards_played() >= 8) {
         return false;
     }
 
-    if !has_heart_control && my_round_penalties == 0 {
+    if !eval.has_heart_control && my_round_penalties == 0 {
         return false;
     }
 
-    if (winners >= 9 && losers <= 4)
-        || (winners >= 8 && losers <= 2)
-        || (trailing && winners >= 8 && losers <= 3)
+    let min_endgame_winners = if my_round_penalties > 0 { 2 } else { 4 };
+    (eval.winners >= 9 && eval.losers <= 4)
+        || (eval.winners >= 8 && eval.losers <= 2)
+        || (trailing && eval.winners >= 8 && eval.losers <= 3)
         || (hand.len() <= 9
-            && losers <= 1
-            && winners >= hand.len().saturating_sub(1)
-            && winners >= 4)
-    {
-        return true;
-    }
-
-    false
+            && eval.losers <= 1
+            && eval.winners >= hand.len().saturating_sub(1)
+            && eval.winners >= min_endgame_winners)
 }
 
 /// Returns `Some(shooter)` if an opponent is actively threatening to shoot the moon:
@@ -635,9 +723,9 @@ mod tests {
             &tracker,
             BotDifficulty::NormalHeuristic,
         );
-        let (winners, losers, _) = evaluate_moon_hand(&ctx);
-        assert_eq!(winners, 4, "only A/K clubs and A/K hearts are winners");
-        assert_eq!(losers, 9, "5-4-3-2 in both suits + 2♠ are losers");
+        let eval = evaluate_moon_hand(&ctx);
+        assert_eq!(eval.winners, 4, "only A/K clubs and A/K hearts are winners");
+        assert_eq!(eval.losers, 9, "5-4-3-2 in both suits + 2♠ are losers");
         assert_eq!(determine_style(&ctx), BotStyle::Cautious);
     }
 
