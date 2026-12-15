@@ -22,7 +22,7 @@ Run `mdhearts.exe` (or `cargo run -p hearts-app --bin mdhearts --`) with the fol
 - `--compare-once <seed> <seat>`
   - Compares Normal vs Hard top selection and prints Hard stats (scanned, elapsed).
 - `--compare-batch <seat> <seed_start> <count> [--out <path>] [--only-disagree]`
-  - Emits CSV rows `seed,seat,normal_top,hard_top,agree,hard_scanned,hard_elapsed_ms`.
+  - Emits CSV rows `seed,seat,diffA,diffB,diffA_top,diffB_top,agree,diffB_scanned,diffB_elapsed_ms`.
   - `--out <path>` writes to file; `--only-disagree` filters to rows where Normal and Hard differ.
 - `--explain-json <seed> <seat> <path> [difficulty]`
   - Writes a JSON dump containing candidates, difficulty, weights, and (for hard) verbose candidate breakdown and stats.

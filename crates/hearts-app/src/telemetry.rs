@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 static HARD_SINK: OnceLock<TelemetrySink> = OnceLock::new();
-static DECISION_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EXPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_RECORD_CAPACITY: usize = 512;
@@ -21,6 +20,7 @@ pub struct TelemetrySink {
     record_capacity: usize,
     file_retention: usize,
     records: RwLock<Vec<HardTelemetryRecord>>,
+    decision_counter: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,7 +110,12 @@ impl TelemetrySink {
             record_capacity: record_capacity.max(1),
             file_retention: file_retention.max(1),
             records: RwLock::new(Vec::new()),
+            decision_counter: AtomicU64::new(1),
         }
+    }
+
+    pub fn next_decision_index(&self) -> u64 {
+        self.decision_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn push(&self, record: HardTelemetryRecord) {
@@ -128,6 +133,7 @@ impl TelemetrySink {
 
     pub fn clear(&self) {
         self.records.write().clear();
+        self.decision_counter.store(1, Ordering::Relaxed);
     }
 
     #[allow(dead_code)]
@@ -172,8 +178,18 @@ impl HardTelemetryRecord {
         difficulty: Option<crate::bot::BotDifficulty>,
         phase: Option<&str>,
     ) -> Self {
+        let decision_index = hard::next_decision_index();
+        Self::from_tracker_with_index(decision_index, seat, tracker, difficulty, phase)
+    }
+
+    fn from_tracker_with_index(
+        decision_index: u64,
+        seat: PlayerPosition,
+        tracker: &UnseenTracker,
+        difficulty: Option<crate::bot::BotDifficulty>,
+        phase: Option<&str>,
+    ) -> Self {
         let timestamp_ms = now_millis();
-        let decision_index = DECISION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let entropy = tracker.belief_entropy();
         let metrics = tracker.belief_cache_metrics();
         HardTelemetryRecord {
@@ -391,9 +407,12 @@ pub mod hard {
         })
     }
 
+    pub(super) fn next_decision_index() -> u64 {
+        with_active_sink(|sink| sink.next_decision_index())
+    }
+
     pub fn reset() {
         with_active_sink(|sink| sink.clear());
-        DECISION_COUNTER.store(1, Ordering::Relaxed);
     }
 
     pub fn record_pre_decision(
@@ -401,9 +420,16 @@ pub mod hard {
         tracker: &UnseenTracker,
         difficulty: crate::bot::BotDifficulty,
     ) {
-        let record =
-            HardTelemetryRecord::from_tracker(seat, tracker, Some(difficulty), Some("pre"));
-        with_active_sink(|sink| sink.push(record));
+        with_active_sink(|sink| {
+            let record = HardTelemetryRecord::from_tracker_with_index(
+                sink.next_decision_index(),
+                seat,
+                tracker,
+                Some(difficulty),
+                Some("pre"),
+            );
+            sink.push(record);
+        });
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -413,15 +439,22 @@ pub mod hard {
         difficulty: crate::bot::BotDifficulty,
         data: PostDecisionData<'_>,
     ) {
-        let mut record =
-            HardTelemetryRecord::from_tracker(seat, tracker, Some(difficulty), Some("post"));
-        record.think_limit_ms = data.think_limit_ms;
-        record.elapsed_ms = Some(data.elapsed_ms);
-        record.timed_out = Some(data.timed_out);
-        record.fallback = data.fallback.map(|f| f.to_string());
-        record.search_stats = data.search_stats;
-        record.controller_bias_delta = data.controller_bias_delta;
-        with_active_sink(|sink| sink.push(record));
+        with_active_sink(|sink| {
+            let mut record = HardTelemetryRecord::from_tracker_with_index(
+                sink.next_decision_index(),
+                seat,
+                tracker,
+                Some(difficulty),
+                Some("post"),
+            );
+            record.think_limit_ms = data.think_limit_ms;
+            record.elapsed_ms = Some(data.elapsed_ms);
+            record.timed_out = Some(data.timed_out);
+            record.fallback = data.fallback.map(|f| f.to_string());
+            record.search_stats = data.search_stats;
+            record.controller_bias_delta = data.controller_bias_delta;
+            sink.push(record);
+        });
     }
 
     pub fn export(destination: Option<PathBuf>) -> io::Result<(PathBuf, HardTelemetrySummary)> {
@@ -751,5 +784,55 @@ mod tests {
         let records = sink.snapshot();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].seat, "East");
+    }
+
+    #[test]
+    fn scoped_sink_reset_does_not_mutate_other_sink_counters() {
+        use std::sync::Arc;
+        let sink_a = hard::new_scoped_sink();
+        let sink_b = hard::new_scoped_sink();
+
+        hard::with_scoped_sink(Arc::clone(&sink_a), || {
+            let tracker = UnseenTracker::new();
+            hard::record_pre_decision(
+                PlayerPosition::North,
+                &tracker,
+                crate::bot::BotDifficulty::FutureHard,
+            );
+            hard::record_pre_decision(
+                PlayerPosition::East,
+                &tracker,
+                crate::bot::BotDifficulty::FutureHard,
+            );
+        });
+
+        hard::with_scoped_sink(Arc::clone(&sink_b), || {
+            let tracker = UnseenTracker::new();
+            hard::record_pre_decision(
+                PlayerPosition::South,
+                &tracker,
+                crate::bot::BotDifficulty::FutureHard,
+            );
+            hard::reset();
+            hard::record_pre_decision(
+                PlayerPosition::West,
+                &tracker,
+                crate::bot::BotDifficulty::FutureHard,
+            );
+        });
+
+        hard::with_scoped_sink(Arc::clone(&sink_a), || {
+            let tracker = UnseenTracker::new();
+            hard::record_pre_decision(
+                PlayerPosition::South,
+                &tracker,
+                crate::bot::BotDifficulty::FutureHard,
+            );
+        });
+
+        let a_indices: Vec<u64> = sink_a.snapshot().iter().map(|r| r.decision_index).collect();
+        let b_indices: Vec<u64> = sink_b.snapshot().iter().map(|r| r.decision_index).collect();
+        assert_eq!(a_indices, vec![1, 2, 3]);
+        assert_eq!(b_indices, vec![1]);
     }
 }

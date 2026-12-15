@@ -2,7 +2,7 @@
 
 _Last updated: 24 September 2025_
 
-- **Rust edition:** Target Rust 1.85+ with the 2024 edition across all crates (`Cargo.toml` already set).
+- **Rust edition:** Target Rust 1.88+ with the 2024 edition across all crates (`Cargo.toml` already set; required for Edition 2024 `if let ... && ...` let-chains).
 - **Workspace layout:**
   - `hearts-core` – deterministic rules and game state, pure Rust, no platform bindings.
   - `hearts-app` – controller, AI planners (`bot/`), CLI tooling, and Windows-specific Win32/Direct2D UI (`platform/`).

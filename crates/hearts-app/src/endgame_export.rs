@@ -247,6 +247,17 @@ impl EndgameExport {
         } else {
             Trick::new(parse_seat(&self.leader)?)
         };
+        if self.starting_player.is_some()
+            && self.current_trick.is_some()
+            && !self.leader.trim().is_empty()
+        {
+            let top_leader = parse_seat(&self.leader)?;
+            if top_leader != current_trick.leader() {
+                return Err(EndgameLoadError::InvalidTrick(
+                    "top-level leader does not match current_trick.leader",
+                ));
+            }
+        }
         if current_trick.is_complete() {
             return Err(EndgameLoadError::InvalidTrick(
                 "current_trick must not have 4 plays",
@@ -671,5 +682,23 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&passing_export).unwrap()).unwrap();
         short_passing.hands.get_mut("E").unwrap().pop();
         assert!(short_passing.rehydrate().is_err());
+
+        // 5. Top-level leader mismatch or invalid seat rejected when both starting_player
+        //    and current_trick are present, while empty leader is permitted.
+        let mut bad_top_leader: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        let mismatched = controller.trick_leader().next();
+        bad_top_leader.leader = format!("{mismatched:?}");
+        assert!(bad_top_leader.rehydrate().is_err());
+
+        let mut garbage_top_leader: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        garbage_top_leader.leader = "not-a-seat".to_string();
+        assert!(garbage_top_leader.rehydrate().is_err());
+
+        let mut empty_top_leader: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+        empty_top_leader.leader = String::new();
+        assert!(empty_top_leader.rehydrate().is_ok());
     }
 }

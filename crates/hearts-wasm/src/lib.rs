@@ -1059,6 +1059,7 @@ mod tests {
         // with a unique leader (avoids Hearts tie-at-min continuation).
         let mut snap: MatchSnapshot = serde_json::from_str(&engine.export_snapshot()).unwrap();
         snap.scores = [90, 95, 96, 97];
+        snap.round_start_scores = Some([90, 95, 96, 97]);
         engine
             .import_snapshot_internal(&serde_json::to_string(&snap).unwrap())
             .unwrap();

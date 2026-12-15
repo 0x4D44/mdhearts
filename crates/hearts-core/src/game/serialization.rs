@@ -187,10 +187,10 @@ impl MatchSnapshot {
             }
         }
 
-        if has_round
-            && state.round().tricks_completed() < 13
+        if state.round().tricks_completed() < 13
             && state.scores().standings().iter().any(|&score| score >= 100)
             && state.scores().unique_leader().is_some()
+            && self.match_winner.is_none()
         {
             return Err(format!(
                 "round has {} completed tricks, but scores {:?} already have a unique winner at >= 100 points",
@@ -210,16 +210,60 @@ impl MatchSnapshot {
         });
         state.set_finished_winner(restored_winner);
 
-        let start_totals = if let Some(start) = self.round_start_scores {
-            start
-        } else if restored_winner.is_some() && state.round().tricks_completed() == 13 {
-            let mut delta_board = ScoreBoard::new();
-            delta_board.apply_hand(state.round().penalty_totals());
-            let delta = delta_board.standings();
-            let post = state.scores().standings();
-            std::array::from_fn(|i| post[i].saturating_sub(delta[i]))
-        } else {
+        let start_totals = if restored_winner.is_none() {
+            if let Some(start) = self.round_start_scores
+                && start != self.scores
+            {
+                return Err(format!(
+                    "round_start_scores {start:?} does not match scores {:?} while match is not finished",
+                    self.scores
+                ));
+            }
             *state.scores().standings()
+        } else if has_round {
+            let penalties = state.round().penalty_totals();
+            let mut delta_board = ScoreBoard::new();
+            delta_board.apply_hand(penalties);
+            let delta = *delta_board.standings();
+            let post = *state.scores().standings();
+
+            let start = if let Some(start) = self.round_start_scores {
+                let mut check_board = ScoreBoard::new();
+                check_board.set_totals(start);
+                check_board.apply_hand(penalties);
+                if *check_board.standings() != post {
+                    return Err(format!(
+                        "round_start_scores {start:?} plus round penalties {penalties:?} yields {:?}, expected scores {post:?}",
+                        check_board.standings()
+                    ));
+                }
+                start
+            } else {
+                let mut derived = [0u32; 4];
+                for i in 0..4 {
+                    if post[i] < delta[i] {
+                        return Err(format!(
+                            "scores {post:?} cannot be produced by round penalty delta {delta:?} (seat {i} underflow)"
+                        ));
+                    }
+                    derived[i] = post[i] - delta[i];
+                }
+                derived
+            };
+
+            let mut start_board = ScoreBoard::new();
+            start_board.set_totals(start);
+            if start_board.standings().iter().any(|&score| score >= 100)
+                && start_board.unique_leader().is_some()
+            {
+                return Err(format!(
+                    "pre-round scores {start:?} already had a unique winner at >= 100 points"
+                ));
+            }
+            start
+        } else {
+            self.round_start_scores
+                .unwrap_or(*state.scores().standings())
         };
         let mut round_start_board = ScoreBoard::new();
         round_start_board.set_totals(start_totals);
@@ -542,6 +586,17 @@ impl RoundSnapshot {
                             hands[seat_idx].len()
                         ));
                     }
+                }
+                let two_of_clubs = Card::new(Rank::Two, Suit::Clubs);
+                let starter_idx = self.starting_player.index();
+                let starter_holds_2c = hands[starter_idx].contains(two_of_clubs)
+                    || parsed_submissions[starter_idx]
+                        .is_some_and(|cards| cards.contains(&two_of_clubs));
+                if !starter_holds_2c {
+                    return Err(format!(
+                        "starting_player {:?} does not hold 2C in hand or pass submission",
+                        self.starting_player
+                    ));
                 }
                 let state = PassingState::with_submissions(passing_direction, parsed_submissions);
                 let round = RoundState::from_hands_with_state(
@@ -1135,8 +1190,139 @@ mod tests {
 
         let mut tiebreaker_mid_round = base.clone();
         tiebreaker_mid_round.scores = [40, 40, 105, 60];
+        tiebreaker_mid_round.round_start_scores = Some([40, 40, 105, 60]);
         tiebreaker_mid_round.match_winner = None;
         assert!(tiebreaker_mid_round.try_restore_full().is_ok());
+    }
+
+    #[test]
+    fn try_restore_full_enforces_round_start_scores_legacy_split_brain_and_passing_2c() {
+        // 1. Mid-round contradictory round_start_scores rejected.
+        let fresh_hold = MatchState::with_seed_round_direction(
+            42,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+        let mut contradictory_mid = MatchSnapshot::capture_full(&fresh_hold);
+        contradictory_mid.scores = [10, 20, 30, 40];
+        contradictory_mid.round_start_scores = Some([0, 20, 30, 40]);
+        assert!(contradictory_mid.try_restore_full().is_err());
+
+        // Build a finished match snapshot (13 completed tricks, unique winner at >= 100).
+        let mut finished = MatchState::with_seed_round_direction(
+            77,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+        finished.set_pre_round_scores([95, 40, 60, 70]);
+        for _ in 0..52 {
+            let round = finished.round();
+            let seat = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(seat);
+            let _ = finished.round_mut().play_card(seat, legal[0]).unwrap();
+        }
+        let winner = finished
+            .finish_round_and_start_next()
+            .expect("finished match has winner");
+        let finished_snap = MatchSnapshot::capture_full(&finished);
+        let mut delta_board = crate::model::score::ScoreBoard::new();
+        delta_board.apply_hand(finished.round().penalty_totals());
+        let delta = *delta_board.standings();
+
+        // 2. Finished round with mismatched explicit round_start_scores rejected.
+        let mut bad_start = finished_snap.clone();
+        bad_start.round_start_scores = Some([94, 40, 60, 70]);
+        assert!(bad_start.try_restore_full().is_err());
+
+        // 3. Finished round whose explicit round_start_scores already had a unique >= 100 winner rejected.
+        let already_won_start = [110, 40, 60, 70];
+        let mut already_won_post = crate::model::score::ScoreBoard::new();
+        already_won_post.set_totals(already_won_start);
+        already_won_post.apply_hand(finished.round().penalty_totals());
+        let mut already_won_snap = finished_snap.clone();
+        already_won_snap.round_start_scores = Some(already_won_start);
+        already_won_snap.scores = *already_won_post.standings();
+        already_won_snap.match_winner = already_won_post.unique_leader();
+        assert!(already_won_snap.match_winner.is_some());
+        assert!(already_won_snap.clone().try_restore_full().is_err());
+
+        // 4. Legacy finished round (round_start_scores: None) with score < delta underflow rejected.
+        let nonzero_seat = delta
+            .iter()
+            .position(|&d| d > 0)
+            .expect("at least one seat received penalties");
+        let mut underflow_snap = finished_snap.clone();
+        underflow_snap.round_start_scores = None;
+        let mut underflow_scores = [110, 120, 130, 140];
+        underflow_scores[nonzero_seat] = delta[nonzero_seat] - 1;
+        underflow_snap.scores = underflow_scores;
+        let mut uf_board = crate::model::score::ScoreBoard::new();
+        uf_board.set_totals(underflow_scores);
+        underflow_snap.match_winner = uf_board.unique_leader();
+        assert!(underflow_snap.match_winner.is_some());
+        assert!(underflow_snap.try_restore_full().is_err());
+
+        // 5. Legacy finished round (round_start_scores: None) whose derived pre-round scores
+        //    already had a unique >= 100 winner rejected.
+        let mut legacy_already_won = already_won_snap;
+        legacy_already_won.round_start_scores = None;
+        assert!(legacy_already_won.try_restore_full().is_err());
+
+        // 6. Legacy round: None split-brain (>= 100 with unique leader and match_winner: None) rejected,
+        //    while explicit MatchSnapshot::capture(&finished) (round: None, match_winner: Some) succeeds.
+        let mut legacy_split_brain = MatchSnapshot::capture(&finished);
+        assert!(legacy_split_brain.round.is_none());
+        assert_eq!(legacy_split_brain.match_winner, Some(winner));
+        let restored_minimal_finished = legacy_split_brain
+            .clone()
+            .try_restore_full()
+            .expect("explicit capture(&finished) with match_winner restores");
+        assert_eq!(restored_minimal_finished.finished_winner(), Some(winner));
+
+        legacy_split_brain.match_winner = None;
+        legacy_split_brain.round_start_scores = None;
+        assert!(legacy_split_brain.try_restore_full().is_err());
+
+        // 7. Passing phase starting_player must hold 2C in hand or in their pass submission.
+        let mut passing = MatchState::with_seed(PlayerPosition::North, 42);
+        let starter = passing.round().starting_player();
+        let two_c = Card::new(Rank::Two, Suit::Clubs);
+        let starter_cards = passing.round().hand(starter).cards().to_vec();
+        let mut pass_with_2c = [two_c; 3];
+        let mut idx = 1;
+        for card in starter_cards {
+            if card != two_c && idx < 3 {
+                pass_with_2c[idx] = card;
+                idx += 1;
+            }
+        }
+        passing
+            .round_mut()
+            .submit_pass(starter, pass_with_2c)
+            .expect("starter submits pass containing 2C");
+        let pass_with_2c_snap = MatchSnapshot::capture_full(&passing);
+        assert!(
+            pass_with_2c_snap.clone().try_restore_full().is_ok(),
+            "starter holding 2C in pass submission must restore"
+        );
+
+        let mut wrong_passing_starter = pass_with_2c_snap;
+        let other = starter.next();
+        wrong_passing_starter.round_starting_player = other;
+        let round = wrong_passing_starter.round.as_mut().unwrap();
+        round.starting_player = other;
+        round.current_trick.leader = other;
+        assert!(
+            wrong_passing_starter.try_restore_full().is_err(),
+            "passing starting_player without 2C in hand or submission must be rejected"
+        );
     }
 
     #[test]

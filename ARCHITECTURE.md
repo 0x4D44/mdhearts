@@ -83,13 +83,13 @@ Clean separation: no circular dependencies, core is fully portable.
 **3. Hard (PIMC Search) - Advanced**
 - Whole-trick bitmask PIMC (Perfect Information Monte Carlo) search over belief-consistent opponent worlds (`UnseenTracker::sample_world`)
 - Common Random Numbers across root legal moves, with deterministic RNG seeded strictly from public state + own hand
-- Exact bitmask double-dummy endgame solver for positions with ≤6 cards remaining
+- Exact bitmask double-dummy endgame solver for positions with ≤5 cards remaining
 - 40ms default wall-clock think cap (deterministic step-budget mode for regression testing)
 - Configurable fallback to `PlayPlannerHard` heuristic continuation search if deep search is disabled
 
 **4. Search (Deep PIMC + Endgame) - Expert**
 - Higher-budget whole-trick bitmask PIMC search with deeper lookahead and wider world sampling
-- Exact bitmask double-dummy endgame solver for positions with ≤7 cards remaining
+- Exact bitmask double-dummy endgame solver for positions with ≤5 cards remaining unconditionally, plus gated 6-card positions (when remaining penalties ≤8 or a Shoot-the-Moon is still possible)
 - Thread-local 65,536-entry Zobrist transposition table (~1 MB, O(1) generation clear, WASM-safe)
 - Exact card-equivalence pruning and moon-shooting terminal evaluation
 - 150ms default wall-clock think cap with strict deadline and cancellation checks
@@ -103,7 +103,7 @@ Clean separation: no circular dependencies, core is fully portable.
 4. Select highest score
 
 **Hard & Search AI (Bitmask PIMC + Exact Endgame):**
-1. Check if endgame (≤6 cards for Hard, ≤7 cards for Search)
+1. Check if endgame (≤5 cards for Hard; ≤5 cards unconditionally + gated 6-card positions for Search)
    - If yes: Run `EndgameSolver` (exact bitmask double-dummy solver over belief-consistent worlds) with clean timeout fallback
    - If no: Continue to whole-trick bitmask PIMC search (`search_deep.rs`)
 2. Sample K belief-consistent opponent hands via `UnseenTracker::sample_world` (never peeks at hidden opponent cards; Common Random Numbers across all root moves)
@@ -118,14 +118,14 @@ Clean separation: no circular dependencies, core is fully portable.
 
 ### Bot Components
 
-- **mod.rs:** Core types (BotContext, BotDifficulty, BotStyle, DecisionLimit)
-- **play.rs:** PlayPlanner (Normal heuristic AI, ~1,700 lines)
-- **search.rs:** PlayPlannerHard (Hard search AI, ~1,900 lines)
-- **search_deep.rs:** DeepSearchEngine (Search AI with alpha-beta, ~776 lines)
-- **endgame.rs:** EndgameSolver (Perfect endgame play, ~400 lines)
-- **pass.rs:** PassPlanner (card passing logic, ~600 lines)
-- **tracker.rs:** UnseenTracker (void inference, beliefs, sampling, ~700 lines)
-- **adviser.rs:** Optional external bias system (~65 lines)
+- **mod.rs:** Core types (`BotContext`, `BotDifficulty`, `BotStyle`, `DecisionLimit`)
+- **play.rs:** `PlayPlanner` (Normal heuristic AI)
+- **search.rs:** `PlayPlannerHard` (Hard planner entrypoint, heuristic continuation search fallback, and deterministic evaluation)
+- **search_deep.rs:** `DeepSearchEngine` (whole-trick bitmask PIMC search engine for Hard and Search)
+- **endgame.rs:** `EndgameSolver` (compact 52-bit bitmask representation and exact double-dummy endgame solver)
+- **pass.rs:** `PassPlanner` (card passing logic)
+- **tracker.rs:** `UnseenTracker` (void inference, beliefs, and belief-consistent world sampling)
+- **adviser.rs:** Optional external bias system
 
 ---
 
@@ -262,8 +262,11 @@ Cargo.toml (workspace root)
 ### CI Pipeline (GitHub Actions)
 
 **Job 1: test (Linux + Windows matrix)**
-- Build --all --release
-- Test --all --verbose
+- Format check (`cargo fmt --all -- --check`)
+- Lint (`cargo clippy --workspace --all-targets -- -D warnings`)
+- Build (`cargo build --all --release`)
+- WASM check & build on Linux (`cargo clippy --target wasm32-unknown-unknown -p hearts-wasm -- -D warnings` and `cargo build --target wasm32-unknown-unknown --release -p hearts-wasm`)
+- Test (`cargo test --all --verbose`)
 - Cached cargo registry
 
 **Job 2: eval-smoke (Linux, PR only)**

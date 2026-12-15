@@ -1499,7 +1499,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mix = args.next().ok_or(CliError::MissingArgument(
                 "--match-mixed requires <mix> (e|n|h|s for N,E,S,W)",
             ))?;
-            if mix.len() != 4 {
+            if mix.chars().count() != 4 {
                 return Err(CliError::UnknownCommand(
                     "--match-mixed <mix> must be 4 chars (N,E,S,W)".to_string(),
                 ));
@@ -1621,7 +1621,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mix = args.next().ok_or(CliError::MissingArgument(
                 "--match-mixed-file requires <mix> (e|n|h|s for N,E,S,W)",
             ))?;
-            if mix.len() != 4 {
+            if mix.chars().count() != 4 {
                 return Err(CliError::UnknownCommand(
                     "--match-mixed-file <mix> must be 4 chars (N,E,S,W)".to_string(),
                 ));
@@ -2122,6 +2122,9 @@ impl EnvRestoreGuard {
 impl Drop for EnvRestoreGuard {
     fn drop(&mut self) {
         for (k, prev) in &self.entries {
+            if std::env::var(k).ok() == *prev {
+                continue;
+            }
             unsafe {
                 match prev {
                     Some(v) => std::env::set_var(k, v),
@@ -2520,5 +2523,29 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn match_mixed_rejects_multibyte_utf8_wrong_char_count() {
+        // "éab" is 4 UTF-8 bytes but only 3 chars; must be rejected by the 4-char check.
+        let mixed = run_cli_with_args(
+            ["--match-mixed", "north", "1", "1", "éab"]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert!(
+            matches!(mixed, Err(CliError::UnknownCommand(ref msg)) if msg.contains("must be 4 chars")),
+            "expected 4-char rejection for --match-mixed"
+        );
+
+        let mixed_file = run_cli_with_args(
+            ["--match-mixed-file", "north", "éab"]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert!(
+            matches!(mixed_file, Err(CliError::UnknownCommand(ref msg)) if msg.contains("must be 4 chars")),
+            "expected 4-char rejection for --match-mixed-file"
+        );
     }
 }

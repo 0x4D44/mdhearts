@@ -20,7 +20,6 @@ getrandom = { version = "0.2", features = ["js"] }
 [[bin]]
 name = "mdhearts"
 path = "src/main.rs"
-test = false
 
 [build-dependencies]
 time = { version = "0.3", features = ["formatting", "macros"] }

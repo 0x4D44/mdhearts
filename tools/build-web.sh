@@ -13,6 +13,7 @@ if [ "$OUT_REAL" = "$WEB_REAL" ] || [ "$OUT_REAL" = "$ROOT_REAL" ] || [ -e "$OUT
   echo "[mdhearts] Error: output directory must not resolve to $ROOT_REAL, $WEB_REAL, or a git repository (use a staging dir like $ROOT/web/dist)." >&2
   exit 1
 fi
+OUT="$OUT_REAL"
 
 cd "$ROOT"
 
