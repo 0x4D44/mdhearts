@@ -93,6 +93,11 @@ impl MatchState {
         self.round_start_scores = scores;
     }
 
+    pub fn set_pre_round_scores(&mut self, totals: [u32; 4]) {
+        self.scores.set_totals(totals);
+        self.round_start_scores.set_totals(totals);
+    }
+
     pub fn round(&self) -> &RoundState {
         &self.current_round
     }

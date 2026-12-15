@@ -12,7 +12,7 @@ Run `mdhearts.exe` (or `cargo run -p hearts-app --bin mdhearts --`) with the fol
   - Prints Normal and Hard weight summaries (respects env overrides).
   - Optional: `--out <path>` writes the summary to a file.
 - `--explain-once <seed> <seat> [difficulty]`
-  - Explains the current decision for the given seat and seed. `difficulty` may be `easy|normal|hard`.
+  - Explains the current decision for the given seat and seed. `difficulty` may be `easy|normal|hard|search`.
 - `--explain-batch <seat> <seed_start> <count> [difficulty]`
   - Repeats explain across a range of seeds for one seat.
 - `--explain-snapshot <path> <seat>`

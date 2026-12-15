@@ -409,9 +409,22 @@ impl HeartsEngine {
                         decision_limit.as_ref(),
                     );
                     if rows.is_empty() {
-                        let pick =
-                            PlayPlanner::choose(&legal, &ctx).or_else(|| legal.first().copied());
-                        (pick, Vec::new(), None)
+                        let mut pairs = PlayPlanner::explain_candidates(&legal, &ctx);
+                        pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
+                        let pick = pairs
+                            .first()
+                            .map(|(c, _)| *c)
+                            .or_else(|| legal.first().copied());
+                        let cands = pairs
+                            .into_iter()
+                            .map(|(c, score)| CandidateDto {
+                                card: c.to_string(),
+                                base_score: score,
+                                total_score: score,
+                                parts: None,
+                            })
+                            .collect();
+                        (pick, cands, None)
                     } else {
                         rows.sort_by_key(|a| std::cmp::Reverse(a.3));
                         let pick = rows

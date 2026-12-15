@@ -80,24 +80,19 @@ Clean separation: no circular dependencies, core is fully portable.
 - Intermediate level
 - 9 tunable weights via environment variables
 
-**3. Hard (Search) - Advanced**
-- Shallow search with continuation scoring
-- Top-K candidate selection (default K=6)
-- Belief-guided opponent modeling
-- Leverage-based adaptive search depth
-- 2-15ms per decision (deterministic 120 steps)
-- 30+ tunable parameters
+**3. Hard (PIMC Search) - Advanced**
+- Whole-trick bitmask PIMC (Perfect Information Monte Carlo) search over belief-consistent opponent worlds (`UnseenTracker::sample_world`)
+- Common Random Numbers across root legal moves, with deterministic RNG seeded strictly from public state + own hand
+- Exact bitmask double-dummy endgame solver for positions with ≤6 cards remaining
+- 40ms default wall-clock think cap (deterministic step-budget mode for regression testing)
+- Configurable fallback to `PlayPlannerHard` heuristic continuation search if deep search is disabled
 
-**4. Search (Ultra-Hard) - Expert**
-- Deep multi-ply search with alpha-beta pruning (up to 10 plies)
-- Transposition tables (10M positions, ~160MB)
-- Iterative deepening with aspiration windows
-- Killer move heuristic for move ordering
-- Belief-state sampling (100 samples for imperfect information)
-- Perfect endgame solver (up to 13 cards)
-- Moon shooting detection and scoring
-- 0.5-2 second decisions with timeout protection
-- 20+ tunable search parameters
+**4. Search (Deep PIMC + Endgame) - Expert**
+- Higher-budget whole-trick bitmask PIMC search with deeper lookahead and wider world sampling
+- Exact bitmask double-dummy endgame solver for positions with ≤7 cards remaining
+- Thread-local 65,536-entry Zobrist transposition table (~1 MB, O(1) generation clear, WASM-safe)
+- Exact card-equivalence pruning and moon-shooting terminal evaluation
+- 150ms default wall-clock think cap with strict deadline and cancellation checks
 
 ### AI Decision Flow
 
@@ -107,40 +102,19 @@ Clean separation: no circular dependencies, core is fully portable.
 3. Simulate trick outcome
 4. Select highest score
 
-**Hard AI:**
-1. Base score all candidates (Normal AI)
-2. Select top-K by base score
-3. For each top-K:
-   - Simulate playing card
-   - Probe M next-trick scenarios (M=3)
-   - Compute continuation score
-4. Total = base + continuation
-5. Select highest total
+**Hard & Search AI (Bitmask PIMC + Exact Endgame):**
+1. Check if endgame (≤6 cards for Hard, ≤7 cards for Search)
+   - If yes: Run `EndgameSolver` (exact bitmask double-dummy solver over belief-consistent worlds) with clean timeout fallback
+   - If no: Continue to whole-trick bitmask PIMC search (`search_deep.rs`)
+2. Sample K belief-consistent opponent hands via `UnseenTracker::sample_world` (never peeks at hidden opponent cards; Common Random Numbers across all root moves)
+3. Evaluate each legal root move across the sampled worlds using whole-trick bitmask rollouts, sharp opponent policy, and centipoint leaf evaluation (with subtle `PlayPlanner` tie-breaking)
+4. Respect the default think cap (40ms Hard / 150ms Search) or deterministic step budget, returning the highest-scoring legal move (or heuristic fallback on timeout)
 
-**Search AI (Ultra-Hard):**
-1. Check if endgame (≤13 cards remaining)
-   - If yes: Use perfect minimax solver with belief sampling
-   - If no: Continue to deep search
-2. Generate 100 belief-state samples (opponent hand distributions)
-3. For each legal move:
-   - Iterative deepening (depth 1→10):
-     - Try aspiration window search first (narrow bounds)
-     - If fail, re-search with full window
-   - Alpha-beta pruning with transposition table
-   - Order moves by: killer moves → heuristic score
-   - Simulate opponent responses recursively
-   - Cache positions in transposition table (10M entries)
-4. Return best move from deepest completed depth
-5. Timeout protection: return best move found so far
-
-**Endgame Solver (Perfect Play):**
-1. Build position: hands + trick + penalties
-2. Minimax with memoization:
-   - Base case: all hands empty → return penalties (with moon check)
-   - Recursive case: try all legal moves
-   - Minimize our penalties, assume opponents minimize theirs
-3. Cache results by (position, perspective)
-4. Timeout protection: return None if exceeded
+**Endgame Solver (Exact Bitmask Double-Dummy):**
+1. Encode hands, trick, hearts-broken state, and penalties into compact 52-bit `[u64; 4]` bitmasks
+2. Solve each sampled world with Max^n / alpha-beta search, card-equivalence pruning, zero-remaining-penalties cutoffs, and Shoot-the-Moon terminal scoring
+3. Memoize positions in the reusable 65,536-entry thread-local Zobrist TT (~1 MB)
+4. Average exact utilities across sampled worlds; return `None` cleanly if deadline or cancellation triggers
 
 ### Bot Components
 
@@ -213,7 +187,7 @@ Clean separation: no circular dependencies, core is fully portable.
 
 **Bash/PowerShell:**
 - `run_eval.sh` / `run_eval.ps1`: Full deterministic evaluation
-- `smoke_fast.sh`: Ultra-fast CI smoke (1 seed per seat)
+- `smoke_fast.sh`: Ultra-fast CI smoke (2 seeds per seat, `SMOKE_COUNT=2`)
 - `compare_small.sh` / `compare_medium.sh`: Quick comparisons
 - `check_smoke_artifacts.sh`: Validate CSV outputs
 - `index_compare.sh`: Generate markdown indexes
@@ -298,7 +272,7 @@ Cargo.toml (workspace root)
 - Compare & match evaluation
 
 **Job 3: ultra-smoke (Linux, PR only)**
-- 1 seed per seat, 2 configs (NNHH + HHNN)
+- 2 seeds per seat, 2 configs (NNHH + HHNN)
 - Artifact validation
 - Upload CSVs
 
@@ -320,8 +294,8 @@ Cargo.toml (workspace root)
 ### 2. Win32/Direct2D (Not WinUI 3)
 **Rationale:** Maximum control, best performance, no framework overhead. Acceptable trade-off: Windows-only.
 
-### 3. Shallow Search (Not Deep Search)
-**Rationale:** 1-ply fits in <15ms, significant strength gain, interpretable, deterministic for testing. Hearts variance limits deep search benefits.
+### 3. Unified Bitmask PIMC Search & Exact Endgame Solver
+**Rationale:** Zero-allocation 52-bit bitmask game states + belief-consistent world sampling + a compact ~1 MB Zobrist TT deliver strong tactical play and exact endgames within tight 40ms Hard / 150ms Search caps, stay 100% fair (no peeking), run smoothly in WebAssembly, and remain deterministic under step-budget mode.
 
 ### 4. Deterministic Mode
 **Rationale:** Critical for reproducible testing, fair benchmarking, AI research. Step-based budget instead of wall-clock time.
@@ -366,7 +340,7 @@ Controller spawns worker thread
 
 **Performance:**
 - ✅ Normal AI: 5-50μs (target: <100μs)
-- ✅ Hard AI: 2-15ms deterministic (target: <30ms)
+- ✅ Hard / Search AI: 40ms Hard / 150ms Search default caps (deterministic step-budget mode for CI)
 - ✅ Rendering: 60 FPS (target: 60 FPS)
 - ✅ Startup: <1s cold start
 
@@ -394,7 +368,9 @@ Controller spawns worker thread
 - **Rules Fidelity:** `RoundState::validate_play`/`legal_cards` centralize legality checks so bots/UI share the same logic without cloning entire rounds.
 - **Tracker Integrity:** Passing no longer reveals cards; `UnseenTracker` rebuilds after passes so the unseen set always reflects 52 minus played cards.
 - **Telemetry Retention:** `TelemetrySink::push` now enforces retention caps immediately, turning the sink into a ring buffer for long GUI sessions.
-- **Regression Coverage:** Stage 1 guard tests (`hard_guard_round_leader_saturated_blocks_feed`, `hard_flat_scores_uses_round_leader_penalties_gt0`) run in CI via deterministic fixtures guarded by feature flags and mutexes.---
+- **Regression Coverage:** Stage 1 guard tests (`hard_guard_round_leader_saturated_blocks_feed`, `hard_flat_scores_uses_round_leader_penalties_gt0`) run in CI via deterministic fixtures guarded by feature flags and mutexes.
+
+---
 
 ## Component Documentation
 

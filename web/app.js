@@ -788,6 +788,7 @@ async function stepSingleBot() {
   ui.busy = true;
   render();
   setBanner(`${SEAT_LABEL[seat]} (${ui.state.seat_difficulties[seat]}) thinking…`, true);
+  let errMsg = null;
   try {
     const res = await rpc("step_bot");
     if (epoch !== ui.stateEpoch) return false;
@@ -799,12 +800,13 @@ async function stepSingleBot() {
     }
     return true;
   } catch (e) {
-    if (epoch === ui.stateEpoch) setBanner(`Bot error: ${e.message}`);
+    if (epoch === ui.stateEpoch) errMsg = `Bot error: ${e.message}`;
     return false;
   } finally {
     if (epoch === ui.stateEpoch) {
       ui.busy = false;
       render();
+      if (errMsg) setBanner(errMsg);
     }
   }
 }

@@ -745,17 +745,14 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             parse_hard_cli_flags(&mut args)?;
             let json = fs::read_to_string(&path)?;
             let snapshot = MatchSnapshot::from_json(&json)?;
-            let match_state = if snapshot.round.is_some() {
+            let match_state =
                 snapshot
                     .clone()
                     .try_restore_full()
                     .map_err(|msg| CliError::InvalidValue {
                         flag: "--explain-snapshot",
                         value: msg,
-                    })?
-            } else {
-                snapshot.clone().restore()
-            };
+                    })?;
             let controller = crate::controller::GameController::new_from_match_state(match_state);
             let legal = controller.legal_moves(seat);
             if legal.is_empty() {
@@ -1828,17 +1825,13 @@ fn import_snapshot(path: PathBuf, legacy_ok: bool) -> Result<(), CliError> {
             value: "legacy snapshot (missing round data); rerun with --legacy-ok or re-export using --export-snapshot".into(),
         });
     }
-    let restored = if is_legacy {
-        snapshot.clone().restore()
-    } else {
-        snapshot
-            .clone()
-            .try_restore_full()
-            .map_err(|msg| CliError::InvalidValue {
-                flag: "--import-snapshot",
-                value: msg,
-            })?
-    };
+    let restored = snapshot
+        .clone()
+        .try_restore_full()
+        .map_err(|msg| CliError::InvalidValue {
+            flag: "--import-snapshot",
+            value: msg,
+        })?;
     let message = format!(
         "Snapshot loaded from {}\nSeed: {}\nPassing: {}\nScores: {:?}\nFormat: {}",
         path.display(),
@@ -2095,14 +2088,34 @@ const CLI_MUTATED_ENV_VARS: &[&str] = &[
     "MDH_HARD_VERBOSE_CONT",
 ];
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static ENV_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct EnvRestoreGuard {
     entries: Vec<(&'static str, Option<String>)>,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl EnvRestoreGuard {
     fn capture(keys: &[&'static str]) -> Self {
+        let lock = ENV_LOCK_DEPTH.with(|depth| {
+            let cur = depth.get();
+            let guard = if cur == 0 {
+                Some(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
+            depth.set(cur + 1);
+            guard
+        });
         let entries = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
-        Self { entries }
+        Self {
+            entries,
+            _lock: lock,
+        }
     }
 }
 
@@ -2116,6 +2129,9 @@ impl Drop for EnvRestoreGuard {
                 }
             }
         }
+        ENV_LOCK_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
     }
 }
 
@@ -2449,6 +2465,7 @@ mod tests {
             .is_err()
         );
 
+        let _guard = EnvRestoreGuard::capture(&["MDH_HARD_TEST_STEPS"]);
         let before = std::env::var("MDH_HARD_TEST_STEPS").ok();
         let res = run_cli_with_args(
             [
@@ -2464,5 +2481,44 @@ mod tests {
         );
         assert!(matches!(res, Ok(CliOutcome::Handled)));
         assert_eq!(std::env::var("MDH_HARD_TEST_STEPS").ok(), before);
+    }
+
+    #[test]
+    fn cli_validates_legacy_snapshots_on_import_and_explain() {
+        let path = std::env::temp_dir().join(format!(
+            "mdhearts_invalid_legacy_snap_{}.json",
+            std::process::id()
+        ));
+        let invalid_legacy = r#"{
+            "seed": 7,
+            "round_number": 0,
+            "passing_direction": "BogusDir",
+            "scores": [0, 0, 0, 0],
+            "round_starting_player": "North"
+        }"#;
+        fs::write(&path, invalid_legacy).expect("write invalid legacy snapshot");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let import_res = run_cli_with_args(
+            ["--import-snapshot", path_str.as_str(), "--legacy-ok"]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert!(
+            matches!(import_res, Err(CliError::InvalidValue { .. })),
+            "invalid legacy snapshot must fail --import-snapshot --legacy-ok"
+        );
+
+        let explain_res = run_cli_with_args(
+            ["--explain-snapshot", path_str.as_str(), "north"]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert!(
+            matches!(explain_res, Err(CliError::InvalidValue { .. })),
+            "invalid legacy snapshot must fail --explain-snapshot"
+        );
+
+        let _ = fs::remove_file(&path);
     }
 }

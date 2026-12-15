@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 OUT="${1:-$ROOT/web/dist}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 mkdir -p "$OUT"
-OUT_REAL="$(cd "$OUT" && pwd)"
-ROOT_REAL="$(cd "$ROOT" && pwd)"
-WEB_REAL="$(cd "$ROOT/web" && pwd)"
+OUT_REAL="$(cd "$OUT" && pwd -P)"
+ROOT_REAL="$(cd "$ROOT" && pwd -P)"
+WEB_REAL="$(cd "$ROOT/web" && pwd -P)"
 if [ "$OUT_REAL" = "$WEB_REAL" ] || [ "$OUT_REAL" = "$ROOT_REAL" ] || [ -e "$OUT_REAL/.git" ]; then
   echo "[mdhearts] Error: output directory must not resolve to $ROOT_REAL, $WEB_REAL, or a git repository (use a staging dir like $ROOT/web/dist)." >&2
   exit 1

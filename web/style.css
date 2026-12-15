@@ -309,6 +309,10 @@ textarea {
   margin-left: -18px;
 }
 
+.opp-fan.revealed .card-el:first-child {
+  margin-left: 0;
+}
+
 .opp-fan.side-fan {
   flex-direction: column;
 }
@@ -324,6 +328,10 @@ textarea {
 
 .opp-fan.side-fan.revealed .card-el {
   margin-top: -36px;
+}
+
+.opp-fan.side-fan.revealed .card-el:first-child {
+  margin-top: 0;
 }
 
 /* ── Center Trick Arena ──────────────────────────────────────────────── */

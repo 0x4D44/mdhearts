@@ -354,12 +354,11 @@ fn enforce_retention(dir: &Path, retention: usize) -> io::Result<()> {
 pub mod hard {
     pub use super::SearchTelemetrySnapshot;
     use super::*;
-    #[cfg(test)]
     use std::cell::RefCell;
+    use std::sync::Arc;
 
-    #[cfg(test)]
     thread_local! {
-        static THREAD_LOCAL_SINK: RefCell<Option<TelemetrySink>> = const { RefCell::new(None) };
+        static THREAD_LOCAL_SINK: RefCell<Option<Arc<TelemetrySink>>> = const { RefCell::new(None) };
     }
 
     pub fn sink() -> &'static TelemetrySink {
@@ -383,20 +382,13 @@ pub mod hard {
     }
 
     fn with_active_sink<R>(f: impl FnOnce(&TelemetrySink) -> R) -> R {
-        #[cfg(test)]
-        {
-            THREAD_LOCAL_SINK.with(|cell| {
-                if let Some(ref sink) = *cell.borrow() {
-                    f(sink)
-                } else {
-                    f(sink())
-                }
-            })
-        }
-        #[cfg(not(test))]
-        {
-            f(sink())
-        }
+        THREAD_LOCAL_SINK.with(|cell| {
+            if let Some(ref sink) = *cell.borrow() {
+                f(sink)
+            } else {
+                f(sink())
+            }
+        })
     }
 
     pub fn reset() {
@@ -441,8 +433,14 @@ pub mod hard {
         with_active_sink(|sink| sink.summarize())
     }
 
-    #[cfg(test)]
-    pub fn capture_for_test<F, R>(f: F) -> (R, Vec<HardTelemetryRecord>)
+    pub fn new_scoped_sink() -> Arc<TelemetrySink> {
+        Arc::new(TelemetrySink::with_limits(
+            default_record_capacity(),
+            default_retention(),
+        ))
+    }
+
+    pub fn with_scoped_sink<F, R>(sink: Arc<TelemetrySink>, f: F) -> R
     where
         F: FnOnce() -> R,
     {
@@ -460,21 +458,22 @@ pub mod hard {
                 cell.borrow().is_none(),
                 "nested telemetry capture not supported"
             );
-            *cell.borrow_mut() = Some(TelemetrySink::with_limits(
-                default_record_capacity(),
-                default_retention(),
-            ));
+            *cell.borrow_mut() = Some(sink);
         });
         let guard = SinkGuard;
         let result = f();
-        let records = THREAD_LOCAL_SINK.with(|cell| {
-            cell.borrow_mut()
-                .take()
-                .map(|sink| sink.snapshot())
-                .unwrap_or_default()
-        });
         drop(guard);
-        (result, records)
+        result
+    }
+
+    #[cfg(test)]
+    pub fn capture_for_test<F, R>(f: F) -> (R, Vec<HardTelemetryRecord>)
+    where
+        F: FnOnce() -> R,
+    {
+        let sink = new_scoped_sink();
+        let result = with_scoped_sink(Arc::clone(&sink), f);
+        (result, sink.snapshot())
     }
 }
 
@@ -729,5 +728,28 @@ mod tests {
             );
         });
         assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn with_scoped_sink_isolates_worker_thread_records() {
+        use std::sync::Arc;
+        let sink = hard::new_scoped_sink();
+        let worker_sink = Arc::clone(&sink);
+        std::thread::spawn(move || {
+            hard::with_scoped_sink(worker_sink, || {
+                let tracker = UnseenTracker::new();
+                hard::record_pre_decision(
+                    PlayerPosition::East,
+                    &tracker,
+                    crate::bot::BotDifficulty::SearchLookahead,
+                );
+            });
+        })
+        .join()
+        .expect("join worker thread");
+
+        let records = sink.snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seat, "East");
     }
 }

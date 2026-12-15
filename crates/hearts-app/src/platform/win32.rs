@@ -695,132 +695,143 @@ fn spawn_bot_worker(
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<BotThinkResult>,
 ) -> thread::JoinHandle<()> {
-    spawn_bot_worker_with_deadline(request, cancel, tx, None)
+    thread::spawn(move || run_bot_worker(request, cancel, tx, None))
 }
 
-fn spawn_bot_worker_with_deadline(
+#[cfg(test)]
+fn spawn_bot_worker_with_deadline_and_sink(
     request: BotThinkRequest,
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<BotThinkResult>,
     deadline_override: Option<Instant>,
+    test_sink: Arc<crate::telemetry::TelemetrySink>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let BotThinkRequest {
-            seat,
-            legal,
-            enforce_two,
-            difficulty,
-            snapshot,
-            config,
-        } = request;
-        let start = Instant::now();
-        let deadline = deadline_override.or_else(|| {
-            if config.max_duration.is_zero() {
-                None
-            } else {
-                Some(start + config.max_duration)
-            }
+        crate::telemetry::hard::with_scoped_sink(test_sink, || {
+            run_bot_worker(request, cancel, tx, deadline_override);
         });
-        let decision_limit = DecisionLimit {
-            deadline,
-            cancel: Some(&*cancel),
-        };
-        let mut choice: Option<ModelCard> = None;
-        let mut fallback_label: Option<&'static str> = None;
-        if enforce_two {
-            let two = ModelCard::new(Rank::Two, Suit::Clubs);
-            if legal.contains(&two) {
-                choice = Some(two);
-            }
-        }
-        let mut controller_bias_delta: Option<i32> = None;
-        let mut ran_hard_planner = false;
-        if choice.is_none() {
-            let ctx = snapshot.bot_context(seat, difficulty);
-            choice = match difficulty {
-                crate::bot::BotDifficulty::EasyLegacy => legal.first().copied(),
-                crate::bot::BotDifficulty::FutureHard
-                | crate::bot::BotDifficulty::SearchLookahead => {
-                    let picked =
-                        PlayPlannerHard::choose_with_limit(&legal, &ctx, Some(&decision_limit));
-                    controller_bias_delta = ctx.controller_bias_delta;
-                    ran_hard_planner = picked.is_some();
-                    picked
-                }
-                crate::bot::BotDifficulty::NormalHeuristic => {
-                    let picked =
-                        PlayPlanner::choose_with_limit(&legal, &ctx, Some(&decision_limit));
-                    controller_bias_delta = ctx.controller_bias_delta;
-                    picked
-                }
-            };
-        }
-        let cancelled = cancel.load(Ordering::Relaxed);
-        let elapsed = start.elapsed();
-        let timed_out = !cancelled
-            && (deadline.is_some_and(|d| Instant::now() >= d)
-                || (!config.max_duration.is_zero() && elapsed >= config.max_duration));
-        let mut used_fallback = false;
-        if choice.is_none() && !cancelled {
-            used_fallback = true;
-            match config.fallback {
-                TimeoutFallback::HeuristicBest => {
-                    let ctx = snapshot.bot_context(seat, difficulty);
-                    choice = PlayPlanner::choose(&legal, &ctx).or_else(|| legal.first().copied());
-                    fallback_label = Some(TimeoutFallback::HeuristicBest.label());
-                }
-                TimeoutFallback::FirstLegal => {
-                    choice = legal.first().copied();
-                    fallback_label = Some(TimeoutFallback::FirstLegal.label());
-                }
-                TimeoutFallback::SkipAndLog => {
-                    if timed_out {
-                        choice = None;
-                        fallback_label = Some(TimeoutFallback::SkipAndLog.label());
-                    } else {
-                        choice = legal.first().copied();
-                        fallback_label = Some("first_legal");
-                    }
-                }
-            }
-        }
-        if timed_out && !used_fallback && fallback_label.is_none() {
-            fallback_label = Some("planner_result");
-        }
-        let elapsed_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
-        let think_limit_ms = if config.max_duration.is_zero() {
-            None
-        } else {
-            Some(config.max_duration.as_millis().min(u32::MAX as u128) as u32)
-        };
-        let search_stats = if ran_hard_planner {
-            crate::bot::search::last_stats()
-                .map(|stats| crate::telemetry::hard::SearchTelemetrySnapshot::from_stats(&stats))
-        } else {
-            None
-        };
-
-        crate::telemetry::hard::record_post_decision(
-            seat,
-            snapshot.tracker(),
-            difficulty,
-            crate::telemetry::PostDecisionData {
-                think_limit_ms,
-                elapsed_ms,
-                timed_out,
-                fallback: fallback_label,
-                search_stats,
-                controller_bias_delta,
-            },
-        );
-        let result = BotThinkResult {
-            seat,
-            chosen: choice,
-            elapsed,
-            timed_out,
-        };
-        let _ = tx.send(result);
     })
+}
+
+fn run_bot_worker(
+    request: BotThinkRequest,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<BotThinkResult>,
+    deadline_override: Option<Instant>,
+) {
+    let BotThinkRequest {
+        seat,
+        legal,
+        enforce_two,
+        difficulty,
+        snapshot,
+        config,
+    } = request;
+    let start = Instant::now();
+    let deadline = deadline_override.or_else(|| {
+        if config.max_duration.is_zero() {
+            None
+        } else {
+            Some(start + config.max_duration)
+        }
+    });
+    let decision_limit = DecisionLimit {
+        deadline,
+        cancel: Some(&*cancel),
+    };
+    let mut choice: Option<ModelCard> = None;
+    let mut fallback_label: Option<&'static str> = None;
+    if enforce_two {
+        let two = ModelCard::new(Rank::Two, Suit::Clubs);
+        if legal.contains(&two) {
+            choice = Some(two);
+        }
+    }
+    let mut controller_bias_delta: Option<i32> = None;
+    let mut ran_hard_planner = false;
+    if choice.is_none() {
+        let ctx = snapshot.bot_context(seat, difficulty);
+        choice = match difficulty {
+            crate::bot::BotDifficulty::EasyLegacy => legal.first().copied(),
+            crate::bot::BotDifficulty::FutureHard | crate::bot::BotDifficulty::SearchLookahead => {
+                let picked =
+                    PlayPlannerHard::choose_with_limit(&legal, &ctx, Some(&decision_limit));
+                controller_bias_delta = ctx.controller_bias_delta;
+                ran_hard_planner = picked.is_some();
+                picked
+            }
+            crate::bot::BotDifficulty::NormalHeuristic => {
+                let picked = PlayPlanner::choose_with_limit(&legal, &ctx, Some(&decision_limit));
+                controller_bias_delta = ctx.controller_bias_delta;
+                picked
+            }
+        };
+    }
+    let cancelled = cancel.load(Ordering::Relaxed);
+    let elapsed = start.elapsed();
+    let timed_out = !cancelled
+        && (deadline.is_some_and(|d| Instant::now() >= d)
+            || (!config.max_duration.is_zero() && elapsed >= config.max_duration));
+    let mut used_fallback = false;
+    if choice.is_none() && !cancelled {
+        used_fallback = true;
+        match config.fallback {
+            TimeoutFallback::HeuristicBest => {
+                let ctx = snapshot.bot_context(seat, difficulty);
+                choice = PlayPlanner::choose(&legal, &ctx).or_else(|| legal.first().copied());
+                fallback_label = Some(TimeoutFallback::HeuristicBest.label());
+            }
+            TimeoutFallback::FirstLegal => {
+                choice = legal.first().copied();
+                fallback_label = Some(TimeoutFallback::FirstLegal.label());
+            }
+            TimeoutFallback::SkipAndLog => {
+                if timed_out {
+                    choice = None;
+                    fallback_label = Some(TimeoutFallback::SkipAndLog.label());
+                } else {
+                    choice = legal.first().copied();
+                    fallback_label = Some("first_legal");
+                }
+            }
+        }
+    }
+    if timed_out && !used_fallback && fallback_label.is_none() {
+        fallback_label = Some("planner_result");
+    }
+    let elapsed_ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
+    let think_limit_ms = if config.max_duration.is_zero() {
+        None
+    } else {
+        Some(config.max_duration.as_millis().min(u32::MAX as u128) as u32)
+    };
+    let search_stats = if ran_hard_planner {
+        crate::bot::search::last_stats()
+            .map(|stats| crate::telemetry::hard::SearchTelemetrySnapshot::from_stats(&stats))
+    } else {
+        None
+    };
+
+    crate::telemetry::hard::record_post_decision(
+        seat,
+        snapshot.tracker(),
+        difficulty,
+        crate::telemetry::PostDecisionData {
+            think_limit_ms,
+            elapsed_ms,
+            timed_out,
+            fallback: fallback_label,
+            search_stats,
+            controller_bias_delta,
+        },
+    );
+    let result = BotThinkResult {
+        seat,
+        chosen: choice,
+        elapsed,
+        timed_out,
+    };
+    let _ = tx.send(result);
 }
 
 fn seat_name(seat: PlayerPosition) -> &'static str {
@@ -1048,17 +1059,19 @@ impl AppState {
                     if let Some(handle) = thinking.handle.take() {
                         let _ = handle.join();
                     }
-                    let fallback_card = self.controller.legal_moves(thinking.seat).first().copied();
-                    if thinking.seat == self.controller.expected_to_play()
-                        && let Some(card) = fallback_card
-                        && let Ok((seat, played)) =
-                            self.controller.apply_bot_move(thinking.seat, card)
-                    {
-                        self.timeout_banner =
-                            Some(TimeoutBanner::new(seat, Some(TimeoutFallback::FirstLegal)));
-                        self.begin_bot_animation(hwnd, seat, played);
-                    } else {
-                        self.bot_halted = true;
+                    if thinking.seat == self.controller.expected_to_play() {
+                        let fallback_card =
+                            self.controller.legal_moves(thinking.seat).first().copied();
+                        if let Some(card) = fallback_card
+                            && let Ok((seat, played)) =
+                                self.controller.apply_bot_move(thinking.seat, card)
+                        {
+                            self.timeout_banner =
+                                Some(TimeoutBanner::new(seat, Some(TimeoutFallback::FirstLegal)));
+                            self.begin_bot_animation(hwnd, seat, played);
+                        } else {
+                            self.bot_halted = true;
+                        }
                     }
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -6107,10 +6120,8 @@ mod worker_tests {
     use crate::controller::{GameController, TimeoutFallback};
     use hearts_core::model::player::PlayerPosition;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
-
-    static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn setup_mid_trick_bot(seed: u64) -> (GameController, PlayerPosition) {
         let mut controller = GameController::new_with_seed(Some(seed), PlayerPosition::North);
@@ -6141,12 +6152,13 @@ mod worker_tests {
 
     #[test]
     fn spawn_worker_records_first_legal_timeout_fallback() {
-        let _lock = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::telemetry::hard::reset();
+        let sink = crate::telemetry::hard::new_scoped_sink();
         let (controller, seat) = setup_mid_trick_bot(424242);
-        let mut request = controller
-            .prepare_bot_think(seat)
-            .expect("prepare bot think request");
+        let mut request = crate::telemetry::hard::with_scoped_sink(Arc::clone(&sink), || {
+            controller
+                .prepare_bot_think(seat)
+                .expect("prepare bot think request")
+        });
         assert!(
             !request.enforce_two,
             "trick-1 lead must already be played so planner runs"
@@ -6159,7 +6171,13 @@ mod worker_tests {
             .checked_sub(Duration::from_millis(1))
             .unwrap_or_else(Instant::now);
         let (tx, rx) = mpsc::channel();
-        let handle = spawn_bot_worker_with_deadline(request, cancel, tx, Some(expired));
+        let handle = spawn_bot_worker_with_deadline_and_sink(
+            request,
+            cancel,
+            tx,
+            Some(expired),
+            Arc::clone(&sink),
+        );
         let result = rx.recv().expect("worker result");
         handle.join().expect("join worker thread");
         assert!(
@@ -6168,21 +6186,21 @@ mod worker_tests {
         );
         assert!(result.timed_out, "expired deadline should set timed_out");
 
-        let records = crate::telemetry::hard::sink().snapshot();
+        let records = sink.snapshot();
         let last = records.last().expect("post decision record");
         assert_eq!(last.fallback.as_deref(), Some("first_legal"));
         assert_eq!(last.timed_out, Some(true));
-        crate::telemetry::hard::reset();
     }
 
     #[test]
     fn spawn_worker_cancelled_skips_fallback_and_marks_not_timed_out() {
-        let _lock = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::telemetry::hard::reset();
+        let sink = crate::telemetry::hard::new_scoped_sink();
         let (controller, seat) = setup_mid_trick_bot(424242);
-        let mut request = controller
-            .prepare_bot_think(seat)
-            .expect("prepare bot think request");
+        let mut request = crate::telemetry::hard::with_scoped_sink(Arc::clone(&sink), || {
+            controller
+                .prepare_bot_think(seat)
+                .expect("prepare bot think request")
+        });
         assert!(
             !request.enforce_two,
             "trick-1 lead must already be played so planner checks cancel"
@@ -6192,7 +6210,8 @@ mod worker_tests {
 
         let cancel = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
-        let handle = spawn_bot_worker(request, cancel, tx);
+        let handle =
+            spawn_bot_worker_with_deadline_and_sink(request, cancel, tx, None, Arc::clone(&sink));
         let result = rx.recv().expect("worker result");
         handle.join().expect("join worker thread");
         assert!(
@@ -6204,10 +6223,9 @@ mod worker_tests {
             "cancelled worker must not mark timed_out"
         );
 
-        let records = crate::telemetry::hard::sink().snapshot();
+        let records = sink.snapshot();
         let last = records.last().expect("post decision record");
         assert_eq!(last.timed_out, Some(false));
         assert_eq!(last.fallback, None);
-        crate::telemetry::hard::reset();
     }
 }

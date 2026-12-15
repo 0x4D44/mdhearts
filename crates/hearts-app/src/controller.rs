@@ -187,6 +187,8 @@ pub struct GameController {
     unseen_tracker: UnseenTracker,
     think_config: ThinkConfig,
     trick_started_hearts_broken: bool,
+    #[cfg(test)]
+    force_autoplay_timeout: bool,
 }
 
 impl GameController {
@@ -223,6 +225,8 @@ impl GameController {
             unseen_tracker,
             think_config: ThinkConfig::from_env(),
             trick_started_hearts_broken,
+            #[cfg(test)]
+            force_autoplay_timeout: false,
         };
         Self::dbg(&format!(
             "mdhearts: AI weights {} | hard {} | moon {}",
@@ -298,11 +302,6 @@ impl GameController {
                     .trick_history()
                     .iter()
                     .any(|t| t.plays().iter().any(|p| p.card.penalty_value() > 0));
-                let current_has_penalty = round
-                    .current_trick()
-                    .plays()
-                    .iter()
-                    .any(|p| p.card.penalty_value() > 0);
                 let two_of_clubs = Card::new(Rank::Two, Suit::Clubs);
                 let starts_from_trick_one = round
                     .trick_history()
@@ -314,8 +313,7 @@ impl GameController {
                             .plays()
                             .first()
                             .is_some_and(|p| p.card == two_of_clubs));
-                history_has_penalty
-                    || (!starts_from_trick_one && round.hearts_broken() && !current_has_penalty)
+                history_has_penalty || (!starts_from_trick_one && round.hearts_broken())
             }
         };
         let this = Self {
@@ -325,6 +323,8 @@ impl GameController {
             unseen_tracker,
             think_config: ThinkConfig::from_env(),
             trick_started_hearts_broken,
+            #[cfg(test)]
+            force_autoplay_timeout: false,
         };
         Self::dbg(&format!(
             "mdhearts: AI weights {} | hard {} | moon {}",
@@ -984,7 +984,7 @@ impl GameController {
             deadline: Some(start + Duration::from_millis(ms as u64)),
             cancel: None,
         });
-        if test_force_autoplay_timeout() {
+        if self.should_force_autoplay_timeout() {
             let expired_deadline = Instant::now()
                 .checked_sub(Duration::from_millis(1))
                 .unwrap_or_else(Instant::now);
@@ -1225,6 +1225,19 @@ impl GameController {
     pub fn seed(&self) -> u64 {
         self.match_state.seed()
     }
+
+    #[cfg(test)]
+    fn set_force_autoplay_timeout(&mut self, force: bool) {
+        self.force_autoplay_timeout = force;
+    }
+
+    fn should_force_autoplay_timeout(&self) -> bool {
+        #[cfg(test)]
+        if self.force_autoplay_timeout {
+            return true;
+        }
+        test_force_autoplay_timeout()
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1236,29 +1249,6 @@ mod tests {
     use hearts_core::model::rank::Rank;
     use hearts_core::model::suit::Suit;
     use std::time::Duration;
-
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            unsafe { std::env::set_var(key, value) };
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(ref value) = self.original {
-                unsafe { std::env::set_var(self.key, value) };
-            } else {
-                unsafe { std::env::remove_var(self.key) };
-            }
-        }
-    }
 
     #[test]
     fn easy_legacy_pass_returns_first_three() {
@@ -1349,12 +1339,12 @@ mod tests {
         let prep_stop = controller.expected_to_play().next();
         let prep_play = controller.autoplay_one(prep_stop);
         assert!(prep_play.is_some(), "setup autoplay should succeed");
-        let _timeout_guard = EnvVarGuard::set("MDH_TEST_FORCE_AUTOP_TIMEOUT", "1");
+        controller.set_force_autoplay_timeout(true);
 
         let seat_to_play = controller.expected_to_play();
         let stop_seat = seat_to_play.next();
         assert!(
-            super::test_force_autoplay_timeout(),
+            controller.should_force_autoplay_timeout(),
             "force timeout flag should be active"
         );
         let (result, records) =
@@ -1940,5 +1930,83 @@ mod tests {
             tracker.moon_state(PlayerPosition::North),
             crate::bot::MoonState::Committed
         );
+    }
+
+    #[test]
+    fn new_from_match_state_synthetic_mid_round_heart_lead_does_not_fabricate_voids() {
+        use hearts_core::game::match_state::MatchState;
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::round::{RoundPhase, RoundState};
+        use hearts_core::model::trick::Trick;
+
+        // Synthetic mid-round position (no trick_history, hearts_broken == true)
+        // where North already led 5H while still holding non-heart cards.
+        let mut current = Trick::new(PlayerPosition::North);
+        current
+            .play(PlayerPosition::North, Card::new(Rank::Five, Suit::Hearts))
+            .unwrap();
+        let hands = [
+            Hand::with_cards(vec![
+                Card::new(Rank::Four, Suit::Clubs),
+                Card::new(Rank::Four, Suit::Diamonds),
+                Card::new(Rank::Four, Suit::Spades),
+            ]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Six, Suit::Hearts),
+                Card::new(Rank::Five, Suit::Clubs),
+                Card::new(Rank::Five, Suit::Diamonds),
+                Card::new(Rank::Five, Suit::Spades),
+            ]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Seven, Suit::Hearts),
+                Card::new(Rank::Six, Suit::Clubs),
+                Card::new(Rank::Six, Suit::Diamonds),
+                Card::new(Rank::Six, Suit::Spades),
+            ]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Eight, Suit::Hearts),
+                Card::new(Rank::Seven, Suit::Clubs),
+                Card::new(Rank::Seven, Suit::Diamonds),
+                Card::new(Rank::Seven, Suit::Spades),
+            ]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            current,
+            Vec::new(),
+            true,
+        );
+        let mut ms = MatchState::with_seed_round_direction(
+            1,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+        ms.set_round(round);
+
+        let mut controller = GameController::new_from_match_state(ms);
+        assert!(controller.trick_started_hearts_broken);
+
+        // Complete the trick so note_trick_completion_with_pre_broken runs.
+        controller
+            .play(PlayerPosition::East, Card::new(Rank::Six, Suit::Hearts))
+            .unwrap();
+        controller
+            .play(PlayerPosition::South, Card::new(Rank::Seven, Suit::Hearts))
+            .unwrap();
+        controller
+            .play(PlayerPosition::West, Card::new(Rank::Eight, Suit::Hearts))
+            .unwrap();
+
+        let ctx = controller.bot_context(PlayerPosition::South);
+        for suit in [Suit::Clubs, Suit::Diamonds, Suit::Spades] {
+            assert!(
+                !ctx.tracker.is_void(PlayerPosition::North, suit),
+                "North must not be marked falsely void in {suit:?}"
+            );
+        }
     }
 }

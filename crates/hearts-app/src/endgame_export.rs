@@ -302,6 +302,11 @@ impl EndgameExport {
                         passing_direction.as_str().to_string(),
                     ));
                 }
+                if self.hearts_broken {
+                    return Err(EndgameLoadError::InvalidPassingState(
+                        "passing phase cannot have hearts_broken = true",
+                    ));
+                }
                 if !completed_tricks.is_empty() || !current_trick.plays().is_empty() {
                     return Err(EndgameLoadError::InvalidPassingState(
                         "passing phase cannot contain trick plays",
@@ -310,12 +315,7 @@ impl EndgameExport {
                 let mut parsed_subs: [Option<[Card; 3]>; 4] = [None; 4];
                 if let Some(subs) = &self.pass_submissions {
                     for (seat_idx, sub) in subs.iter().enumerate() {
-                        if let Some([c0, c1, c2]) = sub {
-                            if hands_array[seat_idx].len() + 3 > 13 {
-                                return Err(EndgameLoadError::InvalidPassingState(
-                                    "hand plus pass submission exceeds 13 cards",
-                                ));
-                            }
+                        let submitted_len = if let Some([c0, c1, c2]) = sub {
                             let cards = [parse_card(c0)?, parse_card(c1)?, parse_card(c2)?];
                             for card in cards {
                                 if !seen_cards.insert(card) {
@@ -323,6 +323,14 @@ impl EndgameExport {
                                 }
                             }
                             parsed_subs[seat_idx] = Some(cards);
+                            3
+                        } else {
+                            0
+                        };
+                        if hands_array[seat_idx].len() + submitted_len != 13 {
+                            return Err(EndgameLoadError::InvalidPassingState(
+                                "each seat must have exactly 13 cards across hand and pass_submissions",
+                            ));
                         }
                     }
                     RoundPhase::Passing(PassingState::with_submissions(
@@ -651,5 +659,17 @@ mod tests {
         let extra = overfull.hands.get_mut("E").unwrap().pop().unwrap();
         overfull.hands.get_mut("N").unwrap().push(extra);
         assert!(overfull.rehydrate().is_err());
+
+        // 3. Passing export with hearts_broken = true rejected.
+        let mut broken_passing: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&passing_export).unwrap()).unwrap();
+        broken_passing.hearts_broken = true;
+        assert!(broken_passing.rehydrate().is_err());
+
+        // 4. Passing export where hand + pass_submissions != 13 rejected.
+        let mut short_passing: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&passing_export).unwrap()).unwrap();
+        short_passing.hands.get_mut("E").unwrap().pop();
+        assert!(short_passing.rehydrate().is_err());
     }
 }
