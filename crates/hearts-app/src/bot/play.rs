@@ -237,12 +237,15 @@ impl PublicTrickInfo {
             }
         }
 
-        // True exit cards: cards with zero lower unseen opponent cards in their suit.
+        // True exit cards: cards with zero lower unseen opponent cards in their suit
+        // AND at least one higher unseen opponent card (all-opponents-void masters are
+        // poison cards, never exit cards).
         let mut my_low_card_count = 0usize;
         for &card in hand.iter() {
             let mask = unseen_mask_by_suit[suit_index(card.suit)];
             let low_mask = (1u16 << card.rank.value()).saturating_sub(1);
-            if (mask & low_mask) == 0 {
+            let high_mask = !((1u16 << (card.rank.value() + 1)) - 1);
+            if (mask & low_mask) == 0 && (mask & high_mask) != 0 {
                 my_low_card_count += 1;
             }
         }
@@ -810,7 +813,7 @@ fn score_slough(
             } else if higher_h == 1 && lower_h >= 2 {
                 score += 700;
             }
-            if lower_h == 0 && card.rank <= Rank::Nine {
+            if lower_h == 0 && higher_h > 0 && card.rank <= Rank::Nine {
                 // Guaranteed live ducking heart: preserve it over risky mid/high cards.
                 score -= 900;
             }
@@ -847,8 +850,9 @@ fn score_slough(
         {
             score += 1_200;
         }
-        // Protect true exit cards (`lower_unseen == 0`) when we hold a high card in the same suit.
-        if info.lower_unseen(card.suit, card.rank.value()) == 0
+        // Protect true exit cards (`lower_unseen == 0 && higher_unseen > 0`) when we hold a high card in the same suit.
+        if lower_s == 0
+            && higher_s > 0
             && suit_count >= 2
             && info.my_max_rank_by_suit[s_idx] >= Rank::Jack.value()
         {
@@ -863,6 +867,7 @@ fn score_slough(
             && info.my_low_card_count == 1
             && !card.is_queen_of_spades()
             && info.lower_unseen(card.suit, card.rank.value()) == 0
+            && info.higher_unseen(card.suit, card.rank.value()) > 0
         {
             score -= 1_400;
         } else {
@@ -904,14 +909,16 @@ fn score_follow(
             score += 24_000;
         }
 
-        // Duck with the HIGHEST safe card below current winning rank (K♦ under A♦, J♠ under Q♠)!
-        if style == BotStyle::AggressiveMoon {
-            // In moon mode, if forced to duck, shed lowest card to preserve winners.
+        // Duck with the HIGHEST safe card below current winning rank (K♦ under A♦, J♠ under Q♠),
+        // EXCEPT when shooting the moon or ducking under a moon shooter (duck LOW to preserve
+        // boss stoppers like K♥ under A♥ or K♦ under A♦!).
+        if style == BotStyle::AggressiveMoon || feeding_moon_shooter {
             score -= rank_val * 120;
-        } else {
-            if !(card.is_queen_of_spades() && feeding_moon_shooter) {
-                score += rank_val * weights().follow_high_rank_multiplier;
+            if style != BotStyle::AggressiveMoon && immediate_penalties == 0 {
+                score += weights().base_shed_bonus.max(1_200);
             }
+        } else {
+            score += rank_val * weights().follow_high_rank_multiplier;
             if immediate_penalties == 0 {
                 score += weights().base_shed_bonus.max(1_200);
             }
@@ -1071,7 +1078,9 @@ fn score_follow(
 
         // Playing A♠/K♠ in 2nd/3rd seat while Q♠ is unseen behind us is lethal;
         // scale risk by Bayesian Q♠ probability on seats behind us.
-        if qs_behind_pct > 0 {
+        // In moon defense, Q♠ risk is priced separately via `capture_value(immediate_penalties + 13)`
+        // below so a scaled `qs_behind_pct` (<= 11) never lands in the `points <= 12` heart-capture reward.
+        if qs_behind_pct > 0 && info.moon_threat.is_none() {
             extra += (11 * qs_behind_pct + 50) / 100;
         }
 
@@ -1100,7 +1109,7 @@ fn score_follow(
             let qs_could_be_behind = info.qs_unseen_outside_hand
                 && info
                     .qs_known_holder
-                    .is_none_or(|h| info.is_seat_after_us(h));
+                    .is_none_or(|h| info.is_seat_after_us(h) && !ctx.tracker.is_void(h, lead));
             if qs_could_be_behind {
                 extra += (scarcity * (non_void_after as i32) + 1) / 2;
             } else if info.unseen_hearts_outside_hand > 0 {
@@ -1125,6 +1134,17 @@ fn score_follow(
 
     if let Some(shooter) = info.moon_threat {
         let mut win_val = capture_value(expected_total_pen, ctx, style, info);
+        if qs_behind_pct > 0 {
+            let shooter_in_trick =
+                info.prov_winner == Some(shooter) || info.is_seat_after_us(shooter);
+            let qs_pen = immediate_penalties + 13;
+            let qs_val = if shooter_in_trick {
+                capture_value(qs_pen, ctx, style, info)
+            } else {
+                -(qs_pen * 600)
+            };
+            win_val = ((100 - qs_behind_pct) * win_val + qs_behind_pct * qs_val) / 100;
+        }
         if info.prov_winner == Some(shooter) && immediate_penalties == 0 {
             // Overtaking the shooter's clean side-suit lead strips their lead and denies tempo!
             win_val += 3_500;
@@ -1203,8 +1223,6 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
     // 1. AggressiveMoon leading: run master side suits before tipping off defenders with hearts,
     //    or duck a single unavoidable clean side-suit loser early before defenders void out!
     if style == BotStyle::AggressiveMoon {
-        let my_round_penalties = ctx.round.penalty_totals()[ctx.seat.index()];
-        let min_unseen_for_duck = if my_round_penalties == 0 { 5 } else { 6 };
         if !ctx.round.hearts_broken()
             && info.cards_left > 3
             && card.suit != Suit::Hearts
@@ -1214,7 +1232,7 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
             && !(higher_unseen == 1 && suit_count >= 4)
             && !(suit_count >= 6 && info.my_max_rank_by_suit[s_idx] >= Rank::King.value())
             && void_opps == 0
-            && unseen_suit >= min_unseen_for_duck
+            && unseen_suit >= 5
         {
             let moon_eval = super::evaluate_moon_hand(ctx);
             if moon_eval.losers == 1 {
@@ -1432,6 +1450,7 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
     // or any other suit) to escape later.
     if info.cards_left <= 5
         && info.lower_unseen(card.suit, card.rank.value()) == 0
+        && higher_unseen > 0
         && info.my_low_card_count == 1
     {
         let has_stranded_danger = ctx.hand().iter().any(|&other| {

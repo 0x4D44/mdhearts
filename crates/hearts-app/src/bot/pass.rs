@@ -54,6 +54,13 @@ impl PassPlanner {
 
         let cards: Vec<Card> = hand.iter().copied().collect();
         let orig_counts = suit_tally(&cards);
+        let orig_has_qs = cards.iter().any(|c| c.is_queen_of_spades());
+        let orig_has_as = cards
+            .iter()
+            .any(|c| c.suit == Suit::Spades && c.rank == Rank::Ace);
+        let orig_has_ks = cards
+            .iter()
+            .any(|c| c.suit == Suit::Spades && c.rank == Rank::King);
         let orig_raw_spade_guards = cards
             .iter()
             .filter(|c| c.suit == Suit::Spades && c.rank < Rank::Queen)
@@ -62,8 +69,13 @@ impl PassPlanner {
             .iter()
             .filter(|c| c.suit == Suit::Spades && c.rank <= Rank::Eight)
             .count();
-        let orig_spade_guards =
+        let orig_base_spade_guards =
             compute_effective_spade_guards(orig_raw_spade_guards, orig_low_spade_guards);
+        let orig_spade_guards = if orig_has_qs {
+            orig_base_spade_guards + usize::from(orig_has_as) + usize::from(orig_has_ks)
+        } else {
+            orig_base_spade_guards
+        };
         let n = cards.len();
 
         let eval_ctx = PassEvalContext {
@@ -129,9 +141,8 @@ impl PassPlanner {
                 b.0.cmp(&a.0)
                     .then_with(|| compare_sorted_triples(&a.2, &b.2))
             });
-            let hand_has_qs = cards.iter().any(|c| c.is_queen_of_spades());
             let candidates =
-                select_pimc_pass_candidates(&all_scored, best_score, orig_counts, hand_has_qs);
+                select_pimc_pass_candidates(&all_scored, best_score, orig_counts, orig_has_qs);
             if candidates.len() >= 2
                 && let Some(pimc_pick) =
                     super::search_deep::choose_pass_pimc_scored(ctx, &candidates, None)
@@ -209,12 +220,17 @@ fn select_pimc_pass_candidates(
         push_unique(&mut chosen, item);
     }
 
-    if hand_has_qs
-        && let Some(&item) = all_scored.iter().find(|(s, t, _)| {
+    if hand_has_qs {
+        if let Some(&item) = all_scored.iter().find(|(s, t, _)| {
             best_score - *s <= DIVERSE_WINDOW && !t.iter().any(|c| c.is_queen_of_spades())
-        })
-    {
-        push_unique(&mut chosen, item);
+        }) {
+            push_unique(&mut chosen, item);
+        }
+        if let Some(&item) = all_scored.iter().find(|(s, t, _)| {
+            best_score - *s <= DIVERSE_WINDOW && t.iter().any(|c| c.is_queen_of_spades())
+        }) {
+            push_unique(&mut chosen, item);
+        }
     }
 
     // Fill remaining slots up to MAX_CANDIDATES with top overall triples within STRICT_WINDOW.
@@ -586,7 +602,11 @@ fn score_pass_triple(
         .iter()
         .map(|c| {
             if c.is_queen_of_spades() {
-                if eval.orig_spade_guards >= 4 { 0 } else { 13 }
+                if eval.orig_spade_guards >= 4 || passed_spade_honors == 2 {
+                    0
+                } else {
+                    13
+                }
             } else if c.suit == Suit::Hearts && c.rank >= Rank::Seven {
                 1
             } else {
@@ -1466,6 +1486,59 @@ mod tests {
         assert!(
             pool.iter().any(|&(t, s)| t == keep_qs && s == 7_000),
             "must include best keep-Q♠ triple with its score"
+        );
+
+        // Symmetric case: top 6 triples are all keep-Q♠, and best pass-Q♠ sits at index 6
+        // within DIVERSE_WINDOW -> must inject the best pass-Q♠ triple so keep-Q♠ cannot crowd it out!
+        let keep1 = [
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+        ];
+        let keep2 = [
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Hearts),
+        ];
+        let keep3 = [
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Ten, Suit::Hearts),
+        ];
+        let keep4 = [
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Hearts),
+        ];
+        let keep5 = [
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Ten, Suit::Hearts),
+        ];
+        let keep6 = [
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Hearts),
+        ];
+        let pass_qs = [
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+        ];
+        let keep_heavy = vec![
+            (10_000, keep1, sort_t(keep1)),
+            (9_700, keep2, sort_t(keep2)),
+            (9_400, keep3, sort_t(keep3)),
+            (9_100, keep4, sort_t(keep4)),
+            (8_800, keep5, sort_t(keep5)),
+            (8_500, keep6, sort_t(keep6)),
+            (6_800, pass_qs, sort_t(pass_qs)),
+        ];
+        let sym_pool = select_pimc_pass_candidates(&keep_heavy, 10_000, [4, 4, 4, 1], true);
+        assert_eq!(sym_pool.len(), 6);
+        assert!(
+            sym_pool.iter().any(|&(t, s)| t == pass_qs && s == 6_800),
+            "must inject best pass-Q♠ triple within DIVERSE_WINDOW even when 6 keep-Q♠ triples outscore it"
         );
     }
 }

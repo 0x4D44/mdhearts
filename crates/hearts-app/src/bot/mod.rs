@@ -421,7 +421,11 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
         .iter()
         .filter(|p| p.position != ctx.seat)
         .count();
-    let opp_cards_to_play = (3 * hand.len()).saturating_sub(opp_plays_in_current) as u32;
+    let opp_cards_to_play = if on_lead_or_can_win {
+        (3 * hand.len()).saturating_sub(opp_plays_in_current) as u32
+    } else {
+        (3 * hand.len().saturating_sub(1)) as u32
+    };
     let max_opp_penalties = if qs_unseen_in_opp && opp_cards_to_play > 0 {
         13 + (opp_cards_to_play - 1).min(unseen_opp_hearts)
     } else {

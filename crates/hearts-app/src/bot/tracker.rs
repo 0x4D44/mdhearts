@@ -486,10 +486,14 @@ pub struct UnseenTracker {
     soft_weights: [[[f32; RANK_COUNT]; SUIT_COUNT]; 4],
     // Moon attempt state per seat (strictly public opponent inference)
     moon: [MoonState; 4],
-    // Whether Rule 6 (moon-shooter A/K/Q hand conditioning) has fired for each seat this round
-    moon_conditioned: [bool; 4],
     // Penalty points taken per seat this round (public information)
     penalties_taken: [u8; 4],
+    // Non-Q♠ (heart) penalty points taken per seat this round (public information)
+    non_qs_penalties_taken: [u8; 4],
+    // Number of tricks won with >= 1 penalty point per seat this round (public information)
+    penalty_tricks_won: [u8; 4],
+    // Total completed tricks won per seat this round (public information)
+    tricks_won: [u8; 4],
     // Still-unplayed cards passed from seat_a to seat_b: passed_to[from][to]
     passed_to: [[Vec<Card>; 4]; 4],
     // Still-unplayed cards received by seat_b from seat_a: received_from[to][from]
@@ -513,8 +517,10 @@ impl Clone for UnseenTracker {
             voids: self.voids,
             soft_weights: self.soft_weights,
             moon: self.moon,
-            moon_conditioned: self.moon_conditioned,
             penalties_taken: self.penalties_taken,
+            non_qs_penalties_taken: self.non_qs_penalties_taken,
+            penalty_tricks_won: self.penalty_tricks_won,
+            tricks_won: self.tricks_won,
             passed_to: self.passed_to.clone(),
             received_from: self.received_from.clone(),
             received_pass_recorded: self.received_pass_recorded,
@@ -548,8 +554,10 @@ impl UnseenTracker {
             voids: [[false; 4]; 4],
             soft_weights: [[[1.0; RANK_COUNT]; SUIT_COUNT]; 4],
             moon: [MoonState::Inactive; 4],
-            moon_conditioned: [false; 4],
             penalties_taken: [0; 4],
+            non_qs_penalties_taken: [0; 4],
+            penalty_tricks_won: [0; 4],
+            tricks_won: [0; 4],
             passed_to: array::from_fn(|_| array::from_fn(|_| Vec::new())),
             received_from: array::from_fn(|_| array::from_fn(|_| Vec::new())),
             received_pass_recorded: [[false; 4]; 4],
@@ -612,8 +620,10 @@ impl UnseenTracker {
         self.voids = [[false; 4]; 4];
         self.soft_weights = [[[1.0; RANK_COUNT]; SUIT_COUNT]; 4];
         self.moon = [MoonState::Inactive; 4];
-        self.moon_conditioned = [false; 4];
         self.penalties_taken = [0; 4];
+        self.non_qs_penalties_taken = [0; 4];
+        self.penalty_tricks_won = [0; 4];
+        self.tricks_won = [0; 4];
         for row in &mut self.passed_to {
             for list in row {
                 list.clear();
@@ -734,6 +744,42 @@ impl UnseenTracker {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn is_moon_defense_active(&self) -> bool {
+        let mut takers = 0usize;
+        let mut sole_idx = 0usize;
+        for (idx, &p) in self.penalties_taken.iter().enumerate() {
+            if p > 0 {
+                takers += 1;
+                sole_idx = idx;
+            }
+        }
+        if takers >= 2 {
+            return false;
+        }
+        if takers == 1 {
+            let max_pts = self.penalties_taken[sole_idx];
+            return max_pts >= 5
+                || (max_pts >= 4 && self.tricks_won[sole_idx] >= 2)
+                || self.moon[sole_idx] == MoonState::Committed;
+        }
+        self.moon.contains(&MoonState::Committed)
+    }
+
+    fn is_dynamic_moon_shooter(&self, seat: PlayerPosition) -> bool {
+        let mut sole_taker: Option<usize> = None;
+        let mut taker_count = 0usize;
+        for (idx, &pts) in self.penalties_taken.iter().enumerate() {
+            if pts > 0 {
+                taker_count += 1;
+                sole_taker = Some(idx);
+            }
+        }
+        let idx = seat.index();
+        taker_count == 1
+            && sole_taker == Some(idx)
+            && (self.non_qs_penalties_taken[idx] >= 5 || self.penalty_tricks_won[idx] >= 2)
+    }
+
     /// Soft Bayesian likelihood weight for `seat` holding `card`, from `observer`'s perspective.
     /// Incorporates public play signals plus strictly private pass-receipt signals (`observer`
     /// observing what `seat` passed to `observer`). Returns `0.0` if `seat` is known void.
@@ -754,6 +800,17 @@ impl UnseenTracker {
             {
                 w *= 0.65;
             }
+        }
+
+        // Dynamic Rule 6: while `seat` is the sole penalty taker with sustained moon pressure
+        // (>= 5 non-Q♠ penalty points OR >= 2 penalty tricks won), boost their A/K/Q (including Q♠)
+        // in non-void suits to `(w.max(1.0) * 1.5).min(4.0)`. Overrides prior Rule 2 low-loser
+        // suppression, never fires on a 1-trick accidental Q♠ victim, and clears automatically
+        // the instant another seat takes even 1 point.
+        if matches!(card.rank, Rank::Queen | Rank::King | Rank::Ace)
+            && self.is_dynamic_moon_shooter(seat)
+        {
+            return (w.max(1.0) * 1.5).min(4.0);
         }
 
         w.clamp(0.01, 4.0)
@@ -875,17 +932,7 @@ impl UnseenTracker {
         was_hearts_broken_before_lead: bool,
     ) {
         // Check pre-trick moon defense context before adding this trick's penalties.
-        let moon_defense_active = {
-            let mut takers = 0usize;
-            let mut max_pts = 0u8;
-            for &p in &self.penalties_taken {
-                if p > 0 {
-                    takers += 1;
-                    max_pts = max_pts.max(p);
-                }
-            }
-            (takers == 1 && max_pts >= 5) || self.moon.contains(&MoonState::Committed)
-        };
+        let moon_defense_active = self.is_moon_defense_active();
 
         let mut any_soft_update = false;
 
@@ -931,17 +978,25 @@ impl UnseenTracker {
             // 2. Sloughing a non-penalty card when free to dump and not defending a moon ->
             //    unlikely to hold Q♠; and if not shedding A♠/K♠ (which outrank high hearts
             //    when Q♠ is unseen), also unlikely to hold high hearts (J♥..=A♥).
+            //    Dampen the slash when sloughing a low card (<= 6) after winning >= 2 tricks
+            //    (likely a secret moon shooter shedding a low loser).
             if !is_first_trick && !moon_defense_active {
                 for &(seat, card) in plays.iter().skip(1) {
                     if card.suit != lead_suit && card.penalty_value() == 0 {
                         let idx = seat.index();
-                        dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, 0.12);
+                        let (qs_factor, heart_factor) =
+                            if card.rank <= Rank::Six && self.tricks_won[idx] >= 2 {
+                                (0.50, 0.75)
+                            } else {
+                                (0.12, 0.40)
+                            };
+                        dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, qs_factor);
                         if card != ace_spades && card != king_spades {
                             for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
                                 dirty_beliefs[idx] |= self.scale_soft_weight_raw(
                                     seat,
                                     Card::new(rank, Suit::Hearts),
-                                    0.40,
+                                    heart_factor,
                                 );
                             }
                         }
@@ -1043,44 +1098,21 @@ impl UnseenTracker {
             }
         }
 
-        self.penalties_taken[winner.index()] =
-            self.penalties_taken[winner.index()].saturating_add(penalties);
-
-        // 6. Moon-shooter hand conditioning: once a sole point-taker reaches >= 5 penalty points
-        //    (with all other seats at 0), gently upweight their remaining unseen A/K/Q across all
-        //    non-void suits by 1.5x (clamped at 4.0) at most once per round.
-        let mut sole_taker: Option<usize> = None;
-        let mut taker_count = 0usize;
-        for (idx, &pts) in self.penalties_taken.iter().enumerate() {
-            if pts > 0 {
-                taker_count += 1;
-                sole_taker = Some(idx);
-            }
-        }
-        if taker_count == 1
-            && let Some(sole_idx) = sole_taker
-            && self.penalties_taken[sole_idx] >= 5
-            && !self.moon_conditioned[sole_idx]
-        {
-            self.moon_conditioned[sole_idx] = true;
-            if let Some(sole_seat) = PlayerPosition::from_index(sole_idx) {
-                let mut dirty = false;
-                for suit in Suit::ALL {
-                    if self.is_void(sole_seat, suit) {
-                        continue;
-                    }
-                    for rank in [Rank::Queen, Rank::King, Rank::Ace] {
-                        let card = Card::new(rank, suit);
-                        if self.is_unseen(card) {
-                            dirty |= self.scale_soft_weight_raw(sole_seat, card, 1.5);
-                        }
-                    }
-                }
-                if dirty {
-                    self.beliefs[sole_idx].renormalize_and_recompute_entropy();
-                }
-                any_soft_update = true;
-            }
+        let winner_idx = winner.index();
+        self.tricks_won[winner_idx] = self.tricks_won[winner_idx].saturating_add(1);
+        self.penalties_taken[winner_idx] =
+            self.penalties_taken[winner_idx].saturating_add(penalties);
+        if penalties > 0 {
+            self.penalty_tricks_won[winner_idx] =
+                self.penalty_tricks_won[winner_idx].saturating_add(1);
+            let qs_on_trick = plays.iter().any(|&(_, c)| c.is_queen_of_spades());
+            let non_qs_pts = if qs_on_trick {
+                penalties.saturating_sub(13)
+            } else {
+                penalties
+            };
+            self.non_qs_penalties_taken[winner_idx] =
+                self.non_qs_penalties_taken[winner_idx].saturating_add(non_qs_pts);
         }
 
         self.recompute_moon_likelihood();
@@ -1484,17 +1516,7 @@ impl UnseenTracker {
                 let king_spades = Card::new(Rank::King, Suit::Spades);
                 let is_first_trick = lead_card == Card::new(Rank::Two, Suit::Clubs);
 
-                let moon_defense_active = {
-                    let mut takers = 0usize;
-                    let mut max_pts = 0u8;
-                    for &p in &self.penalties_taken {
-                        if p > 0 {
-                            takers += 1;
-                            max_pts = max_pts.max(p);
-                        }
-                    }
-                    (takers == 1 && max_pts >= 5) || self.moon.contains(&MoonState::Committed)
-                };
+                let moon_defense_active = self.is_moon_defense_active();
 
                 let scale_slot_card =
                     |weights: &mut [[f32; 52]; 3], slot: usize, card: Card, factor: f32| {
@@ -1523,14 +1545,21 @@ impl UnseenTracker {
                         if play.card.suit != lead_suit && play.card.penalty_value() == 0 {
                             let slot = seat_to_opp_slot[play.position.index()];
                             if slot < 3 {
-                                scale_slot_card(&mut weights, slot as usize, qs, 0.12);
+                                let (qs_factor, heart_factor) = if play.card.rank <= Rank::Six
+                                    && self.tricks_won[play.position.index()] >= 2
+                                {
+                                    (0.50, 0.75)
+                                } else {
+                                    (0.12, 0.40)
+                                };
+                                scale_slot_card(&mut weights, slot as usize, qs, qs_factor);
                                 if play.card != ace_spades && play.card != king_spades {
                                     for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
                                         scale_slot_card(
                                             &mut weights,
                                             slot as usize,
                                             Card::new(rank, Suit::Hearts),
-                                            0.40,
+                                            heart_factor,
                                         );
                                     }
                                 }
@@ -1779,7 +1808,7 @@ impl UnseenTracker {
         cards_needed: usize,
         use_belief_weights: bool,
     ) {
-        let swaps = cards_needed.clamp(12, 24);
+        let swaps = cards_needed.clamp(16, 40);
         for _ in 0..swaps {
             let i = rng.gen_range(0..3);
             let j = (i + 1 + rng.gen_range(0..2)) % 3;
@@ -2057,7 +2086,7 @@ impl<'a> WorldSampler<'a> {
     }
 
     fn metropolis_refine_fast(&mut self, rng: &mut impl Rng) {
-        let swaps = self.cards_needed.clamp(12, 24);
+        let swaps = self.cards_needed.clamp(16, 40);
         for _ in 0..swaps {
             let i = rng.gen_range(0..3);
             let j = (i + 1 + rng.gen_range(0..2)) % 3;
