@@ -23,7 +23,6 @@ use super::{
 use hearts_core::model::card::Card;
 use hearts_core::model::hand::Hand;
 use hearts_core::model::player::PlayerPosition;
-#[cfg(test)]
 use hearts_core::model::rank::Rank;
 use hearts_core::model::round::RoundState;
 use hearts_core::model::suit::Suit;
@@ -837,7 +836,19 @@ fn order_endgame_moves(
     let mut m = pruned_mask;
 
     if state.trick_len == 0 {
-        // Leading: try PV/killer first, then low non-penalty cards, low hearts, high cards
+        let sole_self_moon = state.penalties[seat as usize] >= 10
+            && state
+                .penalties
+                .iter()
+                .enumerate()
+                .all(|(i, &p)| i == seat as usize || p == 0);
+        let other_hands = if sole_self_moon {
+            state.all_hands_mask() & !state.hands[seat as usize]
+        } else {
+            0
+        };
+        // Leading: try PV/killer first, then bosses first when sole_self_moon is active,
+        // otherwise low non-penalty cards, low hearts, high cards.
         while m != 0 {
             let b = m.trailing_zeros() as u8;
             m &= m - 1;
@@ -845,6 +856,25 @@ fn order_endgame_moves(
                 -500
             } else if b == killer_move {
                 -400
+            } else if sole_self_moon {
+                let rank = (b % 13) as i16;
+                let suit = (b / 13) as usize;
+                let other_suit = other_hands & SUIT_MASKS[suit];
+                let above_mask = !(((1u64 << b) - 1) | (1u64 << b));
+                let is_boss = (other_suit & above_mask) == 0;
+                if is_boss {
+                    if other_suit != 0 && suit == 3 {
+                        -220 - rank
+                    } else if other_suit != 0 {
+                        -180 - rank
+                    } else {
+                        -120 - rank
+                    }
+                } else if suit == 3 {
+                    40 - rank
+                } else {
+                    -rank
+                }
             } else {
                 let rank = (b % 13) as i16;
                 let suit = b / 13;
@@ -966,7 +996,6 @@ struct WorldSolverCtx<'a> {
     nodes: usize,
     node_cap: usize,
     tt_hits: usize,
-    aborted: bool,
     killers: [[u8; 4]; 40],
 }
 
@@ -981,25 +1010,15 @@ impl<'a> WorldSolverCtx<'a> {
         self.nodes += 1;
         if (self.nodes & 1023) == 0 {
             if self.is_cancelled() {
-                self.aborted = true;
                 return true;
             }
             if let Some(dl) = self.deadline
                 && Instant::now() >= dl
             {
-                self.aborted = true;
                 return true;
             }
         }
-        if self.nodes > self.node_cap {
-            if self.is_cancelled() {
-                self.aborted = true;
-                return true;
-            }
-            self.aborted = true;
-            return true;
-        }
-        false
+        self.nodes > self.node_cap
     }
 }
 
@@ -1204,8 +1223,7 @@ impl EndgameSolver {
             });
         }
 
-        let max_cards = endgame_max_cards(ctx.difficulty);
-        if ctx.hand().len() > max_cards {
+        if !should_use_exact_endgame(ctx) {
             return None;
         }
 
@@ -1217,7 +1235,7 @@ impl EndgameSolver {
 
         let deterministic = is_deterministic_mode();
         let default_cap_ms = match ctx.difficulty {
-            BotDifficulty::SearchLookahead => 200u32,
+            BotDifficulty::SearchLookahead => 150u32,
             _ => 40u32,
         };
         let cap_ms = if let Ok(raw) = std::env::var("MDH_SEARCH_TIME_MS")
@@ -1303,7 +1321,6 @@ impl EndgameSolver {
                     nodes: 0,
                     node_cap: node_cap_per_world,
                     tt_hits: 0,
-                    aborted: false,
                     killers: [[NO_MOVE; 4]; 40],
                 };
 
@@ -1385,9 +1402,9 @@ impl EndgameSolver {
             }
         });
 
-        // Require at least 4 solved worlds (or all requested worlds if world_count < 4)
-        // so we never accept a noisy 1..3-world Monte Carlo solve on a tight timeout.
-        if worlds_solved < world_count.min(4) {
+        // Require at least 25% of requested worlds (floor 8, capped at world_count)
+        // so we never accept a noisy partial Monte Carlo solve on a tight timeout.
+        if worlds_solved < min_accepted_endgame_worlds(world_count) {
             return None;
         }
 
@@ -1455,7 +1472,6 @@ impl EndgameSolver {
                 nodes: 0,
                 node_cap: 500_000,
                 tt_hits: 0,
-                aborted: false,
                 killers: [[NO_MOVE; 4]; 40],
             };
 
@@ -1504,6 +1520,64 @@ pub(crate) fn endgame_max_cards(difficulty: BotDifficulty) -> usize {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(default_max)
         .clamp(2, 9)
+}
+
+/// Publicly observable remaining penalty points (cards in our hand, on the current trick, or
+/// unseen in `ctx.tracker`). 100% fair: never inspects hidden opponent hands.
+pub(crate) fn public_remaining_penalty_points(ctx: &BotContext<'_>) -> u8 {
+    let mut alive = hand_to_mask(ctx.hand());
+    for play in ctx.round.current_trick().plays() {
+        alive |= 1u64 << card_to_bit(play.card);
+    }
+    for rank in Rank::ORDERED {
+        let h = Card::new(rank, Suit::Hearts);
+        if ctx.tracker.is_unseen(h) {
+            alive |= 1u64 << card_to_bit(h);
+        }
+    }
+    let qs = Card::new(Rank::Queen, Suit::Spades);
+    if ctx.tracker.is_unseen(qs) {
+        alive |= QS_MASK;
+    }
+    let hearts = (alive & HEARTS_MASK).count_ones() as u8;
+    let qs_pts = if (alive & QS_MASK) != 0 { 13 } else { 0 };
+    hearts + qs_pts
+}
+
+/// Gate exact 4-player Max^n double-dummy search:
+/// - `<= 5` cards: always enabled (for both `Hard` and `Search`)
+/// - `6+` cards (`SearchLookahead` default `6`): only when decisive & low-branching
+///   (`remaining_penalty_points <= 8 || moon_possible`, where `moon_possible` means at most 1 seat
+///   has taken penalties), unless `MDH_ENDGAME_MAX_CARDS` is explicitly overridden.
+pub(crate) fn should_use_exact_endgame(ctx: &BotContext<'_>) -> bool {
+    if !endgame_enabled() {
+        return false;
+    }
+    let hand_len = ctx.hand().len();
+    let max_cards = endgame_max_cards(ctx.difficulty);
+    if hand_len > max_cards {
+        return false;
+    }
+    if hand_len <= 5 {
+        return true;
+    }
+    if std::env::var_os("MDH_ENDGAME_MAX_CARDS").is_some() {
+        return true;
+    }
+    let rem_pts = public_remaining_penalty_points(ctx);
+    let takers = ctx
+        .round
+        .penalty_totals()
+        .iter()
+        .filter(|&&p| p > 0)
+        .count();
+    let moon_possible = takers <= 1;
+    rem_pts <= 8 || moon_possible
+}
+
+#[inline]
+pub(crate) fn min_accepted_endgame_worlds(world_count: usize) -> usize {
+    (world_count / 4).max(8).min(world_count)
 }
 
 fn endgame_world_count(difficulty: BotDifficulty, hand_len: usize) -> usize {
@@ -2107,7 +2181,6 @@ mod tests {
                 nodes: 0,
                 node_cap: 500_000,
                 tt_hits: 0,
-                aborted: false,
                 killers: [[NO_MOVE; 4]; 40],
             };
             let first = solve_maxn(&state, &mut sctx, &mut tt, 0).expect("first solve");
@@ -2466,7 +2539,6 @@ mod tests {
                 nodes: 0,
                 node_cap: 500_000,
                 tt_hits: 0,
-                aborted: false,
                 killers: [[NO_MOVE; 4]; 40],
             };
             let res1 = solve_maxn(&w1, &mut sctx1, &mut tt, 0).expect("world 1 solves");
@@ -2480,7 +2552,6 @@ mod tests {
                 nodes: 0,
                 node_cap: 500_000,
                 tt_hits: 0,
-                aborted: false,
                 killers: [[NO_MOVE; 4]; 40],
             };
             let res2 = solve_maxn(&w2, &mut sctx2, &mut tt, 0).expect("world 2 solves");
@@ -2496,5 +2567,300 @@ mod tests {
                 sctx1.nodes
             );
         });
+    }
+
+    #[test]
+    fn r4_six_card_endgame_gating_and_sole_moon_lead_ordering() {
+        // 1. General 6-card hand: 2 seats already took penalties (moon dead!) AND > 8 pts remain
+        //    (Q♠ + hearts still out) -> `SearchLookahead` MUST NOT enter exact 4-player Max^n!
+        let hist_dead_moon = vec![
+            completed_trick(
+                PlayerPosition::North,
+                [
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Clubs),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::East,
+                [
+                    Card::new(Rank::Three, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                ],
+            ),
+        ];
+        // 6 cards per seat, including Q♠ + 11 hearts remaining (24 pts > 8!)
+        let round_general_6 = make_round(
+            PlayerPosition::North,
+            [
+                vec![
+                    Card::new(Rank::Eight, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Ten, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Jack, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                    Card::new(Rank::Ten, Suit::Hearts),
+                    Card::new(Rank::Jack, Suit::Hearts),
+                ],
+            ],
+            hist_dead_moon.clone(),
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        let mut tracker_gen = super::super::UnseenTracker::new();
+        tracker_gen.reset_for_round(&round_general_6);
+        let ctx_gen_search = BotContext::new(
+            PlayerPosition::North,
+            &round_general_6,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker_gen,
+            BotDifficulty::SearchLookahead,
+        );
+        assert!(
+            !should_use_exact_endgame(&ctx_gen_search),
+            "general 6-card hand (takers >= 2 && rem_pts > 8) must bypass exact Max^n"
+        );
+        let ctx_gen_hard = BotContext::new(
+            PlayerPosition::North,
+            &round_general_6,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker_gen,
+            BotDifficulty::FutureHard,
+        );
+        assert!(!should_use_exact_endgame(&ctx_gen_hard));
+
+        // 2. Decisive 6-card hand with <= 8 remaining penalty points (even with 2 takers):
+        //    only 4 hearts remain across the 24 cards (Q♠ already played in history!).
+        let hist_low_rem = vec![
+            completed_trick(
+                PlayerPosition::North,
+                [
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Hearts),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::East,
+                [
+                    Card::new(Rank::Seven, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                    Card::new(Rank::Six, Suit::Hearts),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::South,
+                [
+                    Card::new(Rank::Jack, Suit::Hearts),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Hearts),
+                ],
+            ),
+        ];
+        // Remaining penalties: only Q♥, K♥, A♥ = 3 pts <= 8!
+        let round_low_rem_6 = make_round(
+            PlayerPosition::North,
+            [
+                vec![
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Spades),
+                    Card::new(Rank::Queen, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::King, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                    Card::new(Rank::Ace, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Eight, Suit::Clubs),
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Spades),
+                ],
+            ],
+            hist_low_rem,
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        let mut tracker_low = super::super::UnseenTracker::new();
+        tracker_low.reset_for_round(&round_low_rem_6);
+        let ctx_low_search = BotContext::new(
+            PlayerPosition::North,
+            &round_low_rem_6,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker_low,
+            BotDifficulty::SearchLookahead,
+        );
+        assert!(
+            public_remaining_penalty_points(&ctx_low_search) <= 8,
+            "expected <= 8 remaining penalty points"
+        );
+        assert!(
+            should_use_exact_endgame(&ctx_low_search),
+            "SearchLookahead must gate IN 6-card Max^n when remaining_penalty_points <= 8"
+        );
+        let ctx_low_hard = BotContext::new(
+            PlayerPosition::North,
+            &round_low_rem_6,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker_low,
+            BotDifficulty::FutureHard,
+        );
+        assert!(
+            !should_use_exact_endgame(&ctx_low_hard),
+            "FutureHard remains <= 5 cards"
+        );
+
+        // 3. 6-card hand with moon_possible (only 1 taker, even with > 8 pts remaining):
+        let hist_moon = vec![completed_trick(
+            PlayerPosition::East,
+            [
+                Card::new(Rank::Ace, Suit::Spades),
+                Card::new(Rank::Queen, Suit::Spades),
+                Card::new(Rank::Two, Suit::Hearts),
+                Card::new(Rank::Three, Suit::Hearts),
+            ],
+        )];
+        let round_moon_6 = make_round(
+            PlayerPosition::North,
+            [
+                round_general_6.hand(PlayerPosition::North).cards().to_vec(),
+                round_general_6.hand(PlayerPosition::East).cards().to_vec(),
+                round_general_6.hand(PlayerPosition::South).cards().to_vec(),
+                round_general_6.hand(PlayerPosition::West).cards().to_vec(),
+            ],
+            hist_moon,
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        let mut tracker_moon = super::super::UnseenTracker::new();
+        tracker_moon.reset_for_round(&round_moon_6);
+        let ctx_moon_search = BotContext::new(
+            PlayerPosition::North,
+            &round_moon_6,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker_moon,
+            BotDifficulty::SearchLookahead,
+        );
+        assert!(
+            should_use_exact_endgame(&ctx_moon_search),
+            "SearchLookahead must gate IN 6-card Max^n when moon_possible (<= 1 taker)"
+        );
+
+        // 4. `order_endgame_moves` on lead with `sole_self_moon` puts guaranteed bosses first!
+        let st_moon_lead = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Ace, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Ace, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::King, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Spades),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                ]),
+            ],
+            trick_cards: [(0, 0); 4],
+            trick_len: 0,
+            trick_leader: 0,
+            trick_lead_suit: 0,
+            trick_winner: 0,
+            trick_win_rank: 0,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [16, 0, 0, 0], // North sole taker >= 10 -> sole_self_moon!
+            known_voids: [0; 4],
+        };
+        let mut ordered = [0u8; 13];
+        let n = order_endgame_moves(
+            &st_moon_lead,
+            0,
+            st_moon_lead.legal_mask(0),
+            NO_MOVE,
+            NO_MOVE,
+            &mut ordered,
+        );
+        assert_eq!(n, 3);
+        assert_eq!(
+            ordered[0],
+            card_to_bit(Card::new(Rank::Ace, Suit::Hearts)),
+            "sole_self_moon lead ordering must try live boss heart A♥ first"
+        );
+        assert_eq!(
+            ordered[1],
+            card_to_bit(Card::new(Rank::Ace, Suit::Diamonds)),
+            "sole_self_moon lead ordering must try live boss A♦ before non-boss 2♣"
+        );
+
+        // 5. Minimum accepted worlds floor: `(world_count / 4).max(8).min(world_count)`
+        assert_eq!(min_accepted_endgame_worlds(4), 4);
+        assert_eq!(min_accepted_endgame_worlds(8), 8);
+        assert_eq!(min_accepted_endgame_worlds(24), 8);
+        assert_eq!(min_accepted_endgame_worlds(32), 8);
+        assert_eq!(min_accepted_endgame_worlds(64), 16);
+        assert_eq!(min_accepted_endgame_worlds(128), 32);
     }
 }

@@ -954,6 +954,7 @@ impl PlayPlannerHard {
             .and_then(|s| s.parse::<usize>().ok());
         let mut v = PlayPlanner::explain_candidates(legal, ctx);
         Self::apply_play_adviser_bias(&mut v, ctx);
+        let planner_nudge_hits = super::play::take_hard_nudge_hits();
         v.sort_by_key(|a| std::cmp::Reverse(a.1));
         let snapshot = snapshot_scores(ctx.scores);
         let start = Instant::now();
@@ -965,13 +966,16 @@ impl PlayPlannerHard {
             limit.and_then(|l| l.cancel),
         );
         let mut out = Vec::new();
-        let (_, _, limits) = effective_limits(ctx);
+        let (tier, leverage_score, limits) = effective_limits(ctx);
         let phaseb_topk = limits.phaseb_topk;
+        let mut scanned = 0usize;
+        let mut phase_b_candidates = 0usize;
         for (idx, (card, base)) in v.into_iter().take(cfg.branch_limit).enumerate() {
             if budget.should_stop() {
                 break;
             }
             let (cont, parts) = if phaseb_topk == 0 || idx < phaseb_topk {
+                phase_b_candidates = phase_b_candidates.saturating_add(1);
                 Self::rollout_current_trick_with_parts(
                     card,
                     ctx,
@@ -991,11 +995,36 @@ impl PlayPlannerHard {
             };
             let total = base + cont;
             out.push((card, base, parts, total));
+            scanned += 1;
             budget.tick();
             if budget.timed_out(start) {
                 break;
             }
         }
+        let planner_nudge_trace = super::play::take_hard_nudge_trace_summary();
+        set_last_stats(Stats {
+            scanned,
+            elapsed_ms: start.elapsed().as_millis() as u32,
+            scanned_phase_a: scanned.saturating_sub(phase_b_candidates),
+            scanned_phase_b: phase_b_candidates,
+            scanned_phase_c: 0,
+            leverage_score,
+            tier,
+            limits_in_effect: limits,
+            utilization: budget.utilization_percent(start),
+            depth2_samples: budget.depth2_samples(),
+            wide_boost_feed_permil: parse_env_i32("MDH_HARD_WIDE_PERMIL_BOOST_FEED").unwrap_or(0),
+            wide_boost_self_permil: parse_env_i32("MDH_HARD_WIDE_PERMIL_BOOST_SELFCAP")
+                .unwrap_or(0),
+            cont_cap: weights().cont_cap,
+            continuation_scale_permil: 1000,
+            next3_tiny_hits: 0,
+            endgame_dp_hits: 0,
+            planner_nudge_hits,
+            planner_nudge_trace,
+            mix_hint_bias: super::play::take_mix_hint_bias_stats(),
+            controller_bias_delta: ctx.controller_bias_delta,
+        });
         out
     }
     // Wrapper: supports optional deterministic multi-sample aggregation (env-gated)
@@ -2697,8 +2726,11 @@ fn bool_env(key: &str) -> bool {
 }
 
 fn effective_limits(ctx: &BotContext<'_>) -> (Tier, u8, Limits) {
-    // Phase A: enable tiers by default for Hard difficulty; still respect explicit global enable/disable via env.
-    let tier_for_hard = matches!(ctx.difficulty, super::BotDifficulty::FutureHard);
+    // Phase A: enable tiers by default for Hard and Search difficulties; still respect explicit global enable/disable via env.
+    let tier_for_hard = matches!(
+        ctx.difficulty,
+        super::BotDifficulty::FutureHard | super::BotDifficulty::SearchLookahead
+    );
     let tiers_on = tier_for_hard || bool_env("MDH_HARD_TIERS_ENABLE");
     if !tiers_on {
         let phaseb_topk = std::env::var("MDH_HARD_PHASEB_TOPK")
