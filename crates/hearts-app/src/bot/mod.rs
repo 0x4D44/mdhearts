@@ -448,11 +448,20 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
         return true;
     }
 
-    // Mid-round continuation once we already hold substantial sole penalties
+    // Mid-round continuation once we already hold substantial sole penalties.
+    // Require heart boss control (or zero unseen opponent hearts / zero strict losers) and,
+    // in <= 5-card endgames, at most 1 non-winner so accidental Q♠ + 0 hearts + 2 losers
+    // never hijacks a normal hand into AggressiveMoon.
+    let min_cont_winners = if hand.len() <= 5 {
+        hand.len().saturating_sub(1)
+    } else {
+        hand.len().saturating_sub(2)
+    };
     if my_round_penalties >= 6
         && eval.winners > 0
         && eval.losers <= 2
-        && eval.winners >= hand.len().saturating_sub(2)
+        && eval.winners >= min_cont_winners
+        && (eval.has_heart_control || unseen_opp_hearts == 0 || eval.strict_losers == 0)
     {
         return true;
     }
@@ -468,8 +477,23 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
         return false;
     }
 
-    // Avoid risking an immediate 100-point bust late in the match unless near-lock
-    if my_score >= 75 && my_round_penalties == 0 && (eval.losers > 2 || ctx.cards_played() >= 8) {
+    // Match-aware late-match gating at my_score >= 75:
+    // - When competitive (`my_score <= snapshot.min_score + 20`), suppress marginal moons to
+    //   avoid an unnecessary 100-point bust.
+    // - When badly trailing (`my_score > snapshot.min_score + 25` and a rival >= 80 or
+    //   `min_score <= 55`), allow desperation moons (`winners >= 7 && losers <= 3`).
+    let rival_near_bust = PlayerPosition::LOOP
+        .iter()
+        .copied()
+        .any(|s| s != ctx.seat && ctx.scores.score(s) >= 80);
+    let desperation_trailing = my_score >= 75
+        && my_score > snapshot.min_score + 25
+        && (rival_near_bust || snapshot.min_score <= 55);
+    if my_score >= 75
+        && my_round_penalties == 0
+        && my_score <= snapshot.min_score + 20
+        && (eval.losers > 2 || ctx.cards_played() >= 8)
+    {
         return false;
     }
 
@@ -481,6 +505,7 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
     (eval.winners >= 9 && eval.losers <= 4)
         || (eval.winners >= 8 && eval.losers <= 2)
         || (trailing && eval.winners >= 8 && eval.losers <= 3)
+        || (desperation_trailing && eval.winners >= 7 && eval.losers <= 3 && eval.has_heart_control)
         || (hand.len() <= 9
             && eval.losers <= 1
             && eval.winners >= hand.len().saturating_sub(1)
@@ -1010,20 +1035,35 @@ mod tests {
             Card::new(Rank::Five, Suit::Diamonds),
         ];
         let round = build_round(seat, &hand);
-        let scores = build_scores([20, 18, 76, 42]);
         let mut tracker = make_tracker(&round);
         for rank in Rank::ORDERED.iter().take(10) {
             tracker.note_card_revealed(Card::new(*rank, Suit::Clubs));
         }
-        let ctx = BotContext::new(
+
+        // Competitive late-match position (`my_score = 76 <= min_score + 20`):
+        // abort marginal 0-penalty moon after cards_played >= 8 to avoid busting to 100.
+        let competitive_scores = build_scores([68, 66, 76, 72]);
+        let ctx_competitive = BotContext::new(
             seat,
             &round,
-            scores,
+            competitive_scores,
             PassingDirection::Hold,
             &tracker,
             BotDifficulty::NormalHeuristic,
         );
-        assert_eq!(determine_style(&ctx), BotStyle::Cautious);
+        assert_eq!(determine_style(&ctx_competitive), BotStyle::Cautious);
+
+        // Badly trailing (`my_score = 76` vs leader `18`): allow desperation moon with 9 winners!
+        let trailing_scores = build_scores([20, 18, 76, 42]);
+        let ctx_trailing = BotContext::new(
+            seat,
+            &round,
+            trailing_scores,
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        assert_eq!(determine_style(&ctx_trailing), BotStyle::AggressiveMoon);
     }
 
     #[test]

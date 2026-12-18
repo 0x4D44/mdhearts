@@ -15,177 +15,265 @@ pub struct PassPlanner;
 
 impl PassPlanner {
     pub fn choose(hand: &Hand, ctx: &BotContext<'_>) -> Option<[Card; 3]> {
-        if hand.len() < 3 {
-            return None;
+        let plan = evaluate_pass_plan(hand, ctx)?;
+
+        if plan.candidates.len() >= 2
+            && let Some(pimc_pick) =
+                super::search_deep::choose_pass_pimc_scored(ctx, &plan.candidates, None)
+        {
+            if debug_enabled() {
+                eprintln!(
+                    "mdhearts: pass pimc style={:?} dir={:?} cards=[{}, {}, {}]",
+                    plan.style, ctx.passing_direction, pimc_pick[0], pimc_pick[1], pimc_pick[2]
+                );
+            }
+            return Some(pimc_pick);
         }
 
-        let style = determine_style(ctx);
-        let snapshot = snapshot_scores(ctx.scores);
-        let passing_target = ctx.passing_direction.target(ctx.seat);
-        let non_tied = snapshot.max_score > snapshot.min_score;
-        // In Hearts, lowest score is the match leader (winning); highest score is trailing (closest to 100).
-        let passing_to_leader = non_tied
-            && passing_target == snapshot.min_player
-            && snapshot.min_player != ctx.seat
-            && (snapshot.has_strict_leader || snapshot.max_score - snapshot.min_score >= 10);
-        let target_score = ctx.scores.score(passing_target);
-        let bust_threshold = if matches!(
-            ctx.difficulty,
-            BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
-        ) {
-            85
-        } else {
-            90
-        };
-        let passing_to_bust_target = style == BotStyle::HuntLeader
-            && passing_target != ctx.seat
-            && target_score >= bust_threshold
-            && target_score < 100;
-        let my_score = ctx.scores.score(ctx.seat);
-        let third_seat_beats_or_ties_us = PlayerPosition::LOOP
-            .iter()
-            .copied()
-            .any(|s| s != ctx.seat && s != passing_target && ctx.scores.score(s) <= my_score);
-        let passing_to_kingmaker_target = non_tied
-            && passing_target != ctx.seat
-            && my_score > snapshot.min_score
-            && (82..100).contains(&target_score)
-            && third_seat_beats_or_ties_us;
+        if debug_enabled() {
+            eprintln!(
+                "mdhearts: pass best style={:?} dir={:?} score={} cards=[{}, {}, {}]",
+                plan.style,
+                ctx.passing_direction,
+                plan.best_score,
+                plan.best_picks[0],
+                plan.best_picks[1],
+                plan.best_picks[2]
+            );
+        }
 
-        let cards: Vec<Card> = hand.iter().copied().collect();
-        let orig_counts = suit_tally(&cards);
-        let orig_has_qs = cards.iter().any(|c| c.is_queen_of_spades());
-        let orig_has_as = cards
-            .iter()
-            .any(|c| c.suit == Suit::Spades && c.rank == Rank::Ace);
-        let orig_has_ks = cards
-            .iter()
-            .any(|c| c.suit == Suit::Spades && c.rank == Rank::King);
-        let orig_raw_spade_guards = cards
-            .iter()
-            .filter(|c| c.suit == Suit::Spades && c.rank < Rank::Queen)
-            .count();
-        let orig_low_spade_guards = cards
-            .iter()
-            .filter(|c| c.suit == Suit::Spades && c.rank <= Rank::Eight)
-            .count();
-        let orig_base_spade_guards =
-            compute_effective_spade_guards(orig_raw_spade_guards, orig_low_spade_guards);
-        let orig_spade_guards = if orig_has_qs {
-            orig_base_spade_guards + usize::from(orig_has_as) + usize::from(orig_has_ks)
-        } else {
-            orig_base_spade_guards
-        };
-        let n = cards.len();
+        Some(plan.best_picks)
+    }
 
-        let eval_ctx = PassEvalContext {
-            direction: ctx.passing_direction,
-            style,
-            passing_to_leader,
-            passing_to_bust_target,
-            passing_to_kingmaker_target,
-            my_score,
-            target_score,
-            snapshot,
-            orig_counts,
-            orig_spade_guards,
-        };
+    /// Build the structurally diverse PIMC candidate pool for `hand` under `ctx`
+    /// (empty when PIMC pass verification is skipped or a clear heuristic winner exists).
+    pub fn pimc_candidates(hand: &Hand, ctx: &BotContext<'_>) -> Vec<([Card; 3], i32)> {
+        evaluate_pass_plan(hand, ctx)
+            .map(|plan| plan.candidates)
+            .unwrap_or_default()
+    }
+}
 
-        let use_pimc_pass = matches!(
-            ctx.difficulty,
-            BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
-        ) && ctx.passing_direction.requires_selection()
-            && n == 13
-            && style != BotStyle::AggressiveMoon
-            && !passing_to_kingmaker_target;
+struct PassPlanEval {
+    style: BotStyle,
+    best_score: i32,
+    best_picks: [Card; 3],
+    candidates: Vec<([Card; 3], i32)>,
+}
 
-        let mut best: Option<(i32, [Card; 3], [Card; 3])> = None;
-        let mut all_scored: Vec<(i32, [Card; 3], [Card; 3])> = if use_pimc_pass {
+fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval> {
+    if hand.len() < 3 {
+        return None;
+    }
+
+    let style = determine_style(ctx);
+    let snapshot = snapshot_scores(ctx.scores);
+    let passing_target = ctx.passing_direction.target(ctx.seat);
+    let non_tied = snapshot.max_score > snapshot.min_score;
+    let any_already_busted = snapshot.max_score >= 100;
+    let target_score = ctx.scores.score(passing_target);
+    // In Hearts, lowest score is the match leader (winning); highest score is trailing (closest to 100).
+    // Check `target_score == snapshot.min_score` for tie symmetry when 2+ opponents tie for lowest score.
+    let passing_to_leader = non_tied
+        && passing_target != ctx.seat
+        && target_score == snapshot.min_score
+        && (snapshot.has_strict_leader || snapshot.max_score - snapshot.min_score >= 10);
+    let bust_threshold = if matches!(
+        ctx.difficulty,
+        BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
+    ) {
+        85
+    } else {
+        90
+    };
+    let passing_to_bust_target = style == BotStyle::HuntLeader
+        && !any_already_busted
+        && passing_target != ctx.seat
+        && target_score >= bust_threshold
+        && target_score < 100;
+    let my_score = ctx.scores.score(ctx.seat);
+    let third_seat_beats_or_ties_us = PlayerPosition::LOOP
+        .iter()
+        .copied()
+        .any(|s| s != ctx.seat && s != passing_target && ctx.scores.score(s) <= my_score);
+    let passing_to_kingmaker_target = non_tied
+        && !any_already_busted
+        && passing_target != ctx.seat
+        && my_score > snapshot.min_score
+        && (82..100).contains(&target_score)
+        && third_seat_beats_or_ties_us;
+
+    let cards: Vec<Card> = hand.iter().copied().collect();
+    let orig_counts = suit_tally(&cards);
+    let orig_has_qs = cards.iter().any(|c| c.is_queen_of_spades());
+    let orig_has_as = cards
+        .iter()
+        .any(|c| c.suit == Suit::Spades && c.rank == Rank::Ace);
+    let orig_has_ks = cards
+        .iter()
+        .any(|c| c.suit == Suit::Spades && c.rank == Rank::King);
+    let orig_raw_spade_guards = cards
+        .iter()
+        .filter(|c| c.suit == Suit::Spades && c.rank < Rank::Queen)
+        .count();
+    let orig_low_spade_guards = cards
+        .iter()
+        .filter(|c| c.suit == Suit::Spades && c.rank <= Rank::Eight)
+        .count();
+    let orig_base_spade_guards =
+        compute_effective_spade_guards(orig_raw_spade_guards, orig_low_spade_guards);
+    let orig_spade_guards = if orig_has_qs {
+        orig_base_spade_guards + usize::from(orig_has_as) + usize::from(orig_has_ks)
+    } else {
+        orig_base_spade_guards
+    };
+    let n = cards.len();
+
+    let eval_ctx = PassEvalContext {
+        direction: ctx.passing_direction,
+        style,
+        passing_to_leader,
+        passing_to_bust_target,
+        passing_to_kingmaker_target,
+        my_score,
+        target_score,
+        snapshot,
+        orig_counts,
+        orig_spade_guards,
+    };
+
+    let use_pimc_pass = matches!(
+        ctx.difficulty,
+        BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
+    ) && ctx.passing_direction.requires_selection()
+        && n == 13
+        && !passing_to_kingmaker_target;
+
+    let moon_eval = if use_pimc_pass {
+        Some(super::evaluate_moon_hand(ctx))
+    } else {
+        None
+    };
+    let inject_moon_alts = use_pimc_pass
+        && style != BotStyle::AggressiveMoon
+        && moon_eval.is_some_and(|e| e.winners >= 6);
+    let inject_safe_alts = use_pimc_pass && style == BotStyle::AggressiveMoon;
+    let safe_eval_ctx = PassEvalContext {
+        style: BotStyle::Cautious,
+        ..eval_ctx
+    };
+
+    let mut best: Option<(i32, [Card; 3], [Card; 3])> = None;
+    let mut all_scored: Vec<(i32, [Card; 3], [Card; 3])> = if use_pimc_pass {
+        Vec::with_capacity(286)
+    } else {
+        Vec::new()
+    };
+    let mut cross_mode_scored: Vec<(i32, [Card; 3], [Card; 3], i32)> =
+        if inject_moon_alts || inject_safe_alts {
             Vec::with_capacity(286)
         } else {
             Vec::new()
         };
 
-        for i in 0..n - 2 {
-            for j in i + 1..n - 1 {
-                for k in j + 1..n {
-                    let triple = [cards[i], cards[j], cards[k]];
-                    let score = score_pass_triple(&cards, [i, j, k], &triple, &eval_ctx);
-                    let mut ordered = triple;
-                    ordered.sort_by_key(|card| card_sort_key(*card));
+    for i in 0..n - 2 {
+        for j in i + 1..n - 1 {
+            for k in j + 1..n {
+                let triple = [cards[i], cards[j], cards[k]];
+                let score = score_pass_triple(&cards, [i, j, k], &triple, &eval_ctx);
+                let mut ordered = triple;
+                ordered.sort_by_key(|card| card_sort_key(*card));
 
-                    if use_pimc_pass {
-                        all_scored.push((score, triple, ordered));
+                if use_pimc_pass {
+                    all_scored.push((score, triple, ordered));
+                    if inject_moon_alts {
+                        let m_score = score_moon_pass(&cards, [i, j, k], &triple, &eval_ctx);
+                        cross_mode_scored.push((m_score, triple, ordered, score));
+                    } else if inject_safe_alts {
+                        let s_score = score_pass_triple(&cards, [i, j, k], &triple, &safe_eval_ctx);
+                        cross_mode_scored.push((s_score, triple, ordered, score));
                     }
+                }
 
-                    match &mut best {
-                        None => best = Some((score, triple, ordered)),
-                        Some((best_score, best_triple, best_ordered)) => {
-                            if score > *best_score
-                                || (score == *best_score
-                                    && compare_sorted_triples(&ordered, best_ordered)
-                                        == Ordering::Less)
-                            {
-                                *best_score = score;
-                                *best_triple = triple;
-                                *best_ordered = ordered;
-                            }
+                match &mut best {
+                    None => best = Some((score, triple, ordered)),
+                    Some((best_score, best_triple, best_ordered)) => {
+                        if score > *best_score
+                            || (score == *best_score
+                                && compare_sorted_triples(&ordered, best_ordered) == Ordering::Less)
+                        {
+                            *best_score = score;
+                            *best_triple = triple;
+                            *best_ordered = ordered;
                         }
                     }
                 }
             }
         }
+    }
 
-        if use_pimc_pass && let Some((best_score, _, _)) = best {
-            all_scored.sort_by(|a, b| {
+    let (best_score, best_picks, _) = best?;
+    let candidates = if use_pimc_pass {
+        all_scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| compare_sorted_triples(&a.2, &b.2))
+        });
+        let mut extra_candidates: Vec<(i32, [Card; 3], [Card; 3])> = Vec::new();
+        if !cross_mode_scored.is_empty() {
+            cross_mode_scored.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| compare_sorted_triples(&a.2, &b.2))
             });
-            let candidates =
-                select_pimc_pass_candidates(&all_scored, best_score, orig_counts, orig_has_qs);
-            if candidates.len() >= 2
-                && let Some(pimc_pick) =
-                    super::search_deep::choose_pass_pimc_scored(ctx, &candidates, None)
+            for (rank_idx, &(_, triple, ordered, primary_score)) in
+                cross_mode_scored.iter().take(2).enumerate()
             {
-                if debug_enabled() {
-                    eprintln!(
-                        "mdhearts: pass pimc style={:?} dir={:?} cards=[{}, {}, {}]",
-                        style, ctx.passing_direction, pimc_pick[0], pimc_pick[1], pimc_pick[2]
-                    );
-                }
-                return Some(pimc_pick);
+                // Calibrate cross-mode score relative to primary `best_score` so PIMC rollouts
+                // arbitrate Moon vs Safe fairly without corrupting `best_planner_score`.
+                let calibrated = primary_score
+                    .max(best_score.saturating_sub(1_600 + (rank_idx as i32) * 800))
+                    .min(best_score);
+                extra_candidates.push((calibrated, triple, ordered));
             }
         }
+        select_pimc_pass_candidates(
+            &all_scored,
+            best_score,
+            orig_counts,
+            orig_has_qs,
+            &extra_candidates,
+        )
+    } else {
+        Vec::new()
+    };
 
-        if debug_enabled()
-            && let Some((score, picks, _)) = &best
-        {
-            eprintln!(
-                "mdhearts: pass best style={:?} dir={:?} score={} cards=[{}, {}, {}]",
-                style, ctx.passing_direction, score, picks[0], picks[1], picks[2]
-            );
-        }
-
-        best.map(|(_, picks, _)| picks)
-    }
+    Some(PassPlanEval {
+        style,
+        best_score,
+        best_picks,
+        candidates,
+    })
 }
 
-/// Build a structurally diverse candidate pool (up to 6 triples) for PIMC pass verification.
-/// Requires at least 2 candidates strictly within `<= 3_500` of `best_score`; otherwise returns
-/// empty so `PassPlanner` trusts its clear heuristic winner without Monte Carlo noise.
+/// Build a structurally diverse candidate pool (up to 12 triples) for PIMC pass verification.
+/// Injects the best structurally diverse triples within `DIVERSE_WINDOW` (5,000) — Club-void,
+/// Diamond-void, Spade-void, Heart-shed, Keep-Q♠, Pass-Q♠ — plus any cross-mode Moon/Safe
+/// candidates, then fills remaining slots within `STRICT_WINDOW` (3,500).
+/// Checks `chosen.len() >= 2` AFTER diversity injection so a diverse candidate inside
+/// `DIVERSE_WINDOW` is never dropped prematurely, while a runaway heuristic winner still skips PIMC.
 fn select_pimc_pass_candidates(
     all_scored: &[(i32, [Card; 3], [Card; 3])],
     best_score: i32,
     orig_counts: [usize; 4],
     hand_has_qs: bool,
+    extra_candidates: &[(i32, [Card; 3], [Card; 3])],
 ) -> Vec<([Card; 3], i32)> {
-    if all_scored.len() < 2 || best_score - all_scored[1].0 > 3_500 {
+    if all_scored.is_empty() {
         return Vec::new();
     }
 
-    const MAX_CANDIDATES: usize = 6;
+    const MAX_CANDIDATES: usize = 12;
     const STRICT_WINDOW: i32 = 3_500;
-    const DIVERSE_WINDOW: i32 = 4_000;
+    const DIVERSE_WINDOW: i32 = 5_000;
 
     let mut chosen: Vec<(i32, [Card; 3], [Card; 3])> = Vec::with_capacity(MAX_CANDIDATES);
     let push_unique = |chosen: &mut Vec<(i32, [Card; 3], [Card; 3])>,
@@ -199,7 +287,7 @@ fn select_pimc_pass_candidates(
     push_unique(&mut chosen, all_scored[0]);
 
     // Include structurally diverse best triples within DIVERSE_WINDOW:
-    // best Club-void, best Diamond-void, and best keep-Q♠ triple.
+    // best Club-void, Diamond-void, Spade-void, Heart-shed, Keep-Q♠, and Pass-Q♠.
     if orig_counts[0] > 0
         && orig_counts[0] <= 3
         && let Some(&item) = all_scored.iter().find(|(s, t, _)| {
@@ -220,6 +308,38 @@ fn select_pimc_pass_candidates(
         push_unique(&mut chosen, item);
     }
 
+    if orig_counts[3] > 0
+        && orig_counts[3] <= 3
+        && let Some(&item) = all_scored.iter().find(|(s, t, _)| {
+            best_score - *s <= DIVERSE_WINDOW
+                && t.iter().filter(|c| c.suit == Suit::Spades).count() == orig_counts[3]
+        })
+    {
+        push_unique(&mut chosen, item);
+    }
+
+    if orig_counts[2] > 0 {
+        let heart_shed = all_scored
+            .iter()
+            .find(|(s, t, _)| {
+                best_score - *s <= DIVERSE_WINDOW
+                    && t.iter()
+                        .filter(|c| c.suit == Suit::Hearts && c.rank >= Rank::Seven)
+                        .count()
+                        >= 2
+            })
+            .or_else(|| {
+                let min_hearts = orig_counts[2].min(2);
+                all_scored.iter().find(|(s, t, _)| {
+                    best_score - *s <= DIVERSE_WINDOW
+                        && t.iter().filter(|c| c.suit == Suit::Hearts).count() >= min_hearts
+                })
+            });
+        if let Some(&item) = heart_shed {
+            push_unique(&mut chosen, item);
+        }
+    }
+
     if hand_has_qs {
         if let Some(&item) = all_scored.iter().find(|(s, t, _)| {
             best_score - *s <= DIVERSE_WINDOW && !t.iter().any(|c| c.is_queen_of_spades())
@@ -233,12 +353,22 @@ fn select_pimc_pass_candidates(
         }
     }
 
+    // Inject cross-mode Moon / Safe arbitration candidates (e.g. top-2 score_moon_pass triples
+    // when moon_eval.winners >= 6, or top-2 safe triples when style == AggressiveMoon).
+    for &item in extra_candidates {
+        push_unique(&mut chosen, item);
+    }
+
     // Fill remaining slots up to MAX_CANDIDATES with top overall triples within STRICT_WINDOW.
     for &item in all_scored {
         if chosen.len() >= MAX_CANDIDATES || best_score - item.0 > STRICT_WINDOW {
             break;
         }
         push_unique(&mut chosen, item);
+    }
+
+    if chosen.len() < 2 {
+        return Vec::new();
     }
 
     chosen.sort_by(|a, b| {
@@ -402,7 +532,11 @@ fn score_pass_triple(
                             _ => 1_500,
                         };
                         if passed_qs && effective_spade_guards <= 2 {
-                            score -= 6_000;
+                            score -= if eval.direction == PassingDirection::Right {
+                                2_500
+                            } else {
+                                6_000
+                            };
                         }
                         if eval.direction == PassingDirection::Left && effective_spade_guards <= 2 {
                             score -= 2_000;
@@ -429,7 +563,11 @@ fn score_pass_triple(
                             _ => 1_200,
                         };
                         if passed_qs && effective_spade_guards <= 2 {
-                            score -= 6_000;
+                            score -= if eval.direction == PassingDirection::Right {
+                                2_500
+                            } else {
+                                6_000
+                            };
                         }
                         if eval.direction == PassingDirection::Left && effective_spade_guards <= 2 {
                             score -= 2_000;
@@ -1386,10 +1524,10 @@ mod tests {
             Card::new(Rank::Ace, Suit::Diamonds),
             Card::new(Rank::King, Suit::Clubs),
         ];
-        // Clear winner (gap 5_000 > 3_500): must return empty (skip PIMC, never force *idx < 2).
-        let clear = vec![(10_000, c1, sort_t(c1)), (5_000, c2, sort_t(c2))];
+        // Clear winner (gap 5_500 > DIVERSE_WINDOW 5_000): must return empty (skip PIMC).
+        let clear = vec![(10_000, c1, sort_t(c1)), (4_500, c2, sort_t(c2))];
         assert!(
-            select_pimc_pass_candidates(&clear, 10_000, [3, 3, 4, 3], true).is_empty(),
+            select_pimc_pass_candidates(&clear, 10_000, [3, 3, 4, 3], true, &[]).is_empty(),
             "clear PassPlanner winner must skip PIMC"
         );
 
@@ -1468,8 +1606,12 @@ mod tests {
             (6_400, club_void, sort_t(club_void)),
             (6_200, diam_void, sort_t(diam_void)),
         ];
-        let pool = select_pimc_pass_candidates(&close, 10_000, [3, 3, 4, 3], true);
-        assert_eq!(pool.len(), 6, "candidate pool capped at 6");
+        let pool = select_pimc_pass_candidates(&close, 10_000, [3, 3, 4, 3], true, &[]);
+        assert_eq!(
+            pool.len(),
+            9,
+            "widened 12-candidate pool retains all 9 qualifying triples"
+        );
         assert_eq!(
             pool[0],
             (c1, 10_000),
@@ -1534,11 +1676,63 @@ mod tests {
             (8_500, keep6, sort_t(keep6)),
             (6_800, pass_qs, sort_t(pass_qs)),
         ];
-        let sym_pool = select_pimc_pass_candidates(&keep_heavy, 10_000, [4, 4, 4, 1], true);
-        assert_eq!(sym_pool.len(), 6);
+        let sym_pool = select_pimc_pass_candidates(&keep_heavy, 10_000, [4, 4, 4, 1], true, &[]);
+        assert_eq!(sym_pool.len(), 7);
         assert!(
             sym_pool.iter().any(|&(t, s)| t == pass_qs && s == 6_800),
             "must inject best pass-Q♠ triple within DIVERSE_WINDOW even when 6 keep-Q♠ triples outscore it"
         );
+
+        // L1: gap 4_200 (> STRICT_WINDOW 3_500, <= DIVERSE_WINDOW 5_000) with a Spade-void triple
+        // must NOT early-exit before diversity injection!
+        let spade_void = [
+            Card::new(Rank::Ace, Suit::Spades),
+            Card::new(Rank::King, Suit::Spades),
+            Card::new(Rank::Five, Suit::Spades),
+        ];
+        let l1_scored = vec![
+            (10_000, c1, sort_t(c1)),
+            (5_800, spade_void, sort_t(spade_void)),
+        ];
+        let l1_pool = select_pimc_pass_candidates(&l1_scored, 10_000, [4, 3, 3, 3], false, &[]);
+        assert_eq!(
+            l1_pool.len(),
+            2,
+            "Spade-void inside DIVERSE_WINDOW=5_000 must not be dropped by STRICT_WINDOW early-exit"
+        );
+        assert!(
+            l1_pool.iter().any(|&(t, s)| t == spade_void && s == 5_800),
+            "Spade-void triple must be injected"
+        );
+
+        // Pool cap = 12 when > 12 close triples exist.
+        let mut many = Vec::new();
+        for (idx, r) in [
+            Rank::Two,
+            Rank::Three,
+            Rank::Four,
+            Rank::Five,
+            Rank::Six,
+            Rank::Seven,
+            Rank::Eight,
+            Rank::Nine,
+            Rank::Ten,
+            Rank::Jack,
+            Rank::Queen,
+            Rank::King,
+            Rank::Ace,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = [
+                Card::new(r, Suit::Clubs),
+                Card::new(Rank::Ace, Suit::Diamonds),
+                Card::new(Rank::King, Suit::Diamonds),
+            ];
+            many.push((10_000 - (idx as i32) * 100, t, sort_t(t)));
+        }
+        let capped = select_pimc_pass_candidates(&many, 10_000, [4, 4, 3, 2], false, &[]);
+        assert_eq!(capped.len(), 12, "candidate pool must cap at 12");
     }
 }

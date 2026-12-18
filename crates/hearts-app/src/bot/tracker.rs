@@ -4,6 +4,7 @@ use hearts_core::model::player::PlayerPosition;
 use hearts_core::model::rank::Rank;
 use hearts_core::model::round::RoundState;
 use hearts_core::model::suit::Suit;
+use hearts_core::model::trick::Trick;
 use parking_lot::RwLock;
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -484,6 +485,10 @@ pub struct UnseenTracker {
     voids: [[bool; 4]; 4],
     // Public soft Bayesian card likelihood weights per (seat, suit, rank)
     soft_weights: [[[f32; RANK_COUNT]; SUIT_COUNT]; 4],
+    // Cumulative Rule-2 slough discount applied to Q♠ and J♥..=A♥ per seat (so Dynamic Rule 6
+    // can undo ONLY Rule-2 suppression without wiping Rule 1/3/4/5/8 or private pass signals).
+    rule2_qs_factor: [f32; 4],
+    rule2_high_heart_factor: [f32; 4],
     // Moon attempt state per seat (strictly public opponent inference)
     moon: [MoonState; 4],
     // Penalty points taken per seat this round (public information)
@@ -516,6 +521,8 @@ impl Clone for UnseenTracker {
             unseen: self.unseen.clone(),
             voids: self.voids,
             soft_weights: self.soft_weights,
+            rule2_qs_factor: self.rule2_qs_factor,
+            rule2_high_heart_factor: self.rule2_high_heart_factor,
             moon: self.moon,
             penalties_taken: self.penalties_taken,
             non_qs_penalties_taken: self.non_qs_penalties_taken,
@@ -553,6 +560,8 @@ impl UnseenTracker {
             unseen: full_deck_cards().collect(),
             voids: [[false; 4]; 4],
             soft_weights: [[[1.0; RANK_COUNT]; SUIT_COUNT]; 4],
+            rule2_qs_factor: [1.0; 4],
+            rule2_high_heart_factor: [1.0; 4],
             moon: [MoonState::Inactive; 4],
             penalties_taken: [0; 4],
             non_qs_penalties_taken: [0; 4],
@@ -616,9 +625,18 @@ impl UnseenTracker {
     }
 
     pub fn reset_for_round(&mut self, round: &RoundState) {
+        self.reset_for_round_with_hook(round, |_, _, _| {});
+    }
+
+    pub fn reset_for_round_with_hook<F>(&mut self, round: &RoundState, mut on_trick: F)
+    where
+        F: FnMut(&mut Self, &Trick, PlayerPosition),
+    {
         self.unseen = full_deck_cards().collect();
         self.voids = [[false; 4]; 4];
         self.soft_weights = [[[1.0; RANK_COUNT]; SUIT_COUNT]; 4];
+        self.rule2_qs_factor = [1.0; 4];
+        self.rule2_high_heart_factor = [1.0; 4];
         self.moon = [MoonState::Inactive; 4];
         self.penalties_taken = [0; 4];
         self.non_qs_penalties_taken = [0; 4];
@@ -679,6 +697,7 @@ impl UnseenTracker {
                     hearts_broken_after,
                     hearts_broken_so_far,
                 );
+                on_trick(self, trick, winner);
             }
             hearts_broken_so_far = hearts_broken_after;
         }
@@ -777,7 +796,8 @@ impl UnseenTracker {
         let idx = seat.index();
         taker_count == 1
             && sole_taker == Some(idx)
-            && (self.non_qs_penalties_taken[idx] >= 5 || self.penalty_tricks_won[idx] >= 2)
+            && (self.non_qs_penalties_taken[idx] >= 5
+                || (self.penalties_taken[idx] >= 4 && self.penalty_tricks_won[idx] >= 2))
     }
 
     /// Soft Bayesian likelihood weight for `seat` holding `card`, from `observer`'s perspective.
@@ -790,6 +810,29 @@ impl UnseenTracker {
         let (s_idx, r_idx) = card_indices(card);
         let mut w = self.soft_weights[seat.index()][s_idx][r_idx];
 
+        // Dynamic Rule 6: while `seat` is the sole penalty taker with sustained moon pressure
+        // (>= 5 non-Q♠ penalty points OR (>= 4 penalties && >= 2 penalty tricks won)), undo ONLY
+        // prior Rule-2 slough suppression on Q♠ / J♥..=A♥ and multiply A/K/Q by 1.5x. Preserves
+        // Rule 1, Rule 3, Rule 4/5, Rule 8, and private pass-receipt signals (applied below),
+        // never fires on a 1-trick accidental Q♠ victim or 2-pt false positive, and clears
+        // automatically the instant another seat takes even 1 point.
+        if matches!(card.rank, Rank::Queen | Rank::King | Rank::Ace)
+            && self.is_dynamic_moon_shooter(seat)
+        {
+            if card.is_queen_of_spades() {
+                let f = self.rule2_qs_factor[seat.index()];
+                if f < 1.0 {
+                    w = (w / f).min(1.0);
+                }
+            } else if card.suit == Suit::Hearts && card.rank >= Rank::Jack {
+                let f = self.rule2_high_heart_factor[seat.index()];
+                if f < 1.0 {
+                    w = (w / f).min(1.0);
+                }
+            }
+            w *= 1.5;
+        }
+
         if self.received_pass_recorded[observer.index()][seat.index()] {
             let k = self.received_pass_suit_counts[observer.index()][seat.index()][s_idx];
             if k > 0 {
@@ -800,17 +843,6 @@ impl UnseenTracker {
             {
                 w *= 0.65;
             }
-        }
-
-        // Dynamic Rule 6: while `seat` is the sole penalty taker with sustained moon pressure
-        // (>= 5 non-Q♠ penalty points OR >= 2 penalty tricks won), boost their A/K/Q (including Q♠)
-        // in non-void suits to `(w.max(1.0) * 1.5).min(4.0)`. Overrides prior Rule 2 low-loser
-        // suppression, never fires on a 1-trick accidental Q♠ victim, and clears automatically
-        // the instant another seat takes even 1 point.
-        if matches!(card.rank, Rank::Queen | Rank::King | Rank::Ace)
-            && self.is_dynamic_moon_shooter(seat)
-        {
-            return (w.max(1.0) * 1.5).min(4.0);
         }
 
         w.clamp(0.01, 4.0)
@@ -991,7 +1023,11 @@ impl UnseenTracker {
                                 (0.12, 0.40)
                             };
                         dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, qs_factor);
+                        self.rule2_qs_factor[idx] =
+                            (self.rule2_qs_factor[idx] * qs_factor).max(1e-4);
                         if card != ace_spades && card != king_spades {
+                            self.rule2_high_heart_factor[idx] =
+                                (self.rule2_high_heart_factor[idx] * heart_factor).max(1e-4);
                             for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
                                 dirty_beliefs[idx] |= self.scale_soft_weight_raw(
                                     seat,
@@ -1030,14 +1066,18 @@ impl UnseenTracker {
                 }
             }
 
-            // 4 & 5. Following-suit Bayesian inference (outside Trick 1 and moon defense):
-            // - Rule 4 (2nd/3rd seat): overtaking `prev_win` on a clean trick OR on a Heart-led
-            //   trick strongly implies the player lacked a lower ducking card (`< prev_win`) in
-            //   `lead_suit`. Skip early minor-suit honor sheds (Q/K/A on round 1 with >= 7 unseen).
+            // 4, 5 & 8. Following-suit Bayesian inference (outside Trick 1 and moon defense):
+            // - Rule 4 (2nd/3rd seat clean or Heart-led overtake, plus 4th-seat forced dirty-trick
+            //   overtake): overtaking `prev_win` strongly implies the player lacked a lower ducking
+            //   card (`< prev_win`) in `lead_suit` -> downweight `< prev_win` by 0.35.
+            //   Skip early minor-suit honor sheds (Q/K/A on round 1 with >= 7 unseen).
             // - Rule 5 (2nd/3rd/4th seat): following suit with `card.rank < prev_win` on a trick
             //   that already carries penalties (including Heart leads) while not mooning implies
             //   the player ducked with their highest card below `prev_win` -> downweight unseen
             //   cards in `lead_suit` strictly between `card.rank` and `prev_win` by 0.25.
+            // - Rule 8 (missed Q♠ drop under K♠/A♠): following `< Q♠` under `prev_win >= K♠`
+            //   while Q♠ was still unseen strongly implies the player does NOT hold Q♠ (`0.08`)
+            //   and lacked intermediate spades strictly between `card.rank` and `Q♠` (`0.35`).
             if !is_first_trick && !moon_defense_active {
                 let unseen_in_lead = self.unseen.iter().filter(|c| c.suit == lead_suit).count();
                 let mut prev_win = lead_card.rank.value();
@@ -1053,12 +1093,24 @@ impl UnseenTracker {
                             && matches!(lead_suit, Suit::Clubs | Suit::Diamonds)
                             && unseen_in_lead >= 7;
                         let seat_inactive = self.moon[seat.index()] == MoonState::Inactive;
-                        if play_idx <= 2
+                        let qs_played_before_seat = plays[..play_idx].iter().any(|&(_, c)| c == qs);
+                        let qs_unseen_before_seat = !qs_played_before_seat
+                            && (self.is_unseen(qs)
+                                || plays[play_idx + 1..].iter().any(|&(_, c)| c == qs));
+                        let rule8_missed_qs = lead_suit == Suit::Spades
+                            && prev_win >= Rank::King.value()
+                            && card.rank < Rank::Queen
+                            && seat_inactive
+                            && qs_unseen_before_seat;
+                        let rule4_mid_overtake = play_idx <= 2
                             && card_rank > prev_win
                             && !early_minor_honor_shed
                             && seat_inactive
-                            && (clean_so_far || lead_suit == Suit::Hearts)
-                        {
+                            && (clean_so_far || lead_suit == Suit::Hearts);
+                        let rule4_fourth_dirty_overtake =
+                            play_idx == 3 && dirty_before && card_rank > prev_win && seat_inactive;
+
+                        if rule4_mid_overtake || rule4_fourth_dirty_overtake {
                             let idx = seat.index();
                             for rank in Rank::ORDERED {
                                 if rank.value() < prev_win {
@@ -1075,6 +1127,9 @@ impl UnseenTracker {
                             for rank in Rank::ORDERED {
                                 let rv = rank.value();
                                 if rv > card_rank && rv < prev_win {
+                                    if rule8_missed_qs && rank == Rank::Queen {
+                                        continue;
+                                    }
                                     dirty_beliefs[idx] |= self.scale_soft_weight_raw(
                                         seat,
                                         Card::new(rank, lead_suit),
@@ -1084,6 +1139,25 @@ impl UnseenTracker {
                                 }
                             }
                         }
+
+                        if rule8_missed_qs {
+                            let idx = seat.index();
+                            dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, 0.08);
+                            any_soft_update = true;
+                            if !dirty_before {
+                                for rank in Rank::ORDERED {
+                                    let rv = rank.value();
+                                    if rv > card_rank && rank < Rank::Queen {
+                                        dirty_beliefs[idx] |= self.scale_soft_weight_raw(
+                                            seat,
+                                            Card::new(rank, Suit::Spades),
+                                            0.35,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         if card_rank > prev_win {
                             prev_win = card_rank;
                         }
@@ -1526,8 +1600,10 @@ impl UnseenTracker {
                         }
                     };
 
-                // Incremental Rule 1: low-spade flush in current trick.
-                if lead_suit == Suit::Spades
+                // Incremental Rule 1: low-spade flush in current trick
+                // (skipped for dynamic moon shooters to avoid contradicting Rule 6 mid-trick).
+                if !self.is_dynamic_moon_shooter(lead_seat)
+                    && lead_suit == Suit::Spades
                     && lead_card.rank <= Rank::Jack
                     && (self.is_unseen(qs) || cur_plays[1..].iter().any(|p| p.card == qs))
                 {
@@ -1542,7 +1618,10 @@ impl UnseenTracker {
                 // Incremental Rule 2: non-penalty slough in current trick.
                 if !is_first_trick && !moon_defense_active {
                     for play in cur_plays.iter().skip(1) {
-                        if play.card.suit != lead_suit && play.card.penalty_value() == 0 {
+                        if play.card.suit != lead_suit
+                            && play.card.penalty_value() == 0
+                            && !self.is_dynamic_moon_shooter(play.position)
+                        {
                             let slot = seat_to_opp_slot[play.position.index()];
                             if slot < 3 {
                                 let (qs_factor, heart_factor) = if play.card.rank <= Rank::Six
@@ -1564,6 +1643,50 @@ impl UnseenTracker {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Incremental Rule 8: missed Q♠ drop under K♠/A♠ in current trick.
+                if !is_first_trick && !moon_defense_active && lead_suit == Suit::Spades {
+                    let mut prev_win = lead_card.rank.value();
+                    let mut qs_played_so_far = lead_card == qs;
+                    for (play_idx, play) in cur_plays.iter().enumerate().skip(1) {
+                        if play.card.suit == Suit::Spades {
+                            let seat = play.position;
+                            let seat_inactive = self.moon[seat.index()] == MoonState::Inactive
+                                && !self.is_dynamic_moon_shooter(seat);
+                            let qs_unseen_before_seat = !qs_played_so_far
+                                && (self.is_unseen(qs)
+                                    || cur_plays[play_idx + 1..].iter().any(|p| p.card == qs));
+                            if prev_win >= Rank::King.value()
+                                && play.card.rank < Rank::Queen
+                                && seat_inactive
+                                && qs_unseen_before_seat
+                            {
+                                let slot = seat_to_opp_slot[seat.index()];
+                                if slot < 3 {
+                                    scale_slot_card(&mut weights, slot as usize, qs, 0.08);
+                                    let card_rank = play.card.rank.value();
+                                    for rank in Rank::ORDERED {
+                                        let rv = rank.value();
+                                        if rv > card_rank && rank < Rank::Queen {
+                                            scale_slot_card(
+                                                &mut weights,
+                                                slot as usize,
+                                                Card::new(rank, Suit::Spades),
+                                                0.35,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if play.card.rank.value() > prev_win {
+                                prev_win = play.card.rank.value();
+                            }
+                        }
+                        if play.card == qs {
+                            qs_played_so_far = true;
                         }
                     }
                 }
@@ -3022,6 +3145,120 @@ mod tests {
         assert!(
             hands[PlayerPosition::East.index()].contains(&ad),
             "East must retain high-posterior A♦"
+        );
+    }
+
+    #[test]
+    fn world_sampler_r6_incremental_rule8_and_skips_rule1_for_dynamic_moon_shooter() {
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::passing::PassingDirection;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::trick::Trick;
+
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        let js = Card::new(Rank::Jack, Suit::Spades);
+        let two_s = Card::new(Rank::Two, Suit::Spades);
+
+        // Part A: Incremental Rule 8 — North leads K♠, East follows 4♠ while Q♠ is unseen ->
+        // WorldSampler for South immediately slashes East's Q♠ to ~0.08 and 5♠..=J♠ to ~0.35.
+        let mut prev = Trick::new(PlayerPosition::North);
+        prev.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+
+        let mut cur = Trick::new(PlayerPosition::North);
+        cur.play(PlayerPosition::North, Card::new(Rank::King, Suit::Spades))
+            .unwrap();
+        cur.play(PlayerPosition::East, Card::new(Rank::Four, Suit::Spades))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Six, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Clubs)]),
+            Hand::with_cards(vec![
+                Card::new(Rank::Ace, Suit::Spades),
+                Card::new(Rank::Nine, Suit::Clubs),
+            ]),
+            Hand::with_cards(vec![qs, js]),
+        ];
+        let round = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur,
+            vec![prev],
+            false,
+        );
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let sampler = tracker.world_sampler(PlayerPosition::South, &round);
+        let w_east_qs = sampler.precomputed_weight(PlayerPosition::East, qs);
+        let w_east_js = sampler.precomputed_weight(PlayerPosition::East, js);
+        let w_east_2s = sampler.precomputed_weight(PlayerPosition::East, two_s);
+        assert!(
+            (w_east_qs - 0.08).abs() < 1e-4,
+            "incremental Rule 8 must slash East Q♠ to 0.08, got {w_east_qs}"
+        );
+        assert!(
+            (w_east_js - 0.35).abs() < 1e-4,
+            "incremental Rule 8 must slash intermediate J♠ to 0.35, got {w_east_js}"
+        );
+        assert!(
+            (w_east_2s - 1.0).abs() < 1e-4,
+            "spades below played 4♠ must stay 1.0, got {w_east_2s}"
+        );
+
+        // Part B: Dynamic moon shooter leading a low spade must NOT trigger incremental Rule 1!
+        let mut h1 = Trick::new(PlayerPosition::North);
+        h1.play(PlayerPosition::North, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        h1.play(PlayerPosition::East, Card::new(Rank::Two, Suit::Hearts))
+            .unwrap();
+        h1.play(PlayerPosition::South, Card::new(Rank::Three, Suit::Hearts))
+            .unwrap();
+        h1.play(PlayerPosition::West, Card::new(Rank::Four, Suit::Hearts))
+            .unwrap();
+        let mut h2 = Trick::new(PlayerPosition::North);
+        h2.play(PlayerPosition::North, Card::new(Rank::King, Suit::Hearts))
+            .unwrap();
+        h2.play(PlayerPosition::East, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+        h2.play(PlayerPosition::South, Card::new(Rank::Six, Suit::Clubs))
+            .unwrap();
+        h2.play(PlayerPosition::West, Card::new(Rank::Seven, Suit::Clubs))
+            .unwrap();
+        let mut cur_moon = Trick::new(PlayerPosition::North);
+        cur_moon
+            .play(PlayerPosition::North, Card::new(Rank::Ten, Suit::Spades))
+            .unwrap();
+        let hands_moon = [
+            Hand::with_cards(vec![qs]),
+            Hand::with_cards(vec![Card::new(Rank::Eight, Suit::Spades)]),
+            Hand::with_cards(vec![Card::new(Rank::Nine, Suit::Spades)]),
+            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Spades)]),
+        ];
+        let round_moon = RoundState::from_hands_with_state(
+            hands_moon,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur_moon,
+            vec![h1, h2],
+            true,
+        );
+        let mut tracker_moon = UnseenTracker::new();
+        tracker_moon.reset_for_round(&round_moon);
+        let sampler_moon = tracker_moon.world_sampler(PlayerPosition::South, &round_moon);
+        let w_north_qs = sampler_moon.precomputed_weight(PlayerPosition::North, qs);
+        assert!(
+            (w_north_qs - 1.5).abs() < 1e-4,
+            "incremental Rule 1 must be skipped for dynamic moon shooter North (expected 1.5, got {w_north_qs})"
         );
     }
 }

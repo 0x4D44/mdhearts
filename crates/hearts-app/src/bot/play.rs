@@ -242,6 +242,9 @@ impl PublicTrickInfo {
         // poison cards, never exit cards).
         let mut my_low_card_count = 0usize;
         for &card in hand.iter() {
+            if card.is_queen_of_spades() {
+                continue;
+            }
             let mask = unseen_mask_by_suit[suit_index(card.suit)];
             let low_mask = (1u16 << card.rank.value()).saturating_sub(1);
             let high_mask = !((1u16 << (card.rank.value() + 1)) - 1);
@@ -452,6 +455,12 @@ fn is_kingmaker_bust(
         return false;
     }
     let round_penalties = ctx.round.penalty_totals();
+    let any_already_busted = PlayerPosition::LOOP
+        .iter()
+        .any(|&s| ctx.scores.score(s) + round_penalties[s.index()] as u32 >= 100);
+    if any_already_busted {
+        return false;
+    }
     let winner_before =
         ctx.scores.score(winner) + round_penalties[winner.index()] as u32 + table_penalties as u32;
     let winner_after = winner_before + points as u32;
@@ -500,6 +509,33 @@ fn qs_behind_risk_pct(ctx: &BotContext<'_>, info: &PublicTrickInfo, non_void_aft
             None
         }
     });
+    // Current-trick Rule 8: an inactive opponent who already followed `< Q♠` under `K♠`/`A♠`
+    // on this trick while `Q♠` was still unseen is very unlikely to hold `Q♠`.
+    let mut missed_qs_drop = [false; 4];
+    if info.moon_threat.is_none()
+        && let Some(first) = cur_plays.first()
+        && first.card.suit == Suit::Spades
+    {
+        let mut prev_win = first.card.rank.value();
+        let mut qs_seen = first.card == qs;
+        for p in cur_plays.iter().skip(1) {
+            if p.card.suit == Suit::Spades {
+                if !qs_seen
+                    && prev_win >= Rank::King.value()
+                    && p.card.rank < Rank::Queen
+                    && ctx.tracker.moon_state(p.position) == super::MoonState::Inactive
+                {
+                    missed_qs_drop[p.position.index()] = true;
+                }
+                if p.card.rank.value() > prev_win {
+                    prev_win = p.card.rank.value();
+                }
+            }
+            if p.card == qs {
+                qs_seen = true;
+            }
+        }
+    }
     let mut w_behind = 0.0f32;
     let mut w_total = 0.0f32;
     for seat in PlayerPosition::LOOP {
@@ -509,6 +545,9 @@ fn qs_behind_risk_pct(ctx: &BotContext<'_>, info: &PublicTrickInfo, non_void_aft
         let mut w = ctx.tracker.card_weight(ctx.seat, seat, qs);
         if flush_leader == Some(seat) && w > 0.0 {
             w = (w * 0.15).max(0.01);
+        }
+        if missed_qs_drop[seat.index()] && w > 0.0 {
+            w = (w * 0.08).max(0.01);
         }
         w_total += w;
         if info.is_seat_after_us(seat) {
@@ -555,26 +594,10 @@ fn feed_value(
     let winner_after = winner_before + points as u32;
     let my_projected = my_score + round_penalties[ctx.seat.index()] as u32;
 
-    if winner_before < 100 && winner_after >= 100 {
-        let best_other_projected = PlayerPosition::LOOP
-            .iter()
-            .copied()
-            .filter(|&s| s != ctx.seat)
-            .map(|s| {
-                ctx.scores.score(s)
-                    + round_penalties[s.index()] as u32
-                    + if s == winner {
-                        already_on_table as u32 + points as u32
-                    } else {
-                        0
-                    }
-            })
-            .min()
-            .unwrap_or(u32::MAX);
-        if my_projected > best_other_projected {
-            // Kingmaker avoidance: don't bust `winner` >= 100 when someone else beats us!
-            return -(22_000 + points * 1_500);
-        }
+    if is_kingmaker_bust(winner, points, ctx, already_on_table) {
+        // Kingmaker avoidance: don't bust `winner` >= 100 when someone else beats us
+        // (skipped automatically when any seat is already >= 100).
+        return -(22_000 + points * 1_500);
     }
 
     let mut val = points * w.base_shed_perpen.max(800);
@@ -745,6 +768,12 @@ fn score_slough(
         if info.moon_threat.is_none() && is_kingmaker_bust(pw, card_pen, ctx, info.table_penalties)
         {
             score -= 22_000 + card_pen * 1_500;
+        } else if info.moon_threat.is_some() {
+            // Guaranteed fellow-defender moon-kill: every remaining non-void seat is a fellow
+            // defender, so never dilute by `prov_certainty_pct`, and enforce a +20,000 floor so
+            // any moon-breaking penalty slough ALWAYS beats dumping bare A♠/K♠ (+18,600) or K♣!
+            let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
+            score += fv.max(20_000);
         } else {
             let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
             score += (fv * prov_certainty_pct) / 100;
@@ -768,23 +797,11 @@ fn score_slough(
         } else {
             score += 22_000;
         }
-    } else if card.suit == Suit::Spades
-        && info.qs_unseen_outside_hand
-        && matches!(card.rank, Rank::Ace | Rank::King)
-    {
-        // Scale A♠/K♠ slough urgency sharply by how many low spade guards we hold.
-        let guard_base = match info.my_spade_guards {
-            0 | 1 => 16_000,
-            2 => 13_000,
-            3 => 6_500,
-            _ => 3_000,
-        };
-        let ace_tiebreak = if card.rank == Rank::Ace { 600 } else { 0 };
-        score += guard_base + ace_tiebreak;
     } else if card.suit == Suit::Hearts {
         if feeding_moon_shooter {
-            // Flat non-scaled refusal: NEVER feed Hearts (even K♥..9♥) to a moon shooter!
-            score -= 16_000;
+            // Flat non-scaled refusal: NEVER feed Hearts to a moon shooter!
+            // If forced to slough a heart, shed lowest heart first to preserve high stoppers.
+            score -= 16_000 + rank_val * 100;
         } else {
             // Dump high hearts first, while keeping low ducking hearts (2♥..=5♥) strictly below
             // dangerous minor Aces/Kings (3_900..4_800) regardless of my_max_heart_rank
@@ -813,14 +830,41 @@ fn score_slough(
             } else if higher_h == 1 && lower_h >= 2 {
                 score += 700;
             }
-            if lower_h == 0 && higher_h > 0 && card.rank <= Rank::Nine {
-                // Guaranteed live ducking heart: preserve it over risky mid/high cards.
-                score -= 900;
-            }
-            if card.rank <= Rank::Five && info.my_max_heart_rank >= Rank::Ten.value() {
-                score -= 1_200;
+            if info.moon_threat.is_none() {
+                if lower_h == 0 && higher_h > 0 && card.rank <= Rank::Nine {
+                    // Guaranteed live ducking heart: preserve it over risky mid/high cards.
+                    score -= 900;
+                }
+                if card.rank <= Rank::Five && info.my_max_heart_rank >= Rank::Ten.value() {
+                    score -= 1_200;
+                }
             }
         }
+    } else if feeding_moon_shooter {
+        // Under feeding_moon_shooter, invert non-penalty sloughing: shed low non-winners,
+        // protect live masters and A/K stoppers (including A♠/K♠!), and suppress exit-card
+        // penalties on low garbage cards.
+        score -= rank_val * 250;
+        let higher_s = info.higher_unseen(card.suit, card.rank.value());
+        if higher_s == 0 {
+            score -= 5_000;
+        }
+        if matches!(card.rank, Rank::Ace | Rank::King) {
+            score -= 3_500;
+        }
+    } else if card.suit == Suit::Spades
+        && info.qs_unseen_outside_hand
+        && matches!(card.rank, Rank::Ace | Rank::King)
+    {
+        // Scale A♠/K♠ slough urgency sharply by how many low spade guards we hold.
+        let guard_base = match info.my_spade_guards {
+            0 | 1 => 16_000,
+            2 => 13_000,
+            3 => 6_500,
+            _ => 3_000,
+        };
+        let ace_tiebreak = if card.rank == Rank::Ace { 600 } else { 0 };
+        score += guard_base + ace_tiebreak;
     } else {
         // Dangerous minor honors (and spades after Q♠ is gone): A > K > Q > J > 10 > low,
         // blended with live rank (higher_unseen / lower_unseen) so live masters like 9♦
@@ -863,7 +907,8 @@ fn score_slough(
     // 4. Void creation bonus (tapered in endgame so we don't discard our last exit card),
     //    and protect our last singleton low exit card (`cards_left <= 6`, `my_low_card_count == 1`).
     if suit_count == 1 && card.suit != Suit::Hearts {
-        if info.cards_left <= 6
+        if !feeding_moon_shooter
+            && info.cards_left <= 6
             && info.my_low_card_count == 1
             && !card.is_queen_of_spades()
             && info.lower_unseen(card.suit, card.rank.value()) == 0
@@ -1133,10 +1178,20 @@ fn score_follow(
     }
 
     if let Some(shooter) = info.moon_threat {
-        let mut win_val = capture_value(expected_total_pen, ctx, style, info);
+        let shooter_in_trick = info.prov_winner == Some(shooter)
+            || (info.is_seat_after_us(shooter) && !ctx.tracker.is_void(shooter, lead));
+        let real_pen = immediate_penalties
+            + if lead == Suit::Hearts {
+                non_void_after as i32
+            } else {
+                0
+            };
+        let mut win_val = if shooter_in_trick {
+            capture_value(real_pen, ctx, style, info)
+        } else {
+            -(real_pen * 600)
+        };
         if qs_behind_pct > 0 {
-            let shooter_in_trick =
-                info.prov_winner == Some(shooter) || info.is_seat_after_us(shooter);
             let qs_pen = immediate_penalties + 13;
             let qs_val = if shooter_in_trick {
                 capture_value(qs_pen, ctx, style, info)
@@ -1144,6 +1199,47 @@ fn score_follow(
                 -(qs_pen * 600)
             };
             win_val = ((100 - qs_behind_pct) * win_val + qs_behind_pct * qs_val) / 100;
+        }
+        // Price non-Spade void/scarcity Q♠ slough risk separately from real heart capture so
+        // speculative minor-suit void Q♠ risk never leaks into `+17,500` heart-capture reward.
+        if !ctx.round.is_first_trick() && lead != Suit::Spades {
+            let mut qs_void_pct = 0i32;
+            if void_after > 0 {
+                let qs_void_behind = info
+                    .qs_known_holder
+                    .is_some_and(|h| info.is_seat_after_us(h) && ctx.tracker.is_void(h, lead));
+                if qs_void_behind {
+                    qs_void_pct = 100;
+                } else if info.qs_unseen_outside_hand && info.qs_known_holder.is_none() {
+                    qs_void_pct = ((void_after as i32) * 35).min(85);
+                }
+            }
+            if qs_void_pct < 100 && unseen_suit <= 4 && non_void_after > 0 {
+                let qs_could_be_behind = info.qs_unseen_outside_hand
+                    && info
+                        .qs_known_holder
+                        .is_none_or(|h| info.is_seat_after_us(h) && !ctx.tracker.is_void(h, lead));
+                if qs_could_be_behind {
+                    let scarcity = (5 - unseen_suit as i32).max(1);
+                    let scarcity_pct = (scarcity * (non_void_after as i32) * 8).min(50);
+                    qs_void_pct = (qs_void_pct + scarcity_pct).min(100);
+                }
+            }
+            if qs_void_pct > 0 {
+                let qs_pen = immediate_penalties + 13;
+                let qs_val = if shooter_in_trick {
+                    capture_value(qs_pen, ctx, style, info)
+                } else {
+                    -(qs_pen * 600)
+                };
+                win_val = ((100 - qs_void_pct) * win_val + qs_void_pct * qs_val) / 100;
+            } else if !shooter_in_trick
+                && lead != Suit::Hearts
+                && void_after > 0
+                && info.unseen_hearts_outside_hand > 0
+            {
+                win_val -= (void_after as i32) * 600;
+            }
         }
         if info.prov_winner == Some(shooter) && immediate_penalties == 0 {
             // Overtaking the shooter's clean side-suit lead strips their lead and denies tempo!
@@ -1159,8 +1255,8 @@ fn score_follow(
                 2_500
             }
         } else if info.is_seat_after_us(shooter) && !ctx.tracker.is_void(shooter, lead) {
-            if expected_total_pen > 0 {
-                -(expected_total_pen * 2_500)
+            if real_pen > 0 {
+                -(real_pen * 2_500)
             } else {
                 -1_500
             }
@@ -1427,7 +1523,12 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
         if style == BotStyle::Cautious && ctx.round.hearts_broken() && ctx.cards_played() < 16 {
             score -= weights().early_hearts_lead_caution;
         }
-        if style == BotStyle::HuntLeader && higher_unseen >= 1 && p_win <= 45 {
+        if style == BotStyle::Cautious && higher_unseen > 0 && non_void_opps > 0 {
+            // Price p_win-scaled heart self-capture risk so risky mid-high hearts (e.g. 9♥ at
+            // p_win = 46%) don't outscore clean side-suit leads like 10♦.
+            score -= p_win * 45;
+        }
+        if style == BotStyle::HuntLeader && higher_unseen >= 1 && p_win <= 25 {
             // Safe duckable heart lead in HuntLeader puts points in play without self-capture!
             score += weights().hunt_leader_lead_base;
         }
