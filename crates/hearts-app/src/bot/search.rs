@@ -1787,7 +1787,31 @@ fn set_last_stats(s: Stats) {
 }
 
 fn record_pimc_stats(ctx: &BotContext<'_>, res: &super::search_deep::DeepSearchResult) {
-    let (tier, leverage_score, limits) = effective_limits(ctx);
+    let (tier, leverage_score) = compute_leverage_fast(ctx);
+    let limits = match tier {
+        Tier::Narrow => Limits {
+            phaseb_topk: 4,
+            next_probe_m: 1,
+            ab_margin: 100,
+        },
+        Tier::Normal => Limits {
+            phaseb_topk: 6,
+            next_probe_m: 2,
+            ab_margin: 150,
+        },
+        Tier::Wide => Limits {
+            phaseb_topk: 8,
+            next_probe_m: 3,
+            ab_margin: 200,
+        },
+    };
+    let cap_ms = match ctx.difficulty {
+        BotDifficulty::SearchLookahead => 150u32,
+        _ => 40u32,
+    };
+    let utilization = (((res.elapsed_ms as f32) / (cap_ms as f32)) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
     let scanned = res.candidate_scores.len().max(1);
     set_last_stats(Stats {
         scanned,
@@ -1798,7 +1822,7 @@ fn record_pimc_stats(ctx: &BotContext<'_>, res: &super::search_deep::DeepSearchR
         leverage_score,
         tier,
         limits_in_effect: limits,
-        utilization: 0,
+        utilization,
         depth2_samples: res.worlds_sampled,
         wide_boost_feed_permil: 0,
         wide_boost_self_permil: 0,
@@ -2243,8 +2267,12 @@ pub fn debug_hard_weights_string() -> String {
     let th_normal = std::env::var("MDH_HARD_LEVERAGE_THRESH_NORMAL").unwrap_or_default();
     let tiers_auto = std::env::var("MDH_HARD_TIERS_DEFAULT_ON_HARD").unwrap_or_default();
     let promoted = std::env::var("MDH_HARD_PROMOTE_DEFAULTS").unwrap_or_default();
+    let pimc_enabled = usize::from(super::search_deep::deep_search_enabled());
+    let endgame_solver_enabled = usize::from(super::endgame::endgame_enabled());
+    let eg_max_hard = super::endgame::endgame_max_cards(BotDifficulty::FutureHard);
+    let eg_max_search = super::endgame::endgame_max_cards(BotDifficulty::SearchLookahead);
     format!(
-        "branch_limit={} next_branch_limit={} time_cap_ms={} cutoff_margin={} ab_margin={} probe_ab_margin={} next3={} cont_feed_perpen={} cont_self_capture_perpen={} next_singleton={} next_hearts_per={} next_hearts_cap={} next2_feed_perpen={} next2_self_capture_perpen={} qs_risk_per={} ctrl_hearts_per={} ctrl_handoff_pen={} cont_cap={} moon_relief_perpen={} cont_boost_gap={} cont_boost_factor={} wide_boost_feed_permil={} wide_boost_self_permil={} phaseb_topk={} det={} steps={} det_enable={} det_k={} det_ms={} tiers={} tiers_auto={} promoted={} th_narrow={} th_normal={} cont_scale_feed_permil={} cont_scale_self_permil={} endgame_dp_enable={} endgame_max_cards={}",
+        "branch_limit={} next_branch_limit={} time_cap_ms={} cutoff_margin={} ab_margin={} probe_ab_margin={} next3={} cont_feed_perpen={} cont_self_capture_perpen={} next_singleton={} next_hearts_per={} next_hearts_cap={} next2_feed_perpen={} next2_self_capture_perpen={} qs_risk_per={} ctrl_hearts_per={} ctrl_handoff_pen={} cont_cap={} moon_relief_perpen={} cont_boost_gap={} cont_boost_factor={} wide_boost_feed_permil={} wide_boost_self_permil={} phaseb_topk={} det={} steps={} det_enable={} det_k={} det_ms={} tiers={} tiers_auto={} promoted={} th_narrow={} th_normal={} cont_scale_feed_permil={} cont_scale_self_permil={} endgame_dp_enable={} endgame_max_cards={} pimc_enabled={} endgame_solver_enabled={} endgame_max_cards_hard={} endgame_max_cards_search={} met_enabled=1",
         cfg.branch_limit,
         cfg.next_branch_limit,
         cfg.time_cap_ms,
@@ -2283,6 +2311,10 @@ pub fn debug_hard_weights_string() -> String {
         w.scale_self_permil,
         end_dp,
         end_max,
+        pimc_enabled,
+        endgame_solver_enabled,
+        eg_max_hard,
+        eg_max_search,
     )
 }
 
@@ -2785,7 +2817,7 @@ fn effective_limits(ctx: &BotContext<'_>) -> (Tier, u8, Limits) {
     (tier, score, limits)
 }
 
-fn compute_leverage(ctx: &BotContext<'_>) -> (Tier, u8) {
+fn compute_leverage_score(ctx: &BotContext<'_>) -> u8 {
     // Scoreboard pressure, near-100 match-ending risk, gap behind scoreboard leader (`min_player`),
     // and penalties on table.
     let snap = super::snapshot_scores(ctx.scores);
@@ -2826,8 +2858,24 @@ fn compute_leverage(ctx: &BotContext<'_>) -> (Tier, u8) {
             s += 5;
         }
     }
-    // Clamp 0..100
-    let s = s.clamp(0, 100) as u8;
+    s.clamp(0, 100) as u8
+}
+
+/// Fast zero-env-var leverage & tier computation used by `record_pimc_stats`.
+fn compute_leverage_fast(ctx: &BotContext<'_>) -> (Tier, u8) {
+    let s = compute_leverage_score(ctx);
+    let tier = if s < 20 {
+        Tier::Narrow
+    } else if s < 50 {
+        Tier::Normal
+    } else {
+        Tier::Wide
+    };
+    (tier, s)
+}
+
+fn compute_leverage(ctx: &BotContext<'_>) -> (Tier, u8) {
+    let s = compute_leverage_score(ctx);
     // Map to tiers using thresholds
     let th_narrow = std::env::var("MDH_HARD_LEVERAGE_THRESH_NARROW")
         .ok()
