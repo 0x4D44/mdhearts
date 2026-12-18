@@ -281,6 +281,7 @@ struct EngineStateDto {
     round_history: Vec<RoundScoreRow>,
     match_over: bool,
     match_winner: Option<&'static str>,
+    pass_submitted: SeatMap<bool>,
     pass_received: Option<Vec<String>>,
     tracker: TrackerDto,
     last_bot_explain: Option<ExplainDto>,
@@ -540,6 +541,12 @@ impl HeartsEngine {
 
         let round = self.controller.match_state().round();
         let trick_number = (round.trick_history().len() + 1).min(13);
+        let pass_submitted = match round.phase() {
+            hearts_core::model::round::RoundPhase::Passing(ps) => {
+                SeatMap::from_fn(|seat| ps.submissions()[seat.index()].is_some())
+            }
+            hearts_core::model::round::RoundPhase::Playing => SeatMap::from_fn(|_| false),
+        };
 
         EngineStateDto {
             seed: self.controller.seed().to_string(),
@@ -565,6 +572,7 @@ impl HeartsEngine {
             round_history: self.round_history.clone(),
             match_over: self.controller.match_over(),
             match_winner: self.controller.match_winner().map(seat_name),
+            pass_submitted,
             pass_received: self.pass_received.clone(),
             tracker,
             last_bot_explain: self.last_bot_explain.clone(),
@@ -1238,5 +1246,35 @@ mod tests {
         let re_ended = engine.finish_round_internal();
         assert_eq!(re_ended.phase, "match_over");
         assert_eq!(re_ended.round_history.len(), 1);
+    }
+
+    #[test]
+    fn partial_pass_snapshot_exposes_pass_submitted_for_south() {
+        let mut source = HeartsEngine::new_internal(Some(654), BotDifficulty::NormalHeuristic);
+        let south_pass = source
+            .controller
+            .simple_pass_for(PlayerPosition::South)
+            .expect("south pass");
+        source
+            .controller
+            .submit_pass(PlayerPosition::South, south_pass)
+            .expect("south submit");
+        let snap_json = source.export_snapshot();
+
+        let mut restored = HeartsEngine::new_internal(Some(1), BotDifficulty::NormalHeuristic);
+        let st = restored.import_snapshot_internal(&snap_json).unwrap();
+        assert_eq!(st.phase, "passing");
+        assert!(st.pass_submitted.south);
+        assert!(!st.pass_submitted.north);
+        assert!(!st.pass_submitted.east);
+        assert!(!st.pass_submitted.west);
+
+        let after = restored.auto_pass_all_internal().unwrap();
+        assert_eq!(after.phase, "playing");
+        assert!(!after.pass_submitted.south);
+        assert!(!after.pass_submitted.north);
+        assert!(!after.pass_submitted.east);
+        assert!(!after.pass_submitted.west);
+        assert_eq!(after.pass_received.as_ref().map(Vec::len), Some(3));
     }
 }

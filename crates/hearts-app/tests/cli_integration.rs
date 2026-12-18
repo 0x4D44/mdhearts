@@ -9,7 +9,19 @@ fn test_cli_help() {
     cmd.arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Available commands:"));
+        .stdout(predicate::str::contains("Available commands:"))
+        .stdout(predicate::str::contains("--match-full"))
+        .stdout(predicate::str::contains(
+            "--dir <left|right|across|hold|cycle>",
+        ))
+        .stdout(predicate::str::contains("--export-play-dataset"))
+        .stdout(predicate::str::contains("--export-endgame"))
+        .stdout(predicate::str::contains("--compare-dp-once"))
+        .stdout(predicate::str::contains("--seek-dp-flip"))
+        .stdout(predicate::str::contains("--show-hard-telemetry"))
+        .stdout(predicate::str::contains("--telemetry-out"))
+        .stdout(predicate::str::contains("--think-limit-ms"))
+        .stdout(predicate::str::contains("--version"));
 }
 
 #[test]

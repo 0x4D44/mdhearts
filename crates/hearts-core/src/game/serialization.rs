@@ -262,8 +262,28 @@ impl MatchSnapshot {
             }
             start
         } else {
-            self.round_start_scores
-                .unwrap_or(*state.scores().standings())
+            let post = *state.scores().standings();
+            if let Some(start) = self.round_start_scores {
+                for i in 0..4 {
+                    if start[i] > post[i] {
+                        return Err(format!(
+                            "round_start_scores {start:?} exceeds scores {post:?} for seat {i}"
+                        ));
+                    }
+                }
+                let mut start_board = ScoreBoard::new();
+                start_board.set_totals(start);
+                if start_board.standings().iter().any(|&score| score >= 100)
+                    && start_board.unique_leader().is_some()
+                {
+                    return Err(format!(
+                        "pre-round scores {start:?} already had a unique winner at >= 100 points"
+                    ));
+                }
+                start
+            } else {
+                post
+            }
         };
         let mut round_start_board = ScoreBoard::new();
         round_start_board.set_totals(start_totals);
@@ -1414,6 +1434,68 @@ mod tests {
         assert!(
             err.contains("HeartsNotBroken"),
             "expected HeartsNotBroken error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn try_restore_full_validates_legacy_round_none_round_start_scores() {
+        let mut finished = MatchState::with_seed_round_direction(
+            77,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+        finished.set_pre_round_scores([95, 40, 60, 70]);
+        for _ in 0..52 {
+            let round = finished.round();
+            let seat = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(seat);
+            let _ = finished.round_mut().play_card(seat, legal[0]).unwrap();
+        }
+        let winner = finished
+            .finish_round_and_start_next()
+            .expect("finished match has winner");
+        let base_legacy = MatchSnapshot::capture(&finished);
+        assert!(base_legacy.round.is_none());
+        assert_eq!(base_legacy.match_winner, Some(winner));
+
+        // 1. round_start_scores exceeding final scores for any seat must be rejected.
+        let mut exceeding = base_legacy.clone();
+        let mut bad_start = exceeding.scores;
+        bad_start[0] = bad_start[0].saturating_add(1);
+        exceeding.round_start_scores = Some(bad_start);
+        assert!(
+            exceeding.try_restore_full().is_err(),
+            "round_start_scores exceeding scores must be rejected for round: None"
+        );
+
+        // 2. round_start_scores that already had a unique winner at >= 100 must be rejected.
+        let mut already_won = base_legacy.clone();
+        already_won.scores = [110, 40, 60, 70];
+        already_won.round_start_scores = Some([105, 40, 60, 70]);
+        already_won.match_winner = Some(PlayerPosition::East);
+        assert!(
+            already_won.try_restore_full().is_err(),
+            "pre-round scores already having a unique >= 100 winner must be rejected for round: None"
+        );
+
+        // 3. Valid tiebreaker pre-round scores (tied lowest at >= 100) must be accepted.
+        let mut tiebreaker = base_legacy;
+        tiebreaker.round_start_scores = Some([100, 100, 105, 110]);
+        tiebreaker.scores = [100, 113, 118, 110];
+        tiebreaker.match_winner = Some(PlayerPosition::North);
+        let restored = tiebreaker
+            .try_restore_full()
+            .expect("valid tiebreaker round_start_scores should restore");
+        assert_eq!(restored.finished_winner(), Some(PlayerPosition::North));
+        assert_eq!(
+            restored.round_start_scores().standings(),
+            &[100, 100, 105, 110]
         );
     }
 }

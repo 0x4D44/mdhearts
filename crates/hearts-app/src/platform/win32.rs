@@ -508,10 +508,16 @@ pub fn run() -> Result<()> {
 
     let haccel = AccelGuard(init_menu_and_accels(hwnd));
     // Ensure difficulty radiomarks reflect persisted/default state now that menu exists
-    let initial_diff = load_bot_difficulty().unwrap_or(crate::bot::BotDifficulty::EasyLegacy);
+    let initial_diff = if std::env::var_os("MDH_BOT_DIFFICULTY").is_none() {
+        load_bot_difficulty().unwrap_or(crate::bot::BotDifficulty::NormalHeuristic)
+    } else {
+        crate::bot::BotDifficulty::from_env()
+    };
     update_difficulty_menu(hwnd, initial_diff);
     let mut limit_cfg = ThinkConfig::from_env();
-    if let Some(limit) = load_think_limit() {
+    if std::env::var_os("MDH_THINK_LIMIT_MS").is_none()
+        && let Some(limit) = load_think_limit()
+    {
         limit_cfg.max_duration = limit;
     }
     update_think_limit_menu(hwnd, limit_cfg);
@@ -674,19 +680,21 @@ struct TimeoutBanner {
     seat: PlayerPosition,
     triggered_at: Instant,
     fallback: Option<TimeoutFallback>,
-    status_shown: bool,
-    hint_shown: bool,
 }
 
 impl TimeoutBanner {
+    const DISPLAY_DURATION: Duration = Duration::from_secs(6);
+
     fn new(seat: PlayerPosition, fallback: Option<TimeoutFallback>) -> Self {
         Self {
             seat,
             triggered_at: Instant::now(),
             fallback,
-            status_shown: false,
-            hint_shown: false,
         }
+    }
+
+    fn is_active(&self) -> bool {
+        self.triggered_at.elapsed() <= Self::DISPLAY_DURATION
     }
 }
 
@@ -918,20 +926,24 @@ impl AppState {
             cursor_arrow,
             cursor_wait,
         };
-        match load_bot_difficulty() {
-            Some(saved) => {
-                this.controller.set_bot_difficulty(saved);
-            }
-            None => {
-                let def = crate::bot::BotDifficulty::EasyLegacy;
-                this.controller.set_bot_difficulty(def);
-                save_bot_difficulty(def);
+        if std::env::var_os("MDH_BOT_DIFFICULTY").is_none() {
+            match load_bot_difficulty() {
+                Some(saved) => {
+                    this.controller.set_bot_difficulty(saved);
+                }
+                None => {
+                    let def = crate::bot::BotDifficulty::NormalHeuristic;
+                    this.controller.set_bot_difficulty(def);
+                    save_bot_difficulty(def);
+                }
             }
         }
         if let Some(saved) = load_card_back() {
             this.card_back = saved;
         }
-        if let Some(limit) = load_think_limit() {
+        if std::env::var_os("MDH_THINK_LIMIT_MS").is_none()
+            && let Some(limit) = load_think_limit()
+        {
             let mut config = this.controller.think_config();
             config.max_duration = limit;
             this.controller.set_think_config(config);
@@ -1301,7 +1313,7 @@ impl AppState {
         }
     }
 
-    fn status_header_text(&mut self) -> String {
+    fn status_header_text(&self) -> String {
         if self.controller.match_over()
             && let Some(winner) = self.controller.match_winner()
         {
@@ -1324,18 +1336,22 @@ impl AppState {
             } else {
                 format!("{seat} is thinking... {}s ({base})", elapsed)
             };
-            if let Some(banner) = self.timeout_banner.as_mut()
-                && banner.seat == thinking.seat
-                && !banner.status_shown
+            if let Some(banner) = self.timeout_banner.as_ref()
+                && banner.is_active()
             {
-                text.push_str(" - timed out, applying fallback");
-                banner.status_shown = true;
+                if banner.seat == thinking.seat {
+                    text.push_str(" - timed out, applying fallback");
+                } else {
+                    let bseat = seat_name(banner.seat);
+                    let extra = fallback_description(banner.fallback);
+                    text.push_str(&format!(" - {bseat} timeout: {extra}"));
+                }
             }
             text
         } else {
             let mut text = base;
-            if let Some(banner) = self.timeout_banner.as_mut()
-                && !banner.status_shown
+            if let Some(banner) = self.timeout_banner.as_ref()
+                && banner.is_active()
             {
                 let seat = seat_name(banner.seat);
                 let extra = fallback_description(banner.fallback);
@@ -1344,7 +1360,6 @@ impl AppState {
                 } else {
                     text.push_str(&format!(" - {seat} timeout: {extra}"));
                 }
-                banner.status_shown = true;
             }
             text
         }
@@ -1359,6 +1374,11 @@ impl AppState {
                 ));
             }
             return Cow::Borrowed("Match complete. Select Game → New to play again.");
+        }
+        if self.bot_halted {
+            return Cow::Borrowed(
+                "AI halted after timeout — choose Game → New/Restart or adjust Think Limit.",
+            );
         }
         if self.pass.is_some() {
             Cow::Borrowed("Select three cards to pass, then press Enter or click the table.")
@@ -1387,7 +1407,7 @@ impl AppState {
         }
     }
 
-    fn bottom_hint_text(&mut self) -> Cow<'static, str> {
+    fn bottom_hint_text(&self) -> Cow<'static, str> {
         if let Some(thinking) = self.thinking.as_ref() {
             let seat = seat_name(thinking.seat);
             let elapsed = thinking.started_at.elapsed().as_secs();
@@ -1404,22 +1424,24 @@ impl AppState {
             } else {
                 format!("{seat} is thinking... {elapsed}s so far.")
             };
-            if let Some(banner) = self.timeout_banner.as_mut()
-                && banner.seat == thinking.seat
-                && !banner.hint_shown
+            if let Some(banner) = self.timeout_banner.as_ref()
+                && banner.is_active()
             {
-                text.push_str(" Using timeout fallback.");
-                banner.hint_shown = true;
+                if banner.seat == thinking.seat {
+                    text.push_str(" Using timeout fallback.");
+                } else {
+                    let bseat = seat_name(banner.seat);
+                    let extra = fallback_description(banner.fallback);
+                    text.push_str(&format!(" ({bseat} timed out: {extra}.)"));
+                }
             }
             Cow::Owned(text)
-        } else if let Some(banner) = self.timeout_banner.as_mut() {
-            if !banner.hint_shown {
-                let seat = seat_name(banner.seat);
-                let extra = fallback_description(banner.fallback);
-                banner.hint_shown = true;
-                return Cow::Owned(format!("{seat} timed out. {extra}."));
-            }
-            self.default_hint_text()
+        } else if let Some(banner) = self.timeout_banner.as_ref()
+            && banner.is_active()
+        {
+            let seat = seat_name(banner.seat);
+            let extra = fallback_description(banner.fallback);
+            Cow::Owned(format!("{seat} timed out. {extra}."))
         } else {
             self.default_hint_text()
         }
@@ -1427,8 +1449,7 @@ impl AppState {
 
     fn maybe_clear_timeout_banner(&mut self) {
         if let Some(banner) = self.timeout_banner.as_ref()
-            && ((banner.status_shown && banner.hint_shown)
-                || banner.triggered_at.elapsed() > Duration::from_secs(6))
+            && !banner.is_active()
         {
             self.timeout_banner = None;
         }
@@ -3417,7 +3438,7 @@ Basics:\r
 - Pass three cards at the start of each hand (Left, Right, Across, Hold rotation).\r
 - The player holding the Two of Clubs must lead the first trick with that card.\r
 - Players must follow suit when able; otherwise they may discard any card.\r
-- No Hearts or the Queen of Spades may be led until Hearts are broken (a Heart or the Queen of Spades is discarded).\r
+- Hearts may not be led until Hearts are broken (unless you hold only Hearts); the Queen of Spades may be led freely from trick 2 onward.\r
 - Each Heart scores 1 point; the Queen of Spades scores 13 points.\r
 - Capturing all penalty cards (26 points) shoots the moon: everyone else gains 26 points or your own score drops by 26, depending on your house rule.\r
 - The hand ends after 13 tricks; when a score reaches 100 the match ends and the lowest total wins.\r

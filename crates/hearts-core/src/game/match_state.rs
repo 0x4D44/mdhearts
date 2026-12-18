@@ -64,6 +64,7 @@ impl MatchState {
         }
     }
 
+    #[deprecated(note = "use MatchSnapshot::try_restore_full instead")]
     pub fn from_snapshot(snapshot: &crate::game::serialization::MatchSnapshot) -> Self {
         if snapshot.round.is_some()
             && let Ok(state) = snapshot.clone().try_restore_full()

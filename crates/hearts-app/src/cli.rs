@@ -1485,7 +1485,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             Ok(CliOutcome::Handled)
         }
         "--match-mixed" => {
-            // Usage: --match-mixed <seat> <seed_start> <count> <mix> [--out <path>] [Hard flags]
+            // Usage: --match-mixed <seat> <seed_start> <count> <mix> [--dir <left|right|across|hold|cycle>] [--out <path>] [--telemetry-out <path>] [--stats] [Hard flags]
             // <mix> is a 4-char string in order N,E,S,W using: e|n|h|s (easy|normal|hard|search)
             let seat = args.next().map(|s| parse_seat(&s)).transpose()?.ok_or(
                 CliError::MissingArgument("--match-mixed <seat> <seed_start> <count> <mix>"),
@@ -1499,36 +1499,23 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mix = args.next().ok_or(CliError::MissingArgument(
                 "--match-mixed requires <mix> (e|n|h|s for N,E,S,W)",
             ))?;
-            if mix.chars().count() != 4 {
-                return Err(CliError::UnknownCommand(
-                    "--match-mixed <mix> must be 4 chars (N,E,S,W)".to_string(),
-                ));
-            }
-            let chars: Vec<char> = mix.chars().collect();
-            let map_char = |c: char| -> Option<crate::bot::BotDifficulty> {
-                match c {
-                    'e' | 'E' => Some(crate::bot::BotDifficulty::EasyLegacy),
-                    'n' | 'N' => Some(crate::bot::BotDifficulty::NormalHeuristic),
-                    'h' | 'H' => Some(crate::bot::BotDifficulty::FutureHard),
-                    's' | 'S' => Some(crate::bot::BotDifficulty::SearchLookahead),
-                    _ => None,
-                }
-            };
-            let mut diffs = [crate::bot::BotDifficulty::NormalHeuristic; 4];
-            for (i, c) in chars.into_iter().enumerate() {
-                let d = map_char(c).ok_or(CliError::UnknownCommand(
-                    "--match-mixed invalid mix char (use e|n|h|s)".to_string(),
-                ))?;
-                diffs[i] = d;
-            }
+            let diffs = parse_mix("--match-mixed", &mix)?;
 
-            // Optional flags: --out <path>, --telemetry-out <path>, --stats, plus Hard flags
+            // Optional flags: --dir <mode>, --out <path>, --telemetry-out <path>, --stats, plus Hard flags
+            let mut dir_mode =
+                PassingDirMode::Fixed(hearts_core::model::passing::PassingDirection::Left);
             let mut out_path: Option<std::path::PathBuf> = None;
             let mut telemetry_out: Option<std::path::PathBuf> = None;
             let mut include_stats: bool = false;
             let mut tail_tokens: Vec<String> = Vec::new();
             while let Some(flag) = args.next() {
                 match flag.as_str() {
+                    "--dir" => {
+                        let raw = args.next().ok_or(CliError::MissingArgument(
+                            "--dir <left|right|across|hold|cycle>",
+                        ))?;
+                        dir_mode = PassingDirMode::parse(&raw)?;
+                    }
                     "--out" => {
                         let p = args
                             .next()
@@ -1573,7 +1560,8 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             for i in 0..count {
                 let seed = seed_start.wrapping_add(i);
-                let res = simulate_one_round_mixed(seed, seat, diffs)?;
+                let dir = dir_mode.direction_for_index(i);
+                let res = simulate_one_round_mixed_with_direction(seed, seat, diffs, dir)?;
                 if include_stats {
                     let nudge_trace = res.format_nudge_trace();
                     rows.push(format!(
@@ -1614,20 +1602,18 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             Ok(CliOutcome::Handled)
         }
         "--match-mixed-file" => {
-            // Usage: --match-mixed-file <seat> <mix> --seeds-file <path> [--out <path>] [Hard flags]
+            // Usage: --match-mixed-file <seat> <mix> --seeds-file <path> [--dir <left|right|across|hold|cycle>] [--out <path>] [Hard flags]
             let seat = args.next().map(|s| parse_seat(&s)).transpose()?.ok_or(
                 CliError::MissingArgument("--match-mixed-file <seat> <mix> --seeds-file <path>"),
             )?;
             let mix = args.next().ok_or(CliError::MissingArgument(
                 "--match-mixed-file requires <mix> (e|n|h|s for N,E,S,W)",
             ))?;
-            if mix.chars().count() != 4 {
-                return Err(CliError::UnknownCommand(
-                    "--match-mixed-file <mix> must be 4 chars (N,E,S,W)".to_string(),
-                ));
-            }
+            let diffs = parse_mix("--match-mixed-file", &mix)?;
 
-            // Optional flags: --seeds-file <path>, --out <path>, --telemetry-out <path>, --stats, then Hard flags
+            // Optional flags: --seeds-file <path>, --dir <mode>, --out <path>, --telemetry-out <path>, --stats, then Hard flags
+            let mut dir_mode =
+                PassingDirMode::Fixed(hearts_core::model::passing::PassingDirection::Left);
             let mut seeds_path: Option<std::path::PathBuf> = None;
             let mut out_path: Option<std::path::PathBuf> = None;
             let mut telemetry_out: Option<std::path::PathBuf> = None;
@@ -1635,6 +1621,12 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             let mut tail_tokens: Vec<String> = Vec::new();
             while let Some(flag) = args.next() {
                 match flag.as_str() {
+                    "--dir" => {
+                        let raw = args.next().ok_or(CliError::MissingArgument(
+                            "--dir <left|right|across|hold|cycle>",
+                        ))?;
+                        dir_mode = PassingDirMode::parse(&raw)?;
+                    }
                     "--seeds-file" => {
                         let p = args
                             .next()
@@ -1675,25 +1667,6 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 crate::telemetry::hard::reset();
             }
 
-            // Map mix characters to difficulties
-            let chars: Vec<char> = mix.chars().collect();
-            let map_char = |c: char| -> Option<crate::bot::BotDifficulty> {
-                match c {
-                    'e' | 'E' => Some(crate::bot::BotDifficulty::EasyLegacy),
-                    'n' | 'N' => Some(crate::bot::BotDifficulty::NormalHeuristic),
-                    'h' | 'H' => Some(crate::bot::BotDifficulty::FutureHard),
-                    's' | 'S' => Some(crate::bot::BotDifficulty::SearchLookahead),
-                    _ => None,
-                }
-            };
-            let mut diffs = [crate::bot::BotDifficulty::NormalHeuristic; 4];
-            for (i, c) in chars.into_iter().enumerate() {
-                let d = map_char(c).ok_or(CliError::UnknownCommand(
-                    "--match-mixed-file invalid mix char (use e|n|h|s)".to_string(),
-                ))?;
-                diffs[i] = d;
-            }
-
             let mut rows = Vec::new();
             if include_stats {
                 rows.push(
@@ -1704,13 +1677,16 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 rows.push("seed,seat,mix,pen".to_string());
             }
             let content = std::fs::read_to_string(&seeds_path).map_err(CliError::Io)?;
+            let mut seed_idx: u64 = 0;
             for line in content.lines() {
                 let s = line.trim();
                 if s.is_empty() {
                     continue;
                 }
                 if let Ok(seed) = s.parse::<u64>() {
-                    let res = simulate_one_round_mixed(seed, seat, diffs)?;
+                    let dir = dir_mode.direction_for_index(seed_idx);
+                    seed_idx += 1;
+                    let res = simulate_one_round_mixed_with_direction(seed, seat, diffs, dir)?;
                     if include_stats {
                         let nudge_trace = res.format_nudge_trace();
                         rows.push(format!(
@@ -1751,12 +1727,147 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
             }
             Ok(CliOutcome::Handled)
         }
+        "--match-full" => {
+            // Usage: --match-full <seed_start> <count> <mix> [--out <path>] [--telemetry-out <path>] [Hard flags]
+            // <mix> is a 4-char string in order N,E,S,W using: e|n|h|s (easy|normal|hard|search)
+            let seed_start = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or(
+                CliError::MissingArgument("--match-full <seed_start> <count> <mix>"),
+            )?;
+            let count = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or(
+                CliError::MissingArgument("--match-full <seed_start> <count> <mix>"),
+            )?;
+            let mix = args.next().ok_or(CliError::MissingArgument(
+                "--match-full requires <mix> (e|n|h|s for N,E,S,W)",
+            ))?;
+            let diffs = parse_mix("--match-full", &mix)?;
+
+            let mut out_path: Option<std::path::PathBuf> = None;
+            let mut telemetry_out: Option<std::path::PathBuf> = None;
+            let mut tail_tokens: Vec<String> = Vec::new();
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--out" => {
+                        let p = args
+                            .next()
+                            .ok_or(CliError::MissingArgument("--out <path>"))?;
+                        out_path = Some(std::path::PathBuf::from(p));
+                    }
+                    "--telemetry-out" => {
+                        let p = args
+                            .next()
+                            .ok_or(CliError::MissingArgument("--telemetry-out <path>"))?;
+                        telemetry_out = Some(std::path::PathBuf::from(p));
+                    }
+                    other if is_shared_cli_flag(other) => {
+                        tail_tokens.push(other.to_string());
+                        if shared_flag_needs_value(other) {
+                            let v = args
+                                .next()
+                                .ok_or(CliError::MissingArgument("shared flag value"))?;
+                            tail_tokens.push(v);
+                        }
+                    }
+                    other => return Err(CliError::UnknownCommand(other.to_string())),
+                }
+            }
+            parse_hard_cli_flags(&mut tail_tokens.into_iter())?;
+
+            if telemetry_out.is_some() {
+                crate::telemetry::hard::reset();
+            }
+
+            let mut rows = Vec::with_capacity((count as usize).saturating_add(1));
+            rows.push(
+                "seed,mix,rounds,winner,north_score,east_score,south_score,west_score,moons"
+                    .to_string(),
+            );
+            let mut wins = [0u64; 4];
+            let mut score_sums = [0u64; 4];
+            let mut total_rounds: u64 = 0;
+            let mut total_moons: u64 = 0;
+
+            for i in 0..count {
+                let seed = seed_start.wrapping_add(i);
+                let res = simulate_full_match(seed, diffs)?;
+                wins[res.winner.index()] += 1;
+                for s in 0..4 {
+                    score_sums[s] += u64::from(res.scores[s]);
+                }
+                total_rounds += u64::from(res.rounds);
+                total_moons += u64::from(res.moons);
+                rows.push(format!(
+                    "{},{},{},{:?},{},{},{},{},{}",
+                    seed,
+                    mix,
+                    res.rounds,
+                    res.winner,
+                    res.scores[0],
+                    res.scores[1],
+                    res.scores[2],
+                    res.scores[3],
+                    res.moons
+                ));
+            }
+
+            if let Some(path) = out_path {
+                ensure_parent_dir(&path)?;
+                std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
+                println!("Wrote full-match CSV to {}", path.display());
+            } else {
+                for line in &rows {
+                    println!("{}", line);
+                }
+            }
+            let denom = if count == 0 { 1.0 } else { count as f64 };
+            let pct = |w: u64| {
+                if count == 0 {
+                    0.0
+                } else {
+                    (w as f64) * 100.0 / denom
+                }
+            };
+            let avg = |sum: u64| {
+                if count == 0 {
+                    0.0
+                } else {
+                    (sum as f64) / denom
+                }
+            };
+            println!(
+                "Summary ({count} matches, mix={mix}): wins N={} ({:.1}%) E={} ({:.1}%) S={} ({:.1}%) W={} ({:.1}%) | avg_scores N={:.2} E={:.2} S={:.2} W={:.2} | avg_rounds={:.2} | moons={}",
+                wins[0],
+                pct(wins[0]),
+                wins[1],
+                pct(wins[1]),
+                wins[2],
+                pct(wins[2]),
+                wins[3],
+                pct(wins[3]),
+                avg(score_sums[0]),
+                avg(score_sums[1]),
+                avg(score_sums[2]),
+                avg(score_sums[3]),
+                avg(total_rounds),
+                total_moons
+            );
+            if let Some(path) = telemetry_out {
+                ensure_parent_dir(&path)?;
+                let (path, summary) =
+                    crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
+                println!(
+                    "Telemetry written to {} (records: {})",
+                    path.display(),
+                    summary.record_count
+                );
+            }
+            Ok(CliOutcome::Handled)
+        }
         "--version" | "-V" => {
             println!("mdhearts {}", env!("CARGO_PKG_VERSION"));
             Ok(CliOutcome::Handled)
         }
         "--help" | "-h" => {
-            let help = "Available commands:\n  --export-snapshot <path> [seed] [seat]\n  --export-seed <path> [seed] [seat]\n  --import-snapshot <path> [--legacy-ok]\n  --show-weights\n  --explain-once <seed> <seat> [difficulty] [Hard flags]\n  --explain-batch <seat> <seed_start> <count> [difficulty] [Hard flags]\n  --explain-snapshot <path> <seat> [Hard flags]\n  --explain-pass-once <seed> <seat>\n  --explain-pass-batch <seat> <seed_start> <count>\n  --compare-once <seed> <seat> [Hard flags]\n  --compare-batch <seat> <seed_start> <count> [--out <path>] [--only-disagree] [Hard flags]\n  --explain-json <seed> <seat> <path> [difficulty] [Hard flags]\n  --bench-check <difficulty> <seat> <seed_start> <count> [Hard flags]\n  --match-batch <seat> <seed_start> <count> [difficultyA difficultyB] [--out <path>] [Hard flags]\n  --match-mixed <seat> <seed_start> <count> <mix> [--out <path>] [--stats] [Hard flags]\n  --match-mixed-file <seat> <mix> --seeds-file <path> [--out <path>] [--stats] [Hard flags]\n\nHard flags (can follow many commands):\n  --hard-deterministic             Enable deterministic mode (step-capped)\n  --hard-steps <n>                 Deterministic step cap for Hard\n  --hard-phaseb-topk <k>           Top-K candidates for continuation scoring\n  --hard-branch-limit <n>          Candidate branch limit (base ordering)\n  --hard-next-branch-limit <n>     Next-trick probe branch limit\n  --hard-time-cap-ms <ms>          Wall-clock cap (non-deterministic mode)\n  --hard-cutoff <margin>           Early cutoff margin for choose()\n  --hard-cont-boost-gap <n>        Gap threshold to boost continuation in near ties\n  --hard-cont-boost-factor <n>     Multiplier applied to continuation in near ties\n  --hard-det | --hard-det-enable   Enable determinization sampling (env-gated)\n  --hard-det-k <n>                 Number of determinization samples (K)\n  --hard-det-probe                 Widen next-trick probe under determinization\n  --hard-verbose                   Print verbose continuation parts (requires MDH_DEBUG_LOGS=1)\n  --help";
+            let help = "Available commands:\n  --export-snapshot <path> [seed] [seat]\n  --export-seed <path> [seed] [seat]\n  --import-snapshot <path> [--legacy-ok]\n  --show-weights [--out <path>]\n  --show-hard-telemetry [--out <path>]\n  --export-play-dataset <seat> <seed_start> <count> <difficulty> <out> [Hard flags]\n  --export-endgame <seed> <seat> <out>\n  --explain-once <seed> <seat> [difficulty] [Hard flags]\n  --explain-batch <seat> <seed_start> <count> [difficulty] [Hard flags]\n  --explain-snapshot <path> <seat> [Hard flags]\n  --explain-pass-once <seed> <seat>\n  --explain-pass-batch <seat> <seed_start> <count>\n  --compare-once <seed> <seat> [Hard flags]\n  --compare-batch <seat> <seed_start> <count> [difficultyA difficultyB] [--out <path>] [--only-disagree] [Hard flags]\n  --compare-dp-once <seed> <seat> [Hard flags]\n  --seek-dp-flip <seat> <seed_start> <count> [--out <path>] [Hard flags]\n  --explain-json <seed> <seat> <path> [difficulty] [Hard flags]\n  --bench-check <difficulty> <seat> <seed_start> <count> [Hard flags]\n  --match-batch <seat> <seed_start> <count> [difficultyA difficultyB] [--out <path>] [--telemetry-out <path>] [--stats] [Hard flags]\n  --match-mixed <seat> <seed_start> <count> <mix> [--dir <left|right|across|hold|cycle>] [--out <path>] [--telemetry-out <path>] [--stats] [Hard flags]\n  --match-mixed-file <seat> <mix> --seeds-file <path> [--dir <left|right|across|hold|cycle>] [--out <path>] [--telemetry-out <path>] [--stats] [Hard flags]\n  --match-full <seed_start> <count> <mix> [--out <path>] [--telemetry-out <path>] [Hard flags]\n  --version | -V\n  --help | -h\n\nThink & Hard flags (can follow many commands):\n  --think-limit-ms <ms>            Per-move think budget in milliseconds (0 = unlimited)\n  --think-limit <5s|10s|15s|unlimited> Preset per-move think limit\n  --think-limit-unlimited          Disable per-move think limit\n  --think-limit-reset              Reset per-move think limit to default\n  --hard-deterministic             Enable deterministic mode (step-capped)\n  --hard-steps <n>                 Deterministic step cap for Hard\n  --hard-phaseb-topk <k>           Top-K candidates for continuation scoring\n  --hard-branch-limit <n>          Candidate branch limit (base ordering)\n  --hard-next-branch-limit <n>     Next-trick probe branch limit\n  --hard-time-cap-ms <ms>          Wall-clock cap (non-deterministic mode)\n  --hard-cutoff <margin>           Early cutoff margin for choose()\n  --hard-cont-boost-gap <n>        Gap threshold to boost continuation in near ties\n  --hard-cont-boost-factor <n>     Multiplier applied to continuation in near ties\n  --hard-det | --hard-det-enable   Enable determinization sampling (env-gated)\n  --hard-det-k <n>                 Number of determinization samples (K)\n  --hard-det-probe                 Widen next-trick probe under determinization\n  --hard-verbose                   Print verbose continuation parts (requires MDH_DEBUG_LOGS=1)";
             println!("{help}");
             show_info_box("mdhearts CLI", help);
             Ok(CliOutcome::Handled)
@@ -2318,13 +2429,162 @@ fn simulate_one_round(
     })
 }
 
-fn simulate_one_round_mixed(
+fn parse_mix(
+    cmd_label: &'static str,
+    mix: &str,
+) -> Result<[crate::bot::BotDifficulty; 4], CliError> {
+    if mix.chars().count() != 4 {
+        return Err(CliError::UnknownCommand(format!(
+            "{cmd_label} <mix> must be 4 chars (N,E,S,W)"
+        )));
+    }
+    let mut diffs = [crate::bot::BotDifficulty::NormalHeuristic; 4];
+    for (i, c) in mix.chars().enumerate() {
+        let d = match c {
+            'e' | 'E' => crate::bot::BotDifficulty::EasyLegacy,
+            'n' | 'N' => crate::bot::BotDifficulty::NormalHeuristic,
+            'h' | 'H' => crate::bot::BotDifficulty::FutureHard,
+            's' | 'S' => crate::bot::BotDifficulty::SearchLookahead,
+            _ => {
+                return Err(CliError::UnknownCommand(format!(
+                    "{cmd_label} invalid mix char (use e|n|h|s)"
+                )));
+            }
+        };
+        diffs[i] = d;
+    }
+    Ok(diffs)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassingDirMode {
+    Fixed(hearts_core::model::passing::PassingDirection),
+    Cycle,
+}
+
+impl PassingDirMode {
+    fn parse(raw: &str) -> Result<Self, CliError> {
+        use hearts_core::model::passing::PassingDirection;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => Ok(Self::Fixed(PassingDirection::Left)),
+            "right" | "r" => Ok(Self::Fixed(PassingDirection::Right)),
+            "across" | "a" => Ok(Self::Fixed(PassingDirection::Across)),
+            "hold" | "h" | "none" => Ok(Self::Fixed(PassingDirection::Hold)),
+            "cycle" | "all" | "rotate" => Ok(Self::Cycle),
+            _ => Err(CliError::InvalidValue {
+                flag: "--dir",
+                value: raw.to_string(),
+            }),
+        }
+    }
+
+    fn direction_for_index(self, index: u64) -> hearts_core::model::passing::PassingDirection {
+        match self {
+            Self::Fixed(dir) => dir,
+            Self::Cycle => {
+                hearts_core::model::passing::PassingDirection::CYCLE[(index % 4) as usize]
+            }
+        }
+    }
+}
+
+const MAX_ROUNDS_PER_MATCH: u32 = 40;
+
+struct FullMatchOutcome {
+    rounds: u32,
+    winner: PlayerPosition,
+    scores: [u32; 4],
+    moons: u32,
+}
+
+fn simulate_full_match(
+    seed: u64,
+    diffs: [crate::bot::BotDifficulty; 4],
+) -> Result<FullMatchOutcome, CliError> {
+    let mut controller =
+        crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
+    let mut rounds: u32 = 0;
+    let mut moons: u32 = 0;
+
+    while !controller.match_over() {
+        if rounds >= MAX_ROUNDS_PER_MATCH {
+            return Err(CliError::SimulationFailed(format!(
+                "full match exceeded {MAX_ROUNDS_PER_MATCH} rounds without finishing for seed {seed} (scores={:?})",
+                controller.standings()
+            )));
+        }
+        rounds += 1;
+
+        if controller.in_passing_phase() {
+            for pos in PlayerPosition::LOOP.iter().copied() {
+                controller.set_bot_difficulty(diffs[pos.index()]);
+                let cards = controller.simple_pass_for(pos).ok_or_else(|| {
+                    CliError::SimulationFailed(format!(
+                        "failed to select pass for {pos:?} on seed {seed} round {rounds}"
+                    ))
+                })?;
+                controller.submit_pass(pos, cards).map_err(|err| {
+                    CliError::SimulationFailed(format!(
+                        "failed to submit pass for {pos:?} on seed {seed} round {rounds}: {err:?}"
+                    ))
+                })?;
+            }
+            controller.resolve_passes().map_err(|err| {
+                CliError::SimulationFailed(format!(
+                    "failed to resolve passes on seed {seed} round {rounds}: {err:?}"
+                ))
+            })?;
+        }
+
+        while !controller.is_round_ready_for_scoring() {
+            let to_play = controller.expected_to_play();
+            controller.set_bot_difficulty(diffs[to_play.index()]);
+            if !matches!(
+                controller.autoplay_one_with_status(to_play.next()),
+                crate::controller::AutoplayOutcome::Played(_, _)
+            ) {
+                return Err(CliError::SimulationFailed(format!(
+                    "round {rounds} stalled for {to_play:?} on seed {seed}"
+                )));
+            }
+        }
+
+        if controller.penalties_this_round().contains(&26) {
+            moons = moons.saturating_add(1);
+        }
+
+        if let Some(winner) = controller.finish_round_if_ready() {
+            return Ok(FullMatchOutcome {
+                rounds,
+                winner,
+                scores: controller.standings(),
+                moons,
+            });
+        }
+    }
+
+    let winner = controller.match_winner().ok_or_else(|| {
+        CliError::SimulationFailed(format!("full match ended without a winner for seed {seed}"))
+    })?;
+    Ok(FullMatchOutcome {
+        rounds,
+        winner,
+        scores: controller.standings(),
+        moons,
+    })
+}
+
+fn simulate_one_round_mixed_with_direction(
     seed: u64,
     seat: PlayerPosition,
     diffs: [crate::bot::BotDifficulty; 4],
+    direction: hearts_core::model::passing::PassingDirection,
 ) -> Result<RoundSimOutcome, CliError> {
-    let mut controller =
-        crate::controller::GameController::new_with_seed(Some(seed), PlayerPosition::North);
+    let mut controller = crate::controller::GameController::new_with_seed_and_direction(
+        Some(seed),
+        PlayerPosition::North,
+        direction,
+    );
     // Passing: submit each seat's pass using that seat's own difficulty.
     if controller.in_passing_phase() {
         for pos in PlayerPosition::LOOP.iter().copied() {
@@ -2363,7 +2623,7 @@ fn simulate_one_round_mixed(
     }
     if !controller.is_round_ready_for_scoring() {
         return Err(CliError::SimulationFailed(format!(
-            "mixed round did not complete for seed {seed}"
+            "mixed round did not complete for seed {seed} ({direction:?})"
         )));
     }
     Ok(RoundSimOutcome {
@@ -2547,5 +2807,168 @@ mod tests {
             matches!(mixed_file, Err(CliError::UnknownCommand(ref msg)) if msg.contains("must be 4 chars")),
             "expected 4-char rejection for --match-mixed-file"
         );
+    }
+
+    #[test]
+    fn match_full_plays_complete_100pt_matches_deterministically() {
+        let path1 =
+            std::env::temp_dir().join(format!("mdhearts_match_full_1_{}.csv", std::process::id()));
+        let path2 =
+            std::env::temp_dir().join(format!("mdhearts_match_full_2_{}.csv", std::process::id()));
+        let p1 = path1.to_string_lossy().into_owned();
+        let p2 = path2.to_string_lossy().into_owned();
+
+        let res1 = run_cli_with_args(
+            ["--match-full", "100", "2", "enen", "--out", p1.as_str()]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert!(matches!(res1, Ok(CliOutcome::Handled)));
+
+        let res2 = run_cli_with_args(
+            ["--match-full", "100", "2", "enen", "--out", p2.as_str()]
+                .map(String::from)
+                .into_iter(),
+        );
+        assert!(matches!(res2, Ok(CliOutcome::Handled)));
+
+        let csv1 = fs::read_to_string(&path1).expect("read match-full csv 1");
+        let csv2 = fs::read_to_string(&path2).expect("read match-full csv 2");
+        assert_eq!(csv1, csv2, "--match-full must be deterministic across runs");
+        assert!(csv1.ends_with('\n'), "CSV must have trailing newline");
+
+        let lines: Vec<&str> = csv1.lines().collect();
+        assert_eq!(lines.len(), 3, "expected header + 2 match rows");
+        assert_eq!(
+            lines[0],
+            "seed,mix,rounds,winner,north_score,east_score,south_score,west_score,moons"
+        );
+        for (idx, line) in lines.iter().skip(1).enumerate() {
+            let cols: Vec<&str> = line.split(',').collect();
+            assert_eq!(cols.len(), 9, "expected 9 columns in row: {line}");
+            assert_eq!(cols[0].parse::<u64>().unwrap(), 100 + idx as u64);
+            assert_eq!(cols[1], "enen");
+            let rounds: u32 = cols[2].parse().unwrap();
+            assert!(
+                (4..=MAX_ROUNDS_PER_MATCH).contains(&rounds),
+                "unexpected round count {rounds}"
+            );
+            let scores: [u32; 4] = [
+                cols[4].parse().unwrap(),
+                cols[5].parse().unwrap(),
+                cols[6].parse().unwrap(),
+                cols[7].parse().unwrap(),
+            ];
+            assert!(
+                scores.iter().any(|&s| s >= 100),
+                "match must reach >= 100 points: {scores:?}"
+            );
+            let min_score = *scores.iter().min().unwrap();
+            assert_eq!(
+                scores.iter().filter(|&&s| s == min_score).count(),
+                1,
+                "finished match must have unique lowest-score winner: {scores:?}"
+            );
+        }
+
+        let _ = fs::remove_file(&path1);
+        let _ = fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn match_mixed_supports_dir_cycle_and_hold() {
+        let path_cycle = std::env::temp_dir().join(format!(
+            "mdhearts_match_mixed_cycle_{}.csv",
+            std::process::id()
+        ));
+        let path_left = std::env::temp_dir().join(format!(
+            "mdhearts_match_mixed_left_{}.csv",
+            std::process::id()
+        ));
+        let pc = path_cycle.to_string_lossy().into_owned();
+        let pl = path_left.to_string_lossy().into_owned();
+
+        let res_cycle = run_cli_with_args(
+            [
+                "--match-mixed",
+                "south",
+                "200",
+                "4",
+                "nnnn",
+                "--dir",
+                "cycle",
+                "--out",
+                pc.as_str(),
+            ]
+            .map(String::from)
+            .into_iter(),
+        );
+        assert!(matches!(res_cycle, Ok(CliOutcome::Handled)));
+
+        let res_left = run_cli_with_args(
+            [
+                "--match-mixed",
+                "south",
+                "200",
+                "4",
+                "nnnn",
+                "--dir",
+                "left",
+                "--out",
+                pl.as_str(),
+            ]
+            .map(String::from)
+            .into_iter(),
+        );
+        assert!(matches!(res_left, Ok(CliOutcome::Handled)));
+
+        let csv_cycle = fs::read_to_string(&path_cycle).expect("read cycle csv");
+        let csv_left = fs::read_to_string(&path_left).expect("read left csv");
+        assert_eq!(csv_cycle.lines().count(), 5, "header + 4 rows");
+        assert_eq!(csv_left.lines().count(), 5, "header + 4 rows");
+        // Seed 200 (index 0) uses Left in both cycle and left modes, so row 1 must match.
+        assert_eq!(
+            csv_cycle.lines().nth(1),
+            csv_left.lines().nth(1),
+            "index 0 in cycle mode should match left mode"
+        );
+
+        // Hold direction must also run cleanly (no passing phase).
+        let res_hold = run_cli_with_args(
+            [
+                "--match-mixed",
+                "north",
+                "203",
+                "1",
+                "enen",
+                "--dir",
+                "hold",
+            ]
+            .map(String::from)
+            .into_iter(),
+        );
+        assert!(matches!(res_hold, Ok(CliOutcome::Handled)));
+
+        // Invalid --dir value must be rejected.
+        let res_bad = run_cli_with_args(
+            [
+                "--match-mixed",
+                "north",
+                "200",
+                "1",
+                "nnnn",
+                "--dir",
+                "diagonal",
+            ]
+            .map(String::from)
+            .into_iter(),
+        );
+        assert!(matches!(
+            res_bad,
+            Err(CliError::InvalidValue { flag: "--dir", .. })
+        ));
+
+        let _ = fs::remove_file(&path_cycle);
+        let _ = fs::remove_file(&path_left);
     }
 }

@@ -86,6 +86,7 @@ const ui = {
   selectedPass: new Set(),
   hintCards: new Set(),
   revealHands: false,
+  revealAutoFromWatch: false,
   cardBack: loadCardBack(),
   botDelayMs: 420,
   busy: false,
@@ -234,9 +235,15 @@ function render() {
   if (!ui.busy) {
     if (st.phase === "passing") {
       if (st.human_seat === "south") {
-        setBanner(
-          `Pass 3 cards ${st.passing_direction} (${ui.selectedPass.size}/3 selected)`
-        );
+        if (st.pass_submitted?.south) {
+          setBanner(
+            "Your pass is submitted — click Finish Passing to resolve opponent passes."
+          );
+        } else {
+          setBanner(
+            `Pass 3 cards ${st.passing_direction} (${ui.selectedPass.size}/3 selected)`
+          );
+        }
       } else {
         setBanner(`Passing phase (${st.passing_direction}) — 4 bots`);
       }
@@ -282,7 +289,7 @@ function renderSouthHand(st) {
     if (receivedSet.has(code)) btn.classList.add("received");
     if (ui.hintCards.has(code)) btn.classList.add("hinted");
 
-    if (st.phase === "passing" && isHumanSouth) {
+    if (st.phase === "passing" && isHumanSouth && !st.pass_submitted?.south) {
       btn.classList.add("pass-pick");
       if (ui.selectedPass.has(code)) btn.classList.add("selected");
       btn.addEventListener("click", () => togglePassCard(code));
@@ -307,7 +314,8 @@ function renderActionBar(st) {
   bar.innerHTML = "";
 
   if (st.phase === "passing") {
-    if (st.human_seat === "south") {
+    const southSubmitted = st.human_seat === "south" && Boolean(st.pass_submitted?.south);
+    if (st.human_seat === "south" && !southSubmitted) {
       const passBtn = document.createElement("button");
       passBtn.type = "button";
       passBtn.className = "btn primary";
@@ -339,8 +347,8 @@ function renderActionBar(st) {
 
     const autoBtn = document.createElement("button");
     autoBtn.type = "button";
-    autoBtn.className = "btn";
-    autoBtn.textContent = "Auto Pass";
+    autoBtn.className = southSubmitted ? "btn primary" : "btn";
+    autoBtn.textContent = southSubmitted ? "Finish Passing" : "Auto Pass";
     autoBtn.disabled = ui.busy;
     autoBtn.addEventListener("click", () => onAutoPass(false));
     bar.appendChild(autoBtn);
@@ -925,7 +933,7 @@ async function startNewMatch(seed) {
 async function runEvaluate(seat, diffOverride) {
   if (ui.busy || !ui.state) return;
   if (ui.state.phase === "passing") {
-    if (seat === "south") await onPassHint();
+    if (seat === "south" && !ui.state.pass_submitted?.south) await onPassHint();
     return;
   }
   if (ui.state.phase !== "playing") return;
@@ -1009,6 +1017,7 @@ function wireEvents() {
 
   $("btn-reveal").addEventListener("click", () => {
     ui.revealHands = !ui.revealHands;
+    ui.revealAutoFromWatch = false;
     render();
   });
 
@@ -1094,7 +1103,13 @@ function wireEvents() {
     ui.displayWinner = null;
     ui.summaryDismissedRound = -1;
     const seat = e.target.value === "watch" ? null : "south";
-    if (seat === null) ui.revealHands = true;
+    if (seat === null) {
+      ui.revealAutoFromWatch = !ui.revealHands;
+      ui.revealHands = true;
+    } else if (ui.revealAutoFromWatch) {
+      ui.revealHands = false;
+      ui.revealAutoFromWatch = false;
+    }
     try {
       const nextState = await rpc("set_human_seat", { seat });
       if (epoch !== ui.stateEpoch) return;

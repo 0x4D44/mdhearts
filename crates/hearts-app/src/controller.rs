@@ -237,6 +237,16 @@ impl GameController {
         this
     }
 
+    pub fn new_with_seed_and_direction(
+        seed: Option<u64>,
+        starting: PlayerPosition,
+        direction: PassingDirection,
+    ) -> Self {
+        let seed_val = seed.unwrap_or_else(rand::random);
+        let match_state = MatchState::with_seed_round_direction(seed_val, 1, direction, starting);
+        Self::new_from_match_state(match_state)
+    }
+
     pub fn new_from_match_state(match_state: hearts_core::game::match_state::MatchState) -> Self {
         let mut unseen_tracker = UnseenTracker::new();
         unseen_tracker.reset_for_round(match_state.round());
