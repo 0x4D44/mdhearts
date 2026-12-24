@@ -247,16 +247,18 @@ impl GameController {
         Self::new_from_match_state(match_state)
     }
 
-    pub fn new_from_match_state(match_state: hearts_core::game::match_state::MatchState) -> Self {
-        let mut unseen_tracker = UnseenTracker::new();
-        let round_start_scores = *match_state.round_start_scores();
+    pub(crate) fn replay_tracker_for_round(
+        unseen_tracker: &mut UnseenTracker,
+        round: &RoundState,
+        round_start_scores: &ScoreBoard,
+    ) {
         let mut replay_totals = [0u8; 4];
         let mut replay_tricks_won = [0u8; 4];
         let mut replay_high_wins = [0u8; 4];
         let mut replay_cards_played = 0usize;
         // Interleave public `MoonState` updates per trick during tracker replay so
         // Rules 3/4/5/8 observe the exact same `MoonState` as live play.
-        unseen_tracker.reset_for_round_with_hook(match_state.round(), |tracker, trick, winner| {
+        unseen_tracker.reset_for_round_with_hook(round, |tracker, trick, winner| {
             replay_cards_played += trick.plays().len();
             let penalties = trick.penalty_total();
             replay_totals[winner.index()] = replay_totals[winner.index()].saturating_add(penalties);
@@ -271,7 +273,7 @@ impl GameController {
             }
             Self::update_moon_states_step(
                 tracker,
-                &round_start_scores,
+                round_start_scores,
                 replay_totals,
                 replay_tricks_won,
                 replay_high_wins,
@@ -280,13 +282,39 @@ impl GameController {
                 penalties,
             );
         });
+    }
 
-        // Replay any already-submitted pass selections during the Passing phase.
-        if let RoundPhase::Passing(ps) = match_state.round().phase() {
-            let dir = match_state.passing_direction();
-            for seat in PlayerPosition::LOOP {
-                if let Some(cards) = ps.submissions()[seat.index()] {
-                    unseen_tracker.note_pass_selection(seat, dir.target(seat), cards);
+    pub fn new_from_match_state(match_state: hearts_core::game::match_state::MatchState) -> Self {
+        let mut unseen_tracker = UnseenTracker::new();
+        let round_start_scores = *match_state.round_start_scores();
+        Self::replay_tracker_for_round(
+            &mut unseen_tracker,
+            match_state.round(),
+            &round_start_scores,
+        );
+
+        // Replay pass knowledge: in-progress submissions during Passing or
+        // resolved passes during Playing.
+        let dir = match_state.passing_direction();
+        if dir.requires_selection() {
+            match match_state.round().phase() {
+                RoundPhase::Passing(ps) => {
+                    for seat in PlayerPosition::LOOP {
+                        if let Some(cards) = ps.submissions()[seat.index()] {
+                            unseen_tracker.note_pass_selection(seat, dir.target(seat), cards);
+                        }
+                    }
+                }
+                RoundPhase::Playing => {
+                    if let Some(passes) = match_state.round().resolved_passes() {
+                        for seat in PlayerPosition::LOOP {
+                            unseen_tracker.note_pass_selection(
+                                seat,
+                                dir.target(seat),
+                                passes[seat.index()],
+                            );
+                        }
+                    }
                 }
             }
         }

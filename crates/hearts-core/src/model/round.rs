@@ -17,6 +17,7 @@ pub struct RoundState {
     passing_direction: PassingDirection,
     phase: RoundPhase,
     hearts_broken: bool,
+    resolved_passes: Option<[[Card; 3]; 4]>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,7 @@ impl RoundState {
             passing_direction,
             phase,
             hearts_broken,
+            resolved_passes: None,
         }
     }
 
@@ -97,6 +99,7 @@ impl RoundState {
             passing_direction,
             phase,
             hearts_broken: false,
+            resolved_passes: None,
         }
     }
 
@@ -106,6 +109,14 @@ impl RoundState {
 
     pub fn phase(&self) -> &RoundPhase {
         &self.phase
+    }
+
+    pub fn resolved_passes(&self) -> Option<&[[Card; 3]; 4]> {
+        self.resolved_passes.as_ref()
+    }
+
+    pub fn set_resolved_passes(&mut self, resolved_passes: Option<[[Card; 3]; 4]>) {
+        self.resolved_passes = resolved_passes;
     }
 
     pub fn hand(&self, seat: PlayerPosition) -> &Hand {
@@ -165,7 +176,14 @@ impl RoundState {
             return Err(PassingError::Incomplete);
         }
 
+        let mut resolved = [[Card::new(Rank::Two, Suit::Clubs); 3]; 4];
+        for seat in PlayerPosition::LOOP {
+            resolved[seat.index()] =
+                state.submissions()[seat.index()].ok_or(PassingError::Incomplete)?;
+        }
+
         state.apply(&mut self.hands)?;
+        self.resolved_passes = Some(resolved);
         // After passes are applied, the holder of the Two of Clubs may change.
         // Ensure the first trick leader follows the current 2C holder, as per Hearts rules.
         let two_of_clubs = Card::new(Rank::Two, Suit::Clubs);

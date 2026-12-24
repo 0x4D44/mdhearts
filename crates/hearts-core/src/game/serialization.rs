@@ -36,6 +36,8 @@ pub struct RoundSnapshot {
     pub phase: RoundPhaseSnapshot,
     pub hearts_broken: bool,
     pub starting_player: PlayerPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_passes: Option<[[String; 3]; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -264,12 +266,22 @@ impl MatchSnapshot {
         } else {
             let post = *state.scores().standings();
             if let Some(start) = self.round_start_scores {
+                let mut delta = [0u32; 4];
                 for i in 0..4 {
                     if start[i] > post[i] {
                         return Err(format!(
                             "round_start_scores {start:?} exceeds scores {post:?} for seat {i}"
                         ));
                     }
+                    delta[i] = post[i] - start[i];
+                }
+                let is_normal_hand = delta.iter().map(|&d| u64::from(d)).sum::<u64>() == 26;
+                let is_moon_hand =
+                    delta.iter().filter(|&&d| d == 26).count() == 3 && delta.contains(&0);
+                if !is_normal_hand && !is_moon_hand {
+                    return Err(format!(
+                        "round_start_scores {start:?} to scores {post:?} has invalid round delta {delta:?} (expected sum 26 or moon 3x26 + 0)"
+                    ));
                 }
                 let mut start_board = ScoreBoard::new();
                 start_board.set_totals(start);
@@ -342,6 +354,10 @@ impl RoundSnapshot {
             }
         };
 
+        let resolved_passes = round
+            .resolved_passes()
+            .map(|passes| std::array::from_fn(|seat_idx| passes[seat_idx].map(card_to_string)));
+
         RoundSnapshot {
             hands,
             current_trick,
@@ -349,6 +365,7 @@ impl RoundSnapshot {
             phase,
             hearts_broken: round.hearts_broken(),
             starting_player: round.starting_player(),
+            resolved_passes,
         }
     }
 
@@ -463,6 +480,47 @@ impl RoundSnapshot {
 
         match self.phase {
             RoundPhaseSnapshot::Playing => {
+                let parsed_resolved_passes = if let Some(raw_passes) = self.resolved_passes {
+                    if !passing_direction.requires_selection() {
+                        return Err(
+                            "resolved_passes cannot be set when passing_direction is Hold"
+                                .to_string(),
+                        );
+                    }
+                    let mut seen_passed = HashSet::new();
+                    let mut parsed = [[Card::new(Rank::Two, Suit::Clubs); 3]; 4];
+                    for (seat_idx, [c0, c1, c2]) in raw_passes.into_iter().enumerate() {
+                        let cards = [
+                            parse_card(&c0).ok_or_else(|| {
+                                format!(
+                                    "invalid card '{c0}' in resolved_passes for seat {seat_idx}"
+                                )
+                            })?,
+                            parse_card(&c1).ok_or_else(|| {
+                                format!(
+                                    "invalid card '{c1}' in resolved_passes for seat {seat_idx}"
+                                )
+                            })?,
+                            parse_card(&c2).ok_or_else(|| {
+                                format!(
+                                    "invalid card '{c2}' in resolved_passes for seat {seat_idx}"
+                                )
+                            })?,
+                        ];
+                        for card in cards {
+                            if !seen_passed.insert(card) {
+                                return Err(format!(
+                                    "duplicate card '{card}' in resolved_passes for seat {seat_idx}"
+                                ));
+                            }
+                        }
+                        parsed[seat_idx] = cards;
+                    }
+                    Some(parsed)
+                } else {
+                    None
+                };
+
                 for seat in PlayerPosition::LOOP.iter().copied() {
                     let in_current = usize::from(
                         current_trick
@@ -487,7 +545,19 @@ impl RoundSnapshot {
                             self.starting_player
                         ));
                     }
-                    return Ok(RoundState::from_hands_with_state(
+                    if let Some(passes) = parsed_resolved_passes {
+                        for seat in PlayerPosition::LOOP {
+                            let target = passing_direction.target(seat);
+                            for card in passes[seat.index()] {
+                                if !hands[target.index()].contains(card) {
+                                    return Err(format!(
+                                        "resolved_passes card '{card}' from {seat:?} is not in recipient {target:?}'s post-pass hand"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let mut round = RoundState::from_hands_with_state(
                         hands,
                         self.starting_player,
                         passing_direction,
@@ -495,7 +565,9 @@ impl RoundSnapshot {
                         current_trick,
                         trick_history,
                         self.hearts_broken,
-                    ));
+                    );
+                    round.set_resolved_passes(parsed_resolved_passes);
+                    return Ok(round);
                 }
 
                 // Reconstruct each seat's 13-card post-pass hand and replay every play
@@ -514,6 +586,18 @@ impl RoundSnapshot {
                     sort_cards(cards);
                 }
                 let initial_hands: [Hand; 4] = initial_cards.map(Hand::with_cards);
+                if let Some(passes) = parsed_resolved_passes {
+                    for seat in PlayerPosition::LOOP {
+                        let target = passing_direction.target(seat);
+                        for card in passes[seat.index()] {
+                            if !initial_hands[target.index()].contains(card) {
+                                return Err(format!(
+                                    "resolved_passes card '{card}' from {seat:?} is not in recipient {target:?}'s post-pass hand"
+                                ));
+                            }
+                        }
+                    }
+                }
                 let mut replayed = RoundState::from_hands_with_state(
                     initial_hands,
                     self.starting_player,
@@ -548,9 +632,13 @@ impl RoundSnapshot {
                         replayed.hearts_broken()
                     ));
                 }
+                replayed.set_resolved_passes(parsed_resolved_passes);
                 Ok(replayed)
             }
             RoundPhaseSnapshot::Passing { submissions } => {
+                if self.resolved_passes.is_some() {
+                    return Err("Passing phase cannot have resolved_passes".to_string());
+                }
                 if !passing_direction.requires_selection() {
                     return Err(
                         "cannot restore Passing phase with PassingDirection::Hold".to_string()
@@ -1485,7 +1573,7 @@ mod tests {
         );
 
         // 3. Valid tiebreaker pre-round scores (tied lowest at >= 100) must be accepted.
-        let mut tiebreaker = base_legacy;
+        let mut tiebreaker = base_legacy.clone();
         tiebreaker.round_start_scores = Some([100, 100, 105, 110]);
         tiebreaker.scores = [100, 113, 118, 110];
         tiebreaker.match_winner = Some(PlayerPosition::North);
@@ -1496,6 +1584,186 @@ mod tests {
         assert_eq!(
             restored.round_start_scores().standings(),
             &[100, 100, 105, 110]
+        );
+
+        // 4. Valid normal round (+26 total delta) must be accepted.
+        let mut normal_delta = base_legacy.clone();
+        normal_delta.round_start_scores = Some([80, 40, 60, 70]);
+        normal_delta.scores = [100, 42, 64, 70]; // delta = [20, 2, 4, 0], sum = 26
+        normal_delta.match_winner = Some(PlayerPosition::East);
+        let restored_normal = normal_delta
+            .try_restore_full()
+            .expect("valid +26 normal round delta should restore");
+        assert_eq!(
+            restored_normal.round_start_scores().standings(),
+            &[80, 40, 60, 70]
+        );
+
+        // 5. Valid shoot-the-moon round (3x26 + 0 delta) must be accepted.
+        let mut moon_delta = base_legacy.clone();
+        moon_delta.round_start_scores = Some([75, 40, 60, 70]);
+        moon_delta.scores = [101, 40, 86, 96]; // delta = [26, 0, 26, 26]
+        moon_delta.match_winner = Some(PlayerPosition::East);
+        let restored_moon = moon_delta
+            .try_restore_full()
+            .expect("valid moon (3x26 + 0) round delta should restore");
+        assert_eq!(
+            restored_moon.round_start_scores().standings(),
+            &[75, 40, 60, 70]
+        );
+
+        // 6. Invalid +1 round delta must be rejected.
+        let mut plus_one = base_legacy.clone();
+        plus_one.round_start_scores = Some([99, 40, 60, 70]);
+        plus_one.scores = [100, 40, 60, 70]; // delta = [1, 0, 0, 0]
+        plus_one.match_winner = Some(PlayerPosition::East);
+        assert!(
+            plus_one.try_restore_full().is_err(),
+            "+1 round delta must be rejected for round: None"
+        );
+
+        // 7. Invalid +280 round delta must be rejected.
+        let mut plus_280 = base_legacy;
+        plus_280.round_start_scores = Some([20, 40, 60, 70]);
+        plus_280.scores = [100, 120, 120, 130]; // delta = [80, 80, 60, 60], sum = 280
+        plus_280.match_winner = Some(PlayerPosition::North);
+        assert!(
+            plus_280.try_restore_full().is_err(),
+            "+280 round delta must be rejected for round: None"
+        );
+    }
+
+    #[test]
+    fn resolved_passes_snapshot_roundtrip_and_validation() {
+        let mut state = MatchState::with_seed_round_direction(
+            901,
+            1,
+            PassingDirection::Left,
+            PlayerPosition::North,
+        );
+        let mut expected_passes = [[Card::new(Rank::Two, Suit::Clubs); 3]; 4];
+        for seat in PlayerPosition::LOOP {
+            let cards = [
+                state.round().hand(seat).cards()[0],
+                state.round().hand(seat).cards()[1],
+                state.round().hand(seat).cards()[2],
+            ];
+            expected_passes[seat.index()] = cards;
+            state.round_mut().submit_pass(seat, cards).unwrap();
+        }
+        state.round_mut().resolve_passes().unwrap();
+        assert_eq!(state.round().resolved_passes(), Some(&expected_passes));
+
+        // Play 2 tricks mid-round so some passed cards may already be played.
+        for _ in 0..8 {
+            let round = state.round();
+            let seat = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(seat);
+            state.round_mut().play_card(seat, legal[0]).unwrap();
+        }
+
+        let json = MatchSnapshot::to_json_full(&state).unwrap();
+        let snap = MatchSnapshot::from_json(&json).unwrap();
+        assert!(snap.round.as_ref().unwrap().resolved_passes.is_some());
+        let restored = snap.clone().try_restore_full().expect("valid roundtrip");
+        assert_eq!(restored.round().resolved_passes(), Some(&expected_passes));
+
+        // Legacy snapshot without resolved_passes remains 100% backward-compatible.
+        let mut legacy = snap.clone();
+        legacy.round.as_mut().unwrap().resolved_passes = None;
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("resolved_passes"));
+        let restored_legacy = MatchSnapshot::from_json(&legacy_json)
+            .unwrap()
+            .try_restore_full()
+            .expect("legacy snapshot without resolved_passes must restore");
+        assert_eq!(restored_legacy.round().resolved_passes(), None);
+
+        // Duplicate card across resolved_passes must be rejected.
+        let mut dup_snap = snap.clone();
+        let rp = dup_snap
+            .round
+            .as_mut()
+            .unwrap()
+            .resolved_passes
+            .as_mut()
+            .unwrap();
+        rp[1][0] = rp[0][0].clone();
+        assert!(
+            dup_snap.try_restore_full().is_err(),
+            "duplicate card in resolved_passes must be rejected"
+        );
+
+        // Invalid card string in resolved_passes must be rejected.
+        let mut bad_card_snap = snap.clone();
+        bad_card_snap
+            .round
+            .as_mut()
+            .unwrap()
+            .resolved_passes
+            .as_mut()
+            .unwrap()[0][0] = "ZZ".to_string();
+        assert!(
+            bad_card_snap.try_restore_full().is_err(),
+            "invalid card in resolved_passes must be rejected"
+        );
+
+        // Card not in recipient's post-pass hand must be rejected (swap North's pass with South's pass).
+        let mut wrong_recipient = snap;
+        wrong_recipient
+            .round
+            .as_mut()
+            .unwrap()
+            .resolved_passes
+            .as_mut()
+            .unwrap()
+            .swap(0, 2);
+        assert!(
+            wrong_recipient.try_restore_full().is_err(),
+            "resolved_passes card not in target's post-pass hand must be rejected"
+        );
+
+        // resolved_passes on a Passing-phase snapshot must be rejected.
+        let passing_state = MatchState::with_seed_round_direction(
+            902,
+            1,
+            PassingDirection::Left,
+            PlayerPosition::North,
+        );
+        let mut bad_passing = MatchSnapshot::capture_full(&passing_state);
+        bad_passing.round.as_mut().unwrap().resolved_passes = Some([
+            ["2C".into(), "3C".into(), "4C".into()],
+            ["5C".into(), "6C".into(), "7C".into()],
+            ["8C".into(), "9C".into(), "10C".into()],
+            ["JC".into(), "QC".into(), "KC".into()],
+        ]);
+        assert!(
+            bad_passing.try_restore_full().is_err(),
+            "Passing phase with resolved_passes must be rejected"
+        );
+
+        // resolved_passes on a Hold-direction snapshot must be rejected.
+        let hold_state = MatchState::with_seed_round_direction(
+            903,
+            4,
+            PassingDirection::Hold,
+            PlayerPosition::North,
+        );
+        let mut bad_hold = MatchSnapshot::capture_full(&hold_state);
+        bad_hold.round.as_mut().unwrap().resolved_passes = Some([
+            ["2C".into(), "3C".into(), "4C".into()],
+            ["5C".into(), "6C".into(), "7C".into()],
+            ["8C".into(), "9C".into(), "10C".into()],
+            ["JC".into(), "QC".into(), "KC".into()],
+        ]);
+        assert!(
+            bad_hold.try_restore_full().is_err(),
+            "Hold direction with resolved_passes must be rejected"
         );
     }
 }

@@ -11,8 +11,38 @@ use hearts_core::model::round::{RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
 use hearts_core::model::trick::Trick;
+use std::ffi::OsString;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use web_time::{Duration, Instant};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 fn build_midgame_round(seed: u64, tricks_played: usize) -> (PlayerPosition, RoundState) {
     let deck = Deck::shuffled_with_seed(seed);
@@ -125,6 +155,7 @@ fn met_exact_terminal_ties_symmetry_and_monotonicity() {
 
 #[test]
 fn endgame_met_gladly_takes_three_points_to_lock_match_win() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Base scores: North=60, East=88, South=92, West=75.
     // 2 tricks left, North leads with A♥ + 2♣.
     // East has 3♣ + 2♥, South has A♣ + 3♥, West has 4♣ + 4♥.
@@ -331,6 +362,7 @@ fn endgame_met_gladly_takes_three_points_to_lock_match_win() {
 
 #[test]
 fn pass_pimc_16_candidates_three_stage_determinism_and_min_worlds_guard() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let deck = Deck::shuffled_with_seed(20261218);
     let round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Left);
     let mut tracker = UnseenTracker::new();
@@ -368,22 +400,26 @@ fn pass_pimc_16_candidates_three_stage_determinism_and_min_worlds_guard() {
     }
     assert_eq!(scored.len(), 18);
 
-    let p1 = choose_pass_pimc_scored(&ctx, &scored, None).expect("16-cand pass pick 1");
-    let p2 = choose_pass_pimc_scored(&ctx, &scored, None).expect("16-cand pass pick 2");
-    assert_eq!(
-        p1, p2,
-        "16-candidate 3-stage Pass PIMC must be deterministic"
-    );
-    assert!(
-        scored[..16].iter().any(|(t, _)| *t == p1),
-        "picked triple must be among the first 16 accepted candidates"
-    );
+    {
+        let _det_guard = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
 
-    // Also verify unscored choose_pass_pimc signature stays intact
-    let unscored: Vec<[Card; 3]> = scored.iter().take(12).map(|(t, _)| *t).collect();
-    let u1 = choose_pass_pimc(&ctx, &unscored).expect("unscored 12-cand pass");
-    let u2 = choose_pass_pimc(&ctx, &unscored).expect("unscored 12-cand pass repeat");
-    assert_eq!(u1, u2);
+        let p1 = choose_pass_pimc_scored(&ctx, &scored, None).expect("16-cand pass pick 1");
+        let p2 = choose_pass_pimc_scored(&ctx, &scored, None).expect("16-cand pass pick 2");
+        assert_eq!(
+            p1, p2,
+            "16-candidate 3-stage Pass PIMC must be deterministic"
+        );
+        assert!(
+            scored[..16].iter().any(|(t, _)| *t == p1),
+            "picked triple must be among the first 16 accepted candidates"
+        );
+
+        // Also verify unscored choose_pass_pimc signature stays intact
+        let unscored: Vec<[Card; 3]> = scored.iter().take(12).map(|(t, _)| *t).collect();
+        let u1 = choose_pass_pimc(&ctx, &unscored).expect("unscored 12-cand pass");
+        let u2 = choose_pass_pimc(&ctx, &unscored).expect("unscored 12-cand pass repeat");
+        assert_eq!(u1, u2);
+    }
 
     // Min-worlds guard: an already-expired or immediately-expiring deadline must return None
     let expired_dl = Instant::now()
@@ -405,6 +441,7 @@ fn pass_pimc_16_candidates_three_stage_determinism_and_min_worlds_guard() {
 
 #[test]
 fn telemetry_utilization_and_active_pimc_config_surface() {
+    let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (seat, round) = build_midgame_round(424242, 3);
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);

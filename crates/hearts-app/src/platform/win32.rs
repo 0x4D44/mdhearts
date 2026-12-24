@@ -508,14 +508,12 @@ pub fn run() -> Result<()> {
 
     let haccel = AccelGuard(init_menu_and_accels(hwnd));
     // Ensure difficulty radiomarks reflect persisted/default state now that menu exists
-    let initial_diff = if std::env::var_os("MDH_BOT_DIFFICULTY").is_none() {
-        load_bot_difficulty().unwrap_or(crate::bot::BotDifficulty::NormalHeuristic)
-    } else {
-        crate::bot::BotDifficulty::from_env()
-    };
+    let initial_diff = bot_difficulty_from_env_override()
+        .or_else(load_bot_difficulty)
+        .unwrap_or(crate::bot::BotDifficulty::NormalHeuristic);
     update_difficulty_menu(hwnd, initial_diff);
     let mut limit_cfg = ThinkConfig::from_env();
-    if std::env::var_os("MDH_THINK_LIMIT_MS").is_none()
+    if think_limit_from_env_override().is_none()
         && let Some(limit) = load_think_limit()
     {
         limit_cfg.max_duration = limit;
@@ -926,7 +924,9 @@ impl AppState {
             cursor_arrow,
             cursor_wait,
         };
-        if std::env::var_os("MDH_BOT_DIFFICULTY").is_none() {
+        if let Some(env_diff) = bot_difficulty_from_env_override() {
+            this.controller.set_bot_difficulty(env_diff);
+        } else {
             match load_bot_difficulty() {
                 Some(saved) => {
                     this.controller.set_bot_difficulty(saved);
@@ -941,7 +941,7 @@ impl AppState {
         if let Some(saved) = load_card_back() {
             this.card_back = saved;
         }
-        if std::env::var_os("MDH_THINK_LIMIT_MS").is_none()
+        if think_limit_from_env_override().is_none()
             && let Some(limit) = load_think_limit()
         {
             let mut config = this.controller.think_config();
@@ -3440,7 +3440,7 @@ Basics:\r
 - Players must follow suit when able; otherwise they may discard any card.\r
 - Hearts may not be led until Hearts are broken (unless you hold only Hearts); the Queen of Spades may be led freely from trick 2 onward.\r
 - Each Heart scores 1 point; the Queen of Spades scores 13 points.\r
-- Capturing all penalty cards (26 points) shoots the moon: everyone else gains 26 points or your own score drops by 26, depending on your house rule.\r
+- Capturing all penalty cards (26 points) shoots the moon: every other player gains 26 points.\r
 - The hand ends after 13 tricks; when a score reaches 100 the match ends and the lowest total wins.\r
 \r
 Tip: Watch the status bar for passing direction and the current trick leader.";
@@ -4338,6 +4338,35 @@ fn save_think_limit(limit: Duration) {
     }
 }
 
+fn parse_bot_difficulty_env(raw: &str) -> Option<crate::bot::BotDifficulty> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "easy" | "legacy" => Some(crate::bot::BotDifficulty::EasyLegacy),
+        "normal" | "default" => Some(crate::bot::BotDifficulty::NormalHeuristic),
+        "hard" | "future" => Some(crate::bot::BotDifficulty::FutureHard),
+        "search" | "lookahead" => Some(crate::bot::BotDifficulty::SearchLookahead),
+        _ => None,
+    }
+}
+
+fn bot_difficulty_from_env_override() -> Option<crate::bot::BotDifficulty> {
+    let raw = std::env::var("MDH_BOT_DIFFICULTY").ok()?;
+    parse_bot_difficulty_env(&raw)
+}
+
+fn parse_think_limit_env(raw: &str) -> Option<Duration> {
+    let ms = raw.trim().parse::<u32>().ok()?;
+    if ms == 0 {
+        Some(Duration::ZERO)
+    } else {
+        Some(Duration::from_millis(u64::from(ms)))
+    }
+}
+
+fn think_limit_from_env_override() -> Option<Duration> {
+    let raw = std::env::var("MDH_THINK_LIMIT_MS").ok()?;
+    parse_think_limit_env(&raw)
+}
+
 fn load_think_limit() -> Option<Duration> {
     unsafe {
         let subkey = string_to_wide_z(REG_SUBKEY_APP);
@@ -4421,6 +4450,31 @@ mod tests {
         assert_eq!(load_think_limit(), Some(Duration::from_secs(7)));
         save_think_limit(Duration::ZERO);
         assert_eq!(load_think_limit(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn empty_or_invalid_env_overrides_fall_back_to_registry() {
+        assert_eq!(super::parse_bot_difficulty_env(""), None);
+        assert_eq!(super::parse_bot_difficulty_env("   "), None);
+        assert_eq!(super::parse_bot_difficulty_env("invalid"), None);
+        assert_eq!(
+            super::parse_bot_difficulty_env("hard"),
+            Some(crate::bot::BotDifficulty::FutureHard)
+        );
+        assert_eq!(
+            super::parse_bot_difficulty_env(" Search "),
+            Some(crate::bot::BotDifficulty::SearchLookahead)
+        );
+
+        assert_eq!(super::parse_think_limit_env(""), None);
+        assert_eq!(super::parse_think_limit_env("   "), None);
+        assert_eq!(super::parse_think_limit_env("not-a-number"), None);
+        assert_eq!(super::parse_think_limit_env("-5"), None);
+        assert_eq!(super::parse_think_limit_env("0"), Some(Duration::ZERO));
+        assert_eq!(
+            super::parse_think_limit_env("5000"),
+            Some(Duration::from_millis(5000))
+        );
     }
 }
 

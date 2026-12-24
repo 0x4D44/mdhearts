@@ -1103,16 +1103,16 @@ function wireEvents() {
     ui.displayWinner = null;
     ui.summaryDismissedRound = -1;
     const seat = e.target.value === "watch" ? null : "south";
-    if (seat === null) {
-      ui.revealAutoFromWatch = !ui.revealHands;
-      ui.revealHands = true;
-    } else if (ui.revealAutoFromWatch) {
-      ui.revealHands = false;
-      ui.revealAutoFromWatch = false;
-    }
     try {
       const nextState = await rpc("set_human_seat", { seat });
       if (epoch !== ui.stateEpoch) return;
+      if (seat === null) {
+        ui.revealAutoFromWatch = !ui.revealHands;
+        ui.revealHands = true;
+      } else if (ui.revealAutoFromWatch) {
+        ui.revealHands = false;
+        ui.revealAutoFromWatch = false;
+      }
       ui.state = nextState;
     } catch (err) {
       if (epoch === ui.stateEpoch) {

@@ -1809,6 +1809,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 ));
             }
 
+            let wrote_to_file = out_path.is_some();
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
                 std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
@@ -1833,7 +1834,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     (sum as f64) / denom
                 }
             };
-            println!(
+            let summary_line = format!(
                 "Summary ({count} matches, mix={mix}): wins N={} ({:.1}%) E={} ({:.1}%) S={} ({:.1}%) W={} ({:.1}%) | avg_scores N={:.2} E={:.2} S={:.2} W={:.2} | avg_rounds={:.2} | moons={}",
                 wins[0],
                 pct(wins[0]),
@@ -1850,15 +1851,25 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 avg(total_rounds),
                 total_moons
             );
+            if wrote_to_file {
+                println!("{summary_line}");
+            } else {
+                eprintln!("{summary_line}");
+            }
             if let Some(path) = telemetry_out {
                 ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
-                println!(
+                let telemetry_line = format!(
                     "Telemetry written to {} (records: {})",
                     path.display(),
                     summary.record_count
                 );
+                if wrote_to_file {
+                    println!("{telemetry_line}");
+                } else {
+                    eprintln!("{telemetry_line}");
+                }
             }
             Ok(CliOutcome::Handled)
         }

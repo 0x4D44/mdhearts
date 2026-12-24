@@ -380,7 +380,7 @@ impl EndgameExport {
         }
 
         let mut tracker = UnseenTracker::new();
-        tracker.reset_for_round(&round);
+        GameController::replay_tracker_for_round(&mut tracker, &round, &scores);
         if let RoundPhase::Passing(ps) = round.phase() {
             for seat in PlayerPosition::LOOP.iter().copied() {
                 if let Some(cards) = ps.submissions()[seat.index()] {
