@@ -232,6 +232,9 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> MoonHandEval {
     let mut has_heart_control = false;
     let mut heart_count = 0usize;
 
+    let is_opening =
+        ctx.round.trick_history().is_empty() && ctx.round.current_trick().plays().is_empty();
+
     for suit in Suit::ALL {
         let mut suit_cards: Vec<Rank> = hand
             .iter()
@@ -292,8 +295,9 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> MoonHandEval {
 
         let mut top_solid = 0usize;
         let mut suit_strict_non_top = 0usize;
+        let mut seen_one_gap_loser = false;
 
-        for (idx, &rank) in suit_cards.iter().enumerate() {
+        for &rank in &suit_cards {
             let higher_out = Rank::ORDERED
                 .iter()
                 .copied()
@@ -306,20 +310,40 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> MoonHandEval {
 
             if higher_out == 0 {
                 top_solid += 1;
-                if suit == Suit::Hearts && idx == 0 {
-                    // Require holding the highest live remaining Heart for true heart boss control.
-                    has_heart_control = true;
-                }
             } else {
                 suit_strict_non_top += 1;
             }
 
-            let is_winner = higher_out == 0 || (higher_out == 1 && suit_len >= 4) || long_running;
+            // When `!long_running` and `higher_out == 1 && suit_len >= 4`, the first card
+            // loses to the unseen higher card (cap missing-Ace winners to at most `suit_len - 1`).
+            let is_winner = if higher_out == 0 || long_running {
+                true
+            } else if higher_out == 1 && suit_len >= 4 {
+                if !seen_one_gap_loser {
+                    seen_one_gap_loser = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
             if is_winner {
                 winners += 1;
             } else {
                 losers += 1;
             }
+        }
+
+        if suit == Suit::Hearts && top_solid >= 1 {
+            // At opening / passing phase, require >= 3 hearts or >= 2 solid top hearts (e.g. A-K♥)
+            // so a bare singleton A♥ never triggers bogus moon control; mid-round keep single live
+            // boss heart valid when few hearts remain.
+            has_heart_control = if is_opening {
+                heart_count >= 3 || (heart_count >= 2 && top_solid >= 2)
+            } else {
+                true
+            };
         }
 
         // Strict losers: cards that are NOT guaranteed top-contiguous winners (`higher_out > 0`),
@@ -480,14 +504,14 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
     // Match-aware late-match gating at my_score >= 75:
     // - When competitive (`my_score <= snapshot.min_score + 20`), suppress marginal moons to
     //   avoid an unnecessary 100-point bust.
-    // - When badly trailing (`my_score > snapshot.min_score + 25` and a rival >= 80 or
+    // - When badly trailing (`my_score > snapshot.min_score + 20` and a rival >= 80 or
     //   `min_score <= 55`), allow desperation moons (`winners >= 7 && losers <= 3`).
     let rival_near_bust = PlayerPosition::LOOP
         .iter()
         .copied()
         .any(|s| s != ctx.seat && ctx.scores.score(s) >= 80);
     let desperation_trailing = my_score >= 75
-        && my_score > snapshot.min_score + 25
+        && my_score > snapshot.min_score + 20
         && (rival_near_bust || snapshot.min_score <= 55);
     if my_score >= 75
         && my_round_penalties == 0

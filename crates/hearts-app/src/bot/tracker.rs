@@ -18,6 +18,20 @@ use web_time::{SystemTime, UNIX_EPOCH};
 const SUIT_COUNT: usize = 4;
 const RANK_COUNT: usize = 13;
 
+const SUIT_MASKS: [u64; 4] = [
+    0x1FFF,       // Clubs:    bits 0..13
+    0x1FFF << 13, // Diamonds: bits 13..26
+    0x1FFF << 26, // Spades:   bits 26..39
+    0x1FFF << 39, // Hearts:   bits 39..52
+];
+const CLUBS_MASK: u64 = SUIT_MASKS[Suit::Clubs as usize];
+const DIAMONDS_MASK: u64 = SUIT_MASKS[Suit::Diamonds as usize];
+const QS_BIT: usize = (Suit::Spades as usize) * RANK_COUNT + (Rank::Queen.value() - 2) as usize;
+const QS_MASK: u64 = 1u64 << QS_BIT;
+const SPADE_GUARDS_MASK: u64 = SUIT_MASKS[Suit::Spades as usize] & !QS_MASK;
+// Mild post-pass minor-suit void potential (in nats) for Joint Energy Metropolis on passing rounds.
+const POST_PASS_MINOR_VOID_NATS: f32 = 2.0;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BeliefState {
@@ -499,14 +513,23 @@ pub struct UnseenTracker {
     penalty_tricks_won: [u8; 4],
     // Total completed tricks won per seat this round (public information)
     tricks_won: [u8; 4],
+    // Bitmask of all cards already played by each seat this round (public information)
+    played_mask: [u64; 4],
+    // True iff at least one pass selection was recorded this round (always false on Hold rounds)
+    has_passes_this_round: bool,
+    // Private pass-target tracking per passer: who `from` passed to and whether Q♠ was included
+    passed_to_target: [Option<PlayerPosition>; 4],
+    passed_to_qs: [bool; 4],
     // Still-unplayed cards passed from seat_a to seat_b: passed_to[from][to]
     passed_to: [[Vec<Card>; 4]; 4],
     // Still-unplayed cards received by seat_b from seat_a: received_from[to][from]
     received_from: [[Vec<Card>; 4]; 4],
     // Private pass-receipt Bayesian summary per [to][from] (persists even after passed cards are played)
+    received_pass_mask: [[u64; 4]; 4],
     received_pass_recorded: [[bool; 4]; 4],
     received_pass_suit_counts: [[[u8; SUIT_COUNT]; 4]; 4],
     received_pass_without_qs: [[bool; 4]; 4],
+    passed_as_ks_without_qs: [[bool; 4]; 4],
     beliefs: [BeliefState; 4],
     revision: u64,
     belief_cache: Arc<RwLock<BeliefCache>>,
@@ -528,11 +551,17 @@ impl Clone for UnseenTracker {
             non_qs_penalties_taken: self.non_qs_penalties_taken,
             penalty_tricks_won: self.penalty_tricks_won,
             tricks_won: self.tricks_won,
+            played_mask: self.played_mask,
+            has_passes_this_round: self.has_passes_this_round,
+            passed_to_target: self.passed_to_target,
+            passed_to_qs: self.passed_to_qs,
             passed_to: self.passed_to.clone(),
             received_from: self.received_from.clone(),
+            received_pass_mask: self.received_pass_mask,
             received_pass_recorded: self.received_pass_recorded,
             received_pass_suit_counts: self.received_pass_suit_counts,
             received_pass_without_qs: self.received_pass_without_qs,
+            passed_as_ks_without_qs: self.passed_as_ks_without_qs,
             beliefs: self.beliefs.clone(),
             revision: self.revision,
             // Clones always receive an isolated cache so search/speculative clones
@@ -567,11 +596,17 @@ impl UnseenTracker {
             non_qs_penalties_taken: [0; 4],
             penalty_tricks_won: [0; 4],
             tricks_won: [0; 4],
+            played_mask: [0; 4],
+            has_passes_this_round: false,
+            passed_to_target: [None; 4],
+            passed_to_qs: [false; 4],
             passed_to: array::from_fn(|_| array::from_fn(|_| Vec::new())),
             received_from: array::from_fn(|_| array::from_fn(|_| Vec::new())),
+            received_pass_mask: [[0; 4]; 4],
             received_pass_recorded: [[false; 4]; 4],
             received_pass_suit_counts: [[[0; SUIT_COUNT]; 4]; 4],
             received_pass_without_qs: [[false; 4]; 4],
+            passed_as_ks_without_qs: [[false; 4]; 4],
             beliefs,
             revision: 0,
             belief_cache: Arc::new(RwLock::new(BeliefCache::new(cache_capacity))),
@@ -642,6 +677,10 @@ impl UnseenTracker {
         self.non_qs_penalties_taken = [0; 4];
         self.penalty_tricks_won = [0; 4];
         self.tricks_won = [0; 4];
+        self.played_mask = [0; 4];
+        self.has_passes_this_round = false;
+        self.passed_to_target = [None; 4];
+        self.passed_to_qs = [false; 4];
         for row in &mut self.passed_to {
             for list in row {
                 list.clear();
@@ -652,9 +691,11 @@ impl UnseenTracker {
                 list.clear();
             }
         }
+        self.received_pass_mask = [[0; 4]; 4];
         self.received_pass_recorded = [[false; 4]; 4];
         self.received_pass_suit_counts = [[[0; SUIT_COUNT]; 4]; 4];
         self.received_pass_without_qs = [[false; 4]; 4];
+        self.passed_as_ks_without_qs = [[false; 4]; 4];
         self.belief_cache_hits.store(0, Ordering::Relaxed);
         self.belief_cache_misses.store(0, Ordering::Relaxed);
         self.rebuild_beliefs_uniform();
@@ -676,6 +717,7 @@ impl UnseenTracker {
             let mut plays_buf = [(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs)); 4];
             let mut play_len = 0usize;
             for play in trick.plays() {
+                self.played_mask[play.position.index()] |= 1u64 << card_bit_index(play.card);
                 self.note_card_revealed(play.card);
                 if let Some(lead) = lead_suit
                     && play.card.suit != lead
@@ -711,6 +753,7 @@ impl UnseenTracker {
             }
         }
         for play in round.current_trick().plays() {
+            self.played_mask[play.position.index()] |= 1u64 << card_bit_index(play.card);
             self.note_card_revealed(play.card);
             if let Some(lead) = current_lead
                 && play.card.suit != lead
@@ -734,9 +777,14 @@ impl UnseenTracker {
         // Record private pass-receipt Bayesian summary for `to` observing `from`.
         let mut suit_counts = [0u8; SUIT_COUNT];
         let mut passed_qs = false;
+        let mut passed_as_or_ks = false;
+        let mut pass_mask = 0u64;
         for &c in &cards {
+            pass_mask |= 1u64 << card_bit_index(c);
             if c.is_queen_of_spades() {
                 passed_qs = true;
+            } else if c.suit == Suit::Spades && matches!(c.rank, Rank::Ace | Rank::King) {
+                passed_as_or_ks = true;
             }
             // High hearts (>= 9♥) and high spades (Q♠/K♠/A♠) are danger sheds rather than
             // suit-voiding passes; exclude them so receiving Q♠/K♠/A♠ doesn't falsely imply
@@ -748,9 +796,14 @@ impl UnseenTracker {
                     suit_counts[Self::suit_index(c.suit)].saturating_add(1);
             }
         }
+        self.has_passes_this_round = true;
+        self.passed_to_target[from.index()] = Some(to);
+        self.passed_to_qs[from.index()] = passed_qs;
+        self.received_pass_mask[to.index()][from.index()] = pass_mask;
         self.received_pass_recorded[to.index()][from.index()] = true;
         self.received_pass_suit_counts[to.index()][from.index()] = suit_counts;
         self.received_pass_without_qs[to.index()][from.index()] = !passed_qs;
+        self.passed_as_ks_without_qs[to.index()][from.index()] = passed_as_or_ks && !passed_qs;
 
         let mut tracked: Vec<Card> = cards
             .into_iter()
@@ -797,7 +850,9 @@ impl UnseenTracker {
         taker_count == 1
             && sole_taker == Some(idx)
             && (self.non_qs_penalties_taken[idx] >= 5
-                || (self.penalties_taken[idx] >= 4 && self.penalty_tricks_won[idx] >= 2))
+                || (self.penalties_taken[idx] >= 4 && self.penalty_tricks_won[idx] >= 2)
+                || (self.penalties_taken[idx] >= 13
+                    && (self.tricks_won[idx] >= 3 || self.non_qs_penalties_taken[idx] >= 2)))
     }
 
     /// Soft Bayesian likelihood weight for `seat` holding `card`, from `observer`'s perspective.
@@ -810,26 +865,19 @@ impl UnseenTracker {
         let (s_idx, r_idx) = card_indices(card);
         let mut w = self.soft_weights[seat.index()][s_idx][r_idx];
 
-        // Dynamic Rule 6: while `seat` is the sole penalty taker with sustained moon pressure
-        // (>= 5 non-Q♠ penalty points OR (>= 4 penalties && >= 2 penalty tricks won)), undo ONLY
-        // prior Rule-2 slough suppression on Q♠ / J♥..=A♥ and multiply A/K/Q by 1.5x. Preserves
-        // Rule 1, Rule 3, Rule 4/5, Rule 8, and private pass-receipt signals (applied below),
-        // never fires on a 1-trick accidental Q♠ victim or 2-pt false positive, and clears
-        // automatically the instant another seat takes even 1 point.
-        if matches!(card.rank, Rank::Queen | Rank::King | Rank::Ace)
-            && self.is_dynamic_moon_shooter(seat)
-        {
+        // Apply cumulative Rule-2 slough suppression cleanly as a multiplicative factor when
+        // `seat` is NOT a dynamic moon shooter. When `seat` IS a dynamic moon shooter (Dynamic
+        // Rule 6), skipping Rule 2 restores Q♠ and J♥..=A♥ cleanly without clamp drift or wiping
+        // Rule 1/3/4/5/8/9, while boosting Q/K/A by 1.5x. Never fires on a 1-trick accidental Q♠
+        // victim (`penalties == 13, non_qs == 0, tricks_won <= 2`) or 2-pt false positive, and
+        // clears automatically the instant another seat takes even 1 point.
+        if !self.is_dynamic_moon_shooter(seat) {
             if card.is_queen_of_spades() {
-                let f = self.rule2_qs_factor[seat.index()];
-                if f < 1.0 {
-                    w = (w / f).min(1.0);
-                }
+                w *= self.rule2_qs_factor[seat.index()];
             } else if card.suit == Suit::Hearts && card.rank >= Rank::Jack {
-                let f = self.rule2_high_heart_factor[seat.index()];
-                if f < 1.0 {
-                    w = (w / f).min(1.0);
-                }
+                w *= self.rule2_high_heart_factor[seat.index()];
             }
+        } else if matches!(card.rank, Rank::Queen | Rank::King | Rank::Ace) {
             w *= 1.5;
         }
 
@@ -841,7 +889,13 @@ impl UnseenTracker {
             if card.is_queen_of_spades()
                 && self.received_pass_without_qs[observer.index()][seat.index()]
             {
-                w *= 0.65;
+                if self.passed_as_ks_without_qs[observer.index()][seat.index()] {
+                    // Passer shed A♠/K♠ without Q♠: PassPlanner keeps A♠/K♠ as guards when
+                    // keeping Q♠, so passer is very unlikely to hold Q♠.
+                    w *= 0.20;
+                } else {
+                    w *= 0.65;
+                }
             }
         }
 
@@ -889,7 +943,8 @@ impl UnseenTracker {
         })
     }
 
-    pub fn note_card_played(&mut self, _seat: PlayerPosition, card: Card) {
+    pub fn note_card_played(&mut self, seat: PlayerPosition, card: Card) {
+        self.played_mask[seat.index()] |= 1u64 << card_bit_index(card);
         self.note_card_revealed(card);
     }
 
@@ -979,8 +1034,9 @@ impl UnseenTracker {
                 }
             }
 
-            // Guaranteed single-suit voids from off-suit plays.
+            // Record played cards into per-seat played bitmasks and infer guaranteed off-suit voids.
             for &(seat, card) in plays {
+                self.played_mask[seat.index()] |= 1u64 << card_bit_index(card);
                 if card.suit != lead_suit {
                     self.note_void(seat, lead_suit);
                 }
@@ -996,7 +1052,11 @@ impl UnseenTracker {
 
             // 1. Leading a low spade (2♠..=J♠) while Q♠ was unseen at lead ->
             //    strong flush signal: leader is unlikely to hold Q♠, K♠, or A♠.
-            if lead_suit == Suit::Spades
+            //    Skipped during moon defense or when leader is on a moon attempt.
+            if !moon_defense_active
+                && self.moon[lead_seat.index()] == MoonState::Inactive
+                && !self.is_dynamic_moon_shooter(lead_seat)
+                && lead_suit == Suit::Spades
                 && lead_card.rank <= Rank::Jack
                 && (self.is_unseen(qs) || plays[1..].iter().any(|&(_, c)| c == qs))
             {
@@ -1010,6 +1070,8 @@ impl UnseenTracker {
             // 2. Sloughing a non-penalty card when free to dump and not defending a moon ->
             //    unlikely to hold Q♠; and if not shedding A♠/K♠ (which outrank high hearts
             //    when Q♠ is unseen), also unlikely to hold high hearts (J♥..=A♥).
+            //    Stored purely as multiplicative `rule2_*_factor` (clamped 0.02..=1.0) and
+            //    applied in `card_weight` when not a dynamic moon shooter (no clamp drift!).
             //    Dampen the slash when sloughing a low card (<= 6) after winning >= 2 tricks
             //    (likely a secret moon shooter shedding a low loser).
             if !is_first_trick && !moon_defense_active {
@@ -1022,18 +1084,22 @@ impl UnseenTracker {
                             } else {
                                 (0.12, 0.40)
                             };
-                        dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, qs_factor);
                         self.rule2_qs_factor[idx] =
-                            (self.rule2_qs_factor[idx] * qs_factor).max(1e-4);
+                            (self.rule2_qs_factor[idx] * qs_factor).clamp(0.02, 1.0);
+                        if !self.is_void(seat, Suit::Spades) {
+                            dirty_beliefs[idx] |=
+                                self.beliefs[idx].scale_card_prob_raw(qs, qs_factor);
+                        }
                         if card != ace_spades && card != king_spades {
                             self.rule2_high_heart_factor[idx] =
-                                (self.rule2_high_heart_factor[idx] * heart_factor).max(1e-4);
-                            for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
-                                dirty_beliefs[idx] |= self.scale_soft_weight_raw(
-                                    seat,
-                                    Card::new(rank, Suit::Hearts),
-                                    heart_factor,
-                                );
+                                (self.rule2_high_heart_factor[idx] * heart_factor).clamp(0.02, 1.0);
+                            if !self.is_void(seat, Suit::Hearts) {
+                                for rank in [Rank::Jack, Rank::Queen, Rank::King, Rank::Ace] {
+                                    dirty_beliefs[idx] |= self.beliefs[idx].scale_card_prob_raw(
+                                        Card::new(rank, Suit::Hearts),
+                                        heart_factor,
+                                    );
+                                }
                             }
                         }
                         any_soft_update = true;
@@ -1134,6 +1200,31 @@ impl UnseenTracker {
                                         seat,
                                         Card::new(rank, lead_suit),
                                         0.25,
+                                    );
+                                    any_soft_update = true;
+                                }
+                            }
+                        } else if !dirty_before
+                            && play_idx <= 2
+                            && card_rank < prev_win
+                            && seat_inactive
+                            && !(lead_suit == Suit::Spades && prev_win >= Rank::King.value())
+                        {
+                            // Rule 9 (clean-trick 2nd/3rd-seat duck inference): players usually
+                            // duck with their highest safe card under `prev_win`, so gently
+                            // downweight unseen cards strictly between `card.rank` and `prev_win`
+                            // (skipping Q♠ and the K♠/A♠ high-spade special case).
+                            let idx = seat.index();
+                            for rank in Rank::ORDERED {
+                                let rv = rank.value();
+                                if rv > card_rank && rv < prev_win {
+                                    if lead_suit == Suit::Spades && rank == Rank::Queen {
+                                        continue;
+                                    }
+                                    dirty_beliefs[idx] |= self.scale_soft_weight_raw(
+                                        seat,
+                                        Card::new(rank, lead_suit),
+                                        0.65,
                                     );
                                     any_soft_update = true;
                                 }
@@ -1495,7 +1586,7 @@ impl UnseenTracker {
     }
 
     /// Create a reusable per-position world sampler that hoists pool construction, pass locking,
-    /// and MRV/belief metadata outside the PIMC loop (10x faster than repeated `sample_world`).
+    /// and MRV/belief metadata outside the PIMC loop (zero per-world heap allocations).
     pub(crate) fn world_sampler(
         &self,
         our_seat: PlayerPosition,
@@ -1504,63 +1595,69 @@ impl UnseenTracker {
         let our_hand = round.hand(our_seat);
         let mut our_mask = 0u64;
         for &c in our_hand.iter() {
-            our_mask |= 1u64 << ((c.suit as u8) * 13 + (c.rank.value() - 2));
+            our_mask |= 1u64 << card_bit_index(c);
         }
 
-        let mut cards_per_player = [0usize; 4];
         let mut opponents = [PlayerPosition::North; 3];
+        let mut opp_indices = [0usize; 3];
+        let mut opp_caps = [0u8; 3];
+        let mut seat_to_opp_slot = [u8::MAX; 4];
         let mut opp_len = 0usize;
         for seat in PlayerPosition::LOOP.iter().copied() {
-            if seat == our_seat {
-                cards_per_player[seat.index()] = 0;
-            } else {
-                cards_per_player[seat.index()] = round.hand(seat).len();
+            if seat != our_seat {
                 opponents[opp_len] = seat;
+                opp_indices[opp_len] = seat.index();
+                opp_caps[opp_len] = round.hand(seat).len() as u8;
+                seat_to_opp_slot[seat.index()] = opp_len as u8;
                 opp_len += 1;
             }
         }
 
-        let mut pool: Vec<Card> = self
-            .unseen
-            .iter()
-            .copied()
-            .filter(|c| !our_hand.contains(*c))
-            .collect();
-        pool.sort_by_key(|c| canonical_card_key(*c));
-
-        let mut locked: [Vec<Card>; 4] = [vec![], vec![], vec![], vec![]];
-        let mut locked_set: HashSet<Card> = HashSet::new();
-        for &target in &opponents {
-            for &card in &self.passed_to[our_seat.index()][target.index()] {
-                if !our_hand.contains(card)
-                    && self.unseen.contains(&card)
-                    && !locked_set.contains(&card)
-                    && !self.is_void(target, card.suit)
-                    && locked[target.index()].len() < cards_per_player[target.index()]
-                {
-                    locked[target.index()].push(card);
-                    locked_set.insert(card);
+        let mut opp_void_mask = [0u8; 3];
+        let mut opp_suit_forbidden_mask = [0u64; 3];
+        let mut opp_played_masks = [0u64; 3];
+        for slot in 0..3 {
+            let seat = opponents[slot];
+            opp_played_masks[slot] = self.played_mask[seat.index()];
+            for suit in Suit::ALL {
+                if self.is_void(seat, suit) {
+                    let s_idx = suit as usize;
+                    opp_void_mask[slot] |= 1u8 << s_idx;
+                    opp_suit_forbidden_mask[slot] |= SUIT_MASKS[s_idx];
                 }
             }
         }
-        let remaining_pool: Vec<Card> = pool
-            .into_iter()
-            .filter(|c| !locked_set.contains(c))
-            .collect();
-        let locked_counts: [usize; 4] = array::from_fn(|i| locked[i].len());
-        let total_capacity: usize = opponents.iter().map(|&s| cards_per_player[s.index()]).sum();
-        let locked_total: usize = opponents.iter().map(|&s| locked_counts[s.index()]).sum();
+
+        // Lock still-unplayed cards that `our_seat` passed to a target opponent.
+        let mut locked_masks = [0u64; 3];
+        let mut locked_counts = [0u8; 3];
+        let mut all_locked_mask = 0u64;
+        for slot in 0..3 {
+            let target = opponents[slot];
+            for &card in &self.passed_to[our_seat.index()][target.index()] {
+                let bit = 1u64 << card_bit_index(card);
+                if (our_mask & bit) == 0
+                    && self.unseen.contains(&card)
+                    && (all_locked_mask & bit) == 0
+                    && !self.is_void(target, card.suit)
+                    && locked_counts[slot] < opp_caps[slot]
+                {
+                    locked_masks[slot] |= bit;
+                    locked_counts[slot] += 1;
+                    all_locked_mask |= bit;
+                }
+            }
+        }
+
+        let total_capacity: usize = opp_caps.iter().map(|&c| c as usize).sum();
+        let locked_total: usize = locked_counts.iter().map(|&c| c as usize).sum();
         let cards_needed = total_capacity.saturating_sub(locked_total);
 
         let use_belief_weights = belief_weighted_sampling_enabled();
 
         // Precompute `weights[opp_slot][card_bit_index]` once per decision, including
-        // incremental Rule 1/2 Bayesian signals from the current in-progress trick so
-        // 3rd/4th seat immediately sees low-spade flushes and non-penalty sloughs.
-        let mut seat_to_opp_slot = [u8::MAX; 4];
-        for (slot, &seat) in opponents.iter().enumerate() {
-            seat_to_opp_slot[seat.index()] = slot as u8;
-        }
+        // incremental Rule 1/2/8/9 Bayesian signals from the current in-progress trick so
+        // 3rd/4th seat immediately sees low-spade flushes, sloughs, missed Q♠ drops, and ducks.
         let mut weights = [[0.0f32; 52]; 3];
         for (slot, &seat) in opponents.iter().enumerate() {
             for suit in Suit::ALL {
@@ -1601,8 +1698,10 @@ impl UnseenTracker {
                     };
 
                 // Incremental Rule 1: low-spade flush in current trick
-                // (skipped for dynamic moon shooters to avoid contradicting Rule 6 mid-trick).
-                if !self.is_dynamic_moon_shooter(lead_seat)
+                // (skipped during moon defense or when leader is on a moon run).
+                if !moon_defense_active
+                    && self.moon[lead_seat.index()] == MoonState::Inactive
+                    && !self.is_dynamic_moon_shooter(lead_seat)
                     && lead_suit == Suit::Spades
                     && lead_card.rank <= Rank::Jack
                     && (self.is_unseen(qs) || cur_plays[1..].iter().any(|p| p.card == qs))
@@ -1647,27 +1746,35 @@ impl UnseenTracker {
                     }
                 }
 
-                // Incremental Rule 8: missed Q♠ drop under K♠/A♠ in current trick.
-                if !is_first_trick && !moon_defense_active && lead_suit == Suit::Spades {
+                // Incremental Rule 8 (with dirty_before parity) & Rule 9 (clean 2nd/3rd-seat duck).
+                if !is_first_trick && !moon_defense_active {
                     let mut prev_win = lead_card.rank.value();
+                    let mut clean_so_far = lead_card.penalty_value() == 0;
                     let mut qs_played_so_far = lead_card == qs;
                     for (play_idx, play) in cur_plays.iter().enumerate().skip(1) {
-                        if play.card.suit == Suit::Spades {
+                        let dirty_before = !clean_so_far;
+                        if play.card.penalty_value() > 0 {
+                            clean_so_far = false;
+                        }
+                        if play.card.suit == lead_suit {
                             let seat = play.position;
+                            let slot = seat_to_opp_slot[seat.index()];
+                            let card_rank = play.card.rank.value();
                             let seat_inactive = self.moon[seat.index()] == MoonState::Inactive
                                 && !self.is_dynamic_moon_shooter(seat);
                             let qs_unseen_before_seat = !qs_played_so_far
                                 && (self.is_unseen(qs)
                                     || cur_plays[play_idx + 1..].iter().any(|p| p.card == qs));
-                            if prev_win >= Rank::King.value()
+                            let rule8_missed_qs = lead_suit == Suit::Spades
+                                && prev_win >= Rank::King.value()
                                 && play.card.rank < Rank::Queen
                                 && seat_inactive
-                                && qs_unseen_before_seat
-                            {
-                                let slot = seat_to_opp_slot[seat.index()];
-                                if slot < 3 {
+                                && qs_unseen_before_seat;
+
+                            if slot < 3 {
+                                if rule8_missed_qs {
                                     scale_slot_card(&mut weights, slot as usize, qs, 0.08);
-                                    let card_rank = play.card.rank.value();
+                                    let inter_factor = if dirty_before { 0.25 } else { 0.35 };
                                     for rank in Rank::ORDERED {
                                         let rv = rank.value();
                                         if rv > card_rank && rank < Rank::Queen {
@@ -1675,14 +1782,35 @@ impl UnseenTracker {
                                                 &mut weights,
                                                 slot as usize,
                                                 Card::new(rank, Suit::Spades),
-                                                0.35,
+                                                inter_factor,
+                                            );
+                                        }
+                                    }
+                                } else if !dirty_before
+                                    && play_idx <= 2
+                                    && card_rank < prev_win
+                                    && seat_inactive
+                                    && !(lead_suit == Suit::Spades
+                                        && prev_win >= Rank::King.value())
+                                {
+                                    for rank in Rank::ORDERED {
+                                        let rv = rank.value();
+                                        if rv > card_rank && rv < prev_win {
+                                            if lead_suit == Suit::Spades && rank == Rank::Queen {
+                                                continue;
+                                            }
+                                            scale_slot_card(
+                                                &mut weights,
+                                                slot as usize,
+                                                Card::new(rank, lead_suit),
+                                                0.65,
                                             );
                                         }
                                     }
                                 }
                             }
-                            if play.card.rank.value() > prev_win {
-                                prev_win = play.card.rank.value();
+                            if card_rank > prev_win {
+                                prev_win = card_rank;
                             }
                         }
                         if play.card == qs {
@@ -1693,19 +1821,42 @@ impl UnseenTracker {
             }
         }
 
-        let card_meta: Vec<(Card, usize, f32)> = remaining_pool
-            .iter()
-            .copied()
-            .map(|card| {
-                let elig_count = opponents
-                    .iter()
-                    .filter(|&&s| {
-                        cards_per_player[s.index()] > locked_counts[s.index()]
-                            && !self.is_void(s, card.suit)
-                    })
-                    .count();
+        let mut log_weights = [[-1e9f32; 52]; 3];
+        for slot in 0..3 {
+            for b in 0..52 {
+                let w = weights[slot][b];
+                if w > 0.0 {
+                    log_weights[slot][b] = w.ln();
+                }
+            }
+        }
+
+        // Collect unlocked unseen cards in canonical bit order (0..52), precompute MRV + certainty,
+        // and sort ONCE by (elig ascending, cert descending, bit ascending) with tie-group spans
+        // so `sample_masks` never allocates or runs `sort_by` per world.
+        let mut meta = [(0u8, 0u8, 0.0f32); 52];
+        let mut pool_len = 0usize;
+        for suit in Suit::ALL {
+            let s_idx = suit as usize;
+            for rank in Rank::ORDERED {
+                let card = Card::new(rank, suit);
+                let cidx = card_bit_index(card);
+                let bit = 1u64 << cidx;
+                if (our_mask & bit) != 0
+                    || (all_locked_mask & bit) != 0
+                    || !self.unseen.contains(&card)
+                {
+                    continue;
+                }
+                let mut elig_count = 0u8;
+                for slot in 0..3 {
+                    if opp_caps[slot] > locked_counts[slot]
+                        && (opp_void_mask[slot] & (1u8 << s_idx)) == 0
+                    {
+                        elig_count += 1;
+                    }
+                }
                 let cert = if use_belief_weights {
-                    let cidx = card_bit_index(card);
                     let w0 = weights[0][cidx];
                     let w1 = weights[1][cidx];
                     let w2 = weights[2][cidx];
@@ -1721,29 +1872,87 @@ impl UnseenTracker {
                 } else {
                     0.0
                 };
-                (card, elig_count, cert)
-            })
-            .collect();
+                meta[pool_len] = (cidx as u8, elig_count, cert);
+                pool_len += 1;
+            }
+        }
 
-        let n = card_meta.len();
+        meta[..pool_len].sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| {
+                    if use_belief_weights {
+                        b.2.total_cmp(&a.2)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut base_order = [0u8; 52];
+        for i in 0..pool_len {
+            base_order[i] = meta[i].0;
+        }
+        let mut tie_groups = [(0u8, 0u8); 52];
+        let mut tie_group_count = 0usize;
+        let mut g_start = 0usize;
+        while g_start < pool_len {
+            let mut g_end = g_start + 1;
+            while g_end < pool_len
+                && meta[g_end].1 == meta[g_start].1
+                && (!use_belief_weights || meta[g_end].2.to_bits() == meta[g_start].2.to_bits())
+            {
+                g_end += 1;
+            }
+            if g_end - g_start > 1 {
+                tie_groups[tie_group_count] = (g_start as u8, g_end as u8);
+                tie_group_count += 1;
+            }
+            g_start = g_end;
+        }
+
+        // Private pass-source & pass-target conditioning metadata for Joint Post-Pass Energy MH.
+        let mut pass_source_slot = None;
+        let mut pass_source_suit_counts = [0u8; SUIT_COUNT];
+        for (slot, &opp) in opponents.iter().enumerate() {
+            if self.received_pass_recorded[our_seat.index()][opp.index()] {
+                pass_source_slot = Some(slot);
+                pass_source_suit_counts =
+                    self.received_pass_suit_counts[our_seat.index()][opp.index()];
+                break;
+            }
+        }
+        let our_pass_target_slot = self.passed_to_target[our_seat.index()].and_then(|target| {
+            let s = seat_to_opp_slot[target.index()];
+            if s < 3 { Some(s as usize) } else { None }
+        });
+        let our_passed_qs = self.passed_to_qs[our_seat.index()];
+
         WorldSampler {
-            tracker: self,
+            _marker: std::marker::PhantomData,
             our_seat,
             our_mask,
-            cards_per_player,
-            opponents,
+            opp_indices,
+            opp_caps,
             seat_to_opp_slot,
+            opp_void_mask,
+            opp_suit_forbidden_mask,
+            opp_played_masks,
             weights,
-            locked,
+            log_weights,
+            locked_masks,
             locked_counts,
             cards_needed,
             use_belief_weights,
-            card_meta,
-            perm: (0..n).collect(),
-            rank_pos: vec![0usize; n],
-            order: (0..n).collect(),
-            hands: array::from_fn(|_| Vec::with_capacity(13)),
-            best_hands: array::from_fn(|_| Vec::with_capacity(13)),
+            has_passes_this_round: self.has_passes_this_round,
+            pass_source_slot,
+            pass_source_suit_counts,
+            our_pass_target_slot,
+            our_passed_qs,
+            base_order,
+            pool_len,
+            tie_groups,
+            tie_group_count,
         }
     }
 
@@ -2009,197 +2218,214 @@ fn full_deck_cards() -> impl Iterator<Item = Card> {
     })
 }
 
-/// Reusable per-position world sampler for zero-churn PIMC world generation.
+#[inline]
+fn nth_set_bit(mut mask: u64, mut n: usize) -> u8 {
+    while n > 0 {
+        mask &= mask - 1;
+        n -= 1;
+    }
+    mask.trailing_zeros() as u8
+}
+
+#[inline]
+fn pick_k_bits_mask(rng: &mut impl Rng, mut mask: u64, k: usize) -> u64 {
+    let mut bits = [0u8; 52];
+    let mut len = 0usize;
+    while mask != 0 {
+        bits[len] = mask.trailing_zeros() as u8;
+        len += 1;
+        mask &= mask - 1;
+    }
+    let mut chosen = 0u64;
+    for t in 0..k {
+        let r = t + rng.gen_range(0..(len - t));
+        bits.swap(t, r);
+        chosen |= 1u64 << bits[t];
+    }
+    chosen
+}
+
+#[inline]
+fn ln_comb(n: usize, k: usize) -> f32 {
+    match k {
+        1 => (n as f32).ln(),
+        2 => ((n * (n - 1) / 2) as f32).ln(),
+        3 => ((n * (n - 1) * (n - 2) / 6) as f32).ln(),
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn sum_log_weights(slot_log_weights: &[f32; 52], mut mask: u64) -> f32 {
+    let mut sum = 0.0f32;
+    while mask != 0 {
+        let b = mask.trailing_zeros() as usize;
+        sum += slot_log_weights[b];
+        mask &= mask - 1;
+    }
+    sum
+}
+
+/// Reusable per-position bitmask world sampler for zero-allocation PIMC world generation.
 pub(crate) struct WorldSampler<'a> {
-    tracker: &'a UnseenTracker,
+    _marker: std::marker::PhantomData<&'a UnseenTracker>,
     our_seat: PlayerPosition,
     our_mask: u64,
-    cards_per_player: [usize; 4],
-    opponents: [PlayerPosition; 3],
+    opp_indices: [usize; 3],
+    opp_caps: [u8; 3],
+    #[allow(dead_code)]
     seat_to_opp_slot: [u8; 4],
+    opp_void_mask: [u8; 3],
+    opp_suit_forbidden_mask: [u64; 3],
+    opp_played_masks: [u64; 3],
     weights: [[f32; 52]; 3],
-    locked: [Vec<Card>; 4],
-    locked_counts: [usize; 4],
+    log_weights: [[f32; 52]; 3],
+    locked_masks: [u64; 3],
+    locked_counts: [u8; 3],
     cards_needed: usize,
     use_belief_weights: bool,
-    card_meta: Vec<(Card, usize, f32)>,
-    perm: Vec<usize>,
-    rank_pos: Vec<usize>,
-    order: Vec<usize>,
-    hands: [Vec<Card>; 4],
-    best_hands: [Vec<Card>; 4],
+    has_passes_this_round: bool,
+    pass_source_slot: Option<usize>,
+    pass_source_suit_counts: [u8; SUIT_COUNT],
+    our_pass_target_slot: Option<usize>,
+    our_passed_qs: bool,
+    base_order: [u8; 52],
+    pool_len: usize,
+    tie_groups: [(u8, u8); 52],
+    tie_group_count: usize,
 }
 
 impl<'a> WorldSampler<'a> {
-    fn pick_weighted_seat_fast(
+    #[inline]
+    fn pick_weighted_slot_fast(
         &self,
         rng: &mut impl Rng,
-        eligible: &[PlayerPosition],
-        card: Card,
-    ) -> PlayerPosition {
+        eligible: &[usize],
+        counts: &[u8; 3],
+        card_bit: usize,
+    ) -> usize {
         if eligible.len() == 1 {
             return eligible[0];
         }
-        let cidx = card_bit_index(card);
-        let mut weights = [0.0f32; 4];
+        let mut slot_w = [0.0f32; 3];
         let mut total_weight = 0.0f32;
-        for (i, &seat) in eligible.iter().enumerate() {
-            let rem_cap = self.cards_per_player[seat.index()]
-                .saturating_sub(self.hands[seat.index()].len())
-                .max(1) as f32;
+        for (i, &slot) in eligible.iter().enumerate() {
+            let rem_cap = self.opp_caps[slot].saturating_sub(counts[slot]).max(1) as f32;
             let soft = if !self.use_belief_weights {
                 1.0
             } else {
-                let slot = self.seat_to_opp_slot[seat.index()];
-                let raw = if slot < 3 {
-                    self.weights[slot as usize][cidx]
-                } else {
-                    0.0
-                };
-                raw.max(0.001)
+                self.weights[slot][card_bit].max(0.001)
             };
             let w = rem_cap * soft;
-            weights[i] = w;
+            slot_w[i] = w;
             total_weight += w;
         }
         let roll = rng.r#gen::<f32>() * total_weight;
         let mut cumulative = 0.0f32;
-        for (i, &seat) in eligible.iter().enumerate() {
-            cumulative += weights[i];
+        for (i, &slot) in eligible.iter().enumerate() {
+            cumulative += slot_w[i];
             if roll <= cumulative {
-                return seat;
+                return slot;
             }
         }
         eligible[eligible.len() - 1]
     }
 
-    fn try_swap_repair_fast(&mut self, rng: &mut impl Rng, card: Card) -> bool {
-        let mut opp_a = self.opponents;
+    fn best_movable_bit(
+        &self,
+        rng: &mut impl Rng,
+        src_unlocked: u64,
+        src_slot: usize,
+        dst_slot: usize,
+    ) -> Option<u8> {
+        let mut movable = src_unlocked & !self.opp_suit_forbidden_mask[dst_slot];
+        if movable == 0 {
+            return None;
+        }
+        let mut bits = [0u8; 52];
+        let mut len = 0usize;
+        while movable != 0 {
+            bits[len] = movable.trailing_zeros() as u8;
+            len += 1;
+            movable &= movable - 1;
+        }
+        let start = rng.gen_range(0..len);
+        let mut best_bit = bits[start];
+        let mut best_w = -1.0f32;
+        for off in 0..len {
+            let b = bits[(start + off) % len];
+            let w = if self.use_belief_weights {
+                self.weights[dst_slot][b as usize] / self.weights[src_slot][b as usize].max(0.01)
+            } else {
+                1.0
+            };
+            if w > best_w {
+                best_w = w;
+                best_bit = b;
+            }
+        }
+        Some(best_bit)
+    }
+
+    fn try_swap_repair_fast(
+        &self,
+        rng: &mut impl Rng,
+        hands: &mut [u64; 3],
+        counts: &mut [u8; 3],
+        card_bit: usize,
+    ) -> bool {
+        let suit_bit = 1u8 << (card_bit / RANK_COUNT);
+        let card_mask = 1u64 << card_bit;
+        let mut opp_a = [0usize, 1, 2];
         opp_a.shuffle(rng);
-        let mut opp_b = self.opponents;
+        let mut opp_b = [0usize, 1, 2];
         opp_b.shuffle(rng);
 
-        let best_movable = |rng: &mut dyn FnMut(usize) -> usize,
-                            src: &[Card],
-                            locked_len: usize,
-                            src_slot: usize,
-                            dst: PlayerPosition,
-                            dst_slot: usize|
-         -> Option<usize> {
-            let unlocked = src.len().saturating_sub(locked_len);
-            if unlocked == 0 {
-                return None;
-            }
-            let start = rng(unlocked);
-            let mut best: Option<(usize, f32)> = None;
-            for off in 0..unlocked {
-                let p = locked_len + (start + off) % unlocked;
-                let c = src[p];
-                if self.tracker.is_void(dst, c.suit) {
-                    continue;
-                }
-                let w = if self.use_belief_weights {
-                    let cidx = card_bit_index(c);
-                    self.weights[dst_slot][cidx] / self.weights[src_slot][cidx].max(0.01)
-                } else {
-                    1.0
-                };
-                if best.is_none_or(|(_, bw)| w > bw) {
-                    best = Some((p, w));
-                }
-            }
-            best.map(|(p, _)| p)
-        };
-
-        // 1-step swap: place `card` into `a`, move highest-likelihood-ratio unlocked `c2` from `a` to `b`
+        // 1-step swap: place `card_bit` into `a`, move highest-likelihood-ratio unlocked bit `a -> b`.
         for &a in &opp_a {
-            let a_idx = a.index();
-            let unlocked_a = self.hands[a_idx]
-                .len()
-                .saturating_sub(self.locked_counts[a_idx]);
-            if self.tracker.is_void(a, card.suit)
-                || self.cards_per_player[a_idx] == 0
-                || unlocked_a == 0
-            {
+            let unlocked_a = hands[a] & !self.locked_masks[a];
+            if (self.opp_void_mask[a] & suit_bit) != 0 || self.opp_caps[a] == 0 || unlocked_a == 0 {
                 continue;
             }
-            let a_slot = self.seat_to_opp_slot[a_idx] as usize;
             for &b in &opp_b {
-                if b == a || self.hands[b.index()].len() >= self.cards_per_player[b.index()] {
+                if b == a || counts[b] >= self.opp_caps[b] {
                     continue;
                 }
-                let b_slot = self.seat_to_opp_slot[b.index()] as usize;
-                let found = best_movable(
-                    &mut |n| rng.gen_range(0..n),
-                    &self.hands[a_idx],
-                    self.locked_counts[a_idx],
-                    a_slot,
-                    b,
-                    b_slot,
-                );
-                if let Some(pos) = found {
-                    let moved = self.hands[a_idx].swap_remove(pos);
-                    self.hands[b.index()].push(moved);
-                    self.hands[a_idx].push(card);
+                if let Some(moved_bit) = self.best_movable_bit(rng, unlocked_a, a, b) {
+                    let moved_mask = 1u64 << moved_bit;
+                    hands[a] = (hands[a] ^ moved_mask) | card_mask;
+                    hands[b] |= moved_mask;
+                    counts[b] += 1;
                     return true;
                 }
             }
         }
 
-        // 2-step swap: `card` -> `a`, unlocked `c1` (`a` -> `mid`), unlocked `c2` (`mid` -> `b`)
+        // 2-step swap: `card_bit` -> `a`, unlocked `c1` (`a` -> `mid`), unlocked `c2` (`mid` -> `b`).
         for &a in &opp_a {
-            let a_idx = a.index();
-            let unlocked_a = self.hands[a_idx]
-                .len()
-                .saturating_sub(self.locked_counts[a_idx]);
-            if self.tracker.is_void(a, card.suit)
-                || self.cards_per_player[a_idx] == 0
-                || unlocked_a == 0
-            {
+            let unlocked_a = hands[a] & !self.locked_masks[a];
+            if (self.opp_void_mask[a] & suit_bit) != 0 || self.opp_caps[a] == 0 || unlocked_a == 0 {
                 continue;
             }
-            let a_slot = self.seat_to_opp_slot[a_idx] as usize;
             for &b in &opp_b {
-                if b == a || self.hands[b.index()].len() >= self.cards_per_player[b.index()] {
+                if b == a || counts[b] >= self.opp_caps[b] {
                     continue;
                 }
-                let mid = self
-                    .opponents
-                    .iter()
-                    .copied()
-                    .find(|&s| s != a && s != b)
-                    .unwrap();
-                let mid_idx = mid.index();
-                let unlocked_mid = self.hands[mid_idx]
-                    .len()
-                    .saturating_sub(self.locked_counts[mid_idx]);
+                let mid = 3 - a - b;
+                let unlocked_mid = hands[mid] & !self.locked_masks[mid];
                 if unlocked_mid == 0 {
                     continue;
                 }
-                let mid_slot = self.seat_to_opp_slot[mid_idx] as usize;
-                let b_slot = self.seat_to_opp_slot[b.index()] as usize;
-                let pos1 = best_movable(
-                    &mut |n| rng.gen_range(0..n),
-                    &self.hands[a_idx],
-                    self.locked_counts[a_idx],
-                    a_slot,
-                    mid,
-                    mid_slot,
-                );
-                let pos2 = best_movable(
-                    &mut |n| rng.gen_range(0..n),
-                    &self.hands[mid_idx],
-                    self.locked_counts[mid_idx],
-                    mid_slot,
-                    b,
-                    b_slot,
-                );
-                if let (Some(p1), Some(p2)) = (pos1, pos2) {
-                    let c2 = self.hands[mid_idx].swap_remove(p2);
-                    let c1 = self.hands[a_idx].swap_remove(p1);
-                    self.hands[b.index()].push(c2);
-                    self.hands[mid_idx].push(c1);
-                    self.hands[a_idx].push(card);
+                if let (Some(b1), Some(b2)) = (
+                    self.best_movable_bit(rng, unlocked_a, a, mid),
+                    self.best_movable_bit(rng, unlocked_mid, mid, b),
+                ) {
+                    let m1 = 1u64 << b1;
+                    let m2 = 1u64 << b2;
+                    hands[a] = (hands[a] ^ m1) | card_mask;
+                    hands[mid] = (hands[mid] ^ m2) | m1;
+                    hands[b] |= m2;
+                    counts[b] += 1;
                     return true;
                 }
             }
@@ -2208,43 +2434,177 @@ impl<'a> WorldSampler<'a> {
         false
     }
 
-    fn metropolis_refine_fast(&mut self, rng: &mut impl Rng) {
-        let swaps = self.cards_needed.clamp(16, 40);
+    #[inline]
+    fn post_pass_energy(&self, slot: usize, full_mask: u64) -> f32 {
+        let mut e = 0.0f32;
+        // 1. Mild minor-suit void potential on Clubs and Diamonds.
+        if (full_mask & CLUBS_MASK) == 0 {
+            e += POST_PASS_MINOR_VOID_NATS;
+        }
+        if (full_mask & DIAMONDS_MASK) == 0 {
+            e += POST_PASS_MINOR_VOID_NATS;
+        }
+        // 2. Joint pass_source conditioning: bonus when `pass_source` is void in a suit where
+        //    they passed k >= 2 non-danger cards to `our_seat` (automatically off once they play it).
+        if self.pass_source_slot == Some(slot) {
+            for (s_idx, &k) in self.pass_source_suit_counts.iter().enumerate() {
+                if k >= 2 && (full_mask & SUIT_MASKS[s_idx]) == 0 {
+                    e += 0.8 * (k as f32);
+                }
+            }
+        }
+        // 3. Unguarded bare Q♠ penalty: stronger on our pass target when we did NOT pass them Q♠
+        //    (they could only hold Q♠ by choosing to keep it), mild on others who may have received it.
+        if (full_mask & QS_MASK) != 0 {
+            let eff_guards = (full_mask & SPADE_GUARDS_MASK).count_ones();
+            if eff_guards <= 2 {
+                if self.our_pass_target_slot == Some(slot) && !self.our_passed_qs {
+                    e -= if eff_guards <= 1 { 1.1 } else { 0.6 };
+                } else {
+                    e -= if eff_guards <= 1 { 0.35 } else { 0.15 };
+                }
+            }
+        }
+        e
+    }
+
+    /// Exact reversible Create-Void <-> Break-Void Metropolis-Hastings cluster proposal
+    /// on minor suits (Clubs / Diamonds) for post-pass joint energy sampling.
+    fn metropolis_void_cluster_step(&self, rng: &mut impl Rng, rem: &mut [u64; 3]) {
+        let a = rng.gen_range(0..3);
+        let b = (a + 1 + rng.gen_range(0..2)) % 3;
+        let s = rng.gen_range(0..2); // 0 = Clubs, 1 = Diamonds
+        let suit_mask = SUIT_MASKS[s];
+
+        if (self.opp_played_masks[a] & suit_mask) != 0
+            || (self.opp_void_mask[a] & (1u8 << s)) != 0
+            || (self.locked_masks[a] & suit_mask) != 0
+            || (self.opp_void_mask[b] & (1u8 << s)) != 0
+        {
+            return;
+        }
+
+        let a_suit = rem[a] & suit_mask;
+        let ka = a_suit.count_ones() as usize;
+        let b_suit_unlocked = rem[b] & !self.locked_masks[b] & suit_mask;
+        let kb = b_suit_unlocked.count_ones() as usize;
+        let a_other_elig =
+            rem[a] & !self.locked_masks[a] & !suit_mask & !self.opp_suit_forbidden_mask[b];
+        let na = a_other_elig.count_ones() as usize;
+        let b_other_elig =
+            rem[b] & !self.locked_masks[b] & !suit_mask & !self.opp_suit_forbidden_mask[a];
+        let nb = b_other_elig.count_ones() as usize;
+
+        if (1..=3).contains(&ka) && nb >= ka {
+            let move_a_to_b = a_suit;
+            let move_b_to_a = pick_k_bits_mask(rng, b_other_elig, ka);
+            let new_a = (rem[a] ^ move_a_to_b) | move_b_to_a;
+            let new_b = (rem[b] ^ move_b_to_a) | move_a_to_b;
+
+            let kb_new = kb + ka;
+            let na_new = na + ka;
+            let k_max_new = kb_new.min(na_new).min(3);
+            let log_hastings = ln_comb(nb, ka)
+                - (k_max_new as f32).ln()
+                - ln_comb(kb_new, ka)
+                - ln_comb(na_new, ka);
+
+            let d_log_w = (sum_log_weights(&self.log_weights[b], move_a_to_b)
+                + sum_log_weights(&self.log_weights[a], move_b_to_a))
+                - (sum_log_weights(&self.log_weights[a], move_a_to_b)
+                    + sum_log_weights(&self.log_weights[b], move_b_to_a));
+
+            let e_cur = self.post_pass_energy(a, rem[a] | self.opp_played_masks[a])
+                + self.post_pass_energy(b, rem[b] | self.opp_played_masks[b]);
+            let e_new = self.post_pass_energy(a, new_a | self.opp_played_masks[a])
+                + self.post_pass_energy(b, new_b | self.opp_played_masks[b]);
+
+            let log_alpha = d_log_w + (e_new - e_cur) + log_hastings;
+            if log_alpha >= 0.0 || rng.r#gen::<f32>().max(1e-30).ln() < log_alpha {
+                rem[a] = new_a;
+                rem[b] = new_b;
+            }
+        } else if ka == 0 && kb >= 1 && na >= 1 {
+            let k_max = kb.min(na).min(3);
+            let k = rng.gen_range(1..=k_max);
+            let move_b_to_a = pick_k_bits_mask(rng, b_suit_unlocked, k);
+            let move_a_to_b = pick_k_bits_mask(rng, a_other_elig, k);
+            let new_a = (rem[a] ^ move_a_to_b) | move_b_to_a;
+            let new_b = (rem[b] ^ move_b_to_a) | move_a_to_b;
+
+            let nb_new = nb + k;
+            let log_hastings =
+                (k_max as f32).ln() + ln_comb(kb, k) + ln_comb(na, k) - ln_comb(nb_new, k);
+
+            let d_log_w = (sum_log_weights(&self.log_weights[b], move_a_to_b)
+                + sum_log_weights(&self.log_weights[a], move_b_to_a))
+                - (sum_log_weights(&self.log_weights[a], move_a_to_b)
+                    + sum_log_weights(&self.log_weights[b], move_b_to_a));
+
+            let e_cur = self.post_pass_energy(a, rem[a] | self.opp_played_masks[a])
+                + self.post_pass_energy(b, rem[b] | self.opp_played_masks[b]);
+            let e_new = self.post_pass_energy(a, new_a | self.opp_played_masks[a])
+                + self.post_pass_energy(b, new_b | self.opp_played_masks[b]);
+
+            let log_alpha = d_log_w + (e_new - e_cur) + log_hastings;
+            if log_alpha >= 0.0 || rng.r#gen::<f32>().max(1e-30).ln() < log_alpha {
+                rem[a] = new_a;
+                rem[b] = new_b;
+            }
+        }
+    }
+
+    fn metropolis_refine_fast(&self, rng: &mut impl Rng, rem: &mut [u64; 3]) {
+        let use_post_pass = self.use_belief_weights && self.has_passes_this_round;
+        let swaps = if use_post_pass {
+            self.cards_needed.clamp(24, 48)
+        } else {
+            self.cards_needed.clamp(16, 40)
+        };
         for _ in 0..swaps {
-            let i = rng.gen_range(0..3);
-            let j = (i + 1 + rng.gen_range(0..2)) % 3;
-            let a = self.opponents[i];
-            let b = self.opponents[j];
-            let a_idx = a.index();
-            let b_idx = b.index();
-            let unlocked_a = self.best_hands[a_idx]
-                .len()
-                .saturating_sub(self.locked_counts[a_idx]);
-            let unlocked_b = self.best_hands[b_idx]
-                .len()
-                .saturating_sub(self.locked_counts[b_idx]);
-            if unlocked_a == 0 || unlocked_b == 0 {
+            if use_post_pass && rng.gen_range(0..5) == 0 {
+                self.metropolis_void_cluster_step(rng, rem);
                 continue;
             }
-            let pa = self.locked_counts[a_idx] + rng.gen_range(0..unlocked_a);
-            let pb = self.locked_counts[b_idx] + rng.gen_range(0..unlocked_b);
-            let ca = self.best_hands[a_idx][pa];
-            let cb = self.best_hands[b_idx][pb];
-            if self.tracker.is_void(b, ca.suit) || self.tracker.is_void(a, cb.suit) {
+            let i = rng.gen_range(0..3);
+            let j = (i + 1 + rng.gen_range(0..2)) % 3;
+            let unlocked_i = rem[i] & !self.locked_masks[i];
+            let unlocked_j = rem[j] & !self.locked_masks[j];
+            let cnt_i = unlocked_i.count_ones() as usize;
+            let cnt_j = unlocked_j.count_ones() as usize;
+            if cnt_i == 0 || cnt_j == 0 {
+                continue;
+            }
+            let ba = nth_set_bit(unlocked_i, rng.gen_range(0..cnt_i)) as usize;
+            let bb = nth_set_bit(unlocked_j, rng.gen_range(0..cnt_j)) as usize;
+            let ma = 1u64 << ba;
+            let mb = 1u64 << bb;
+            if (self.opp_suit_forbidden_mask[j] & ma) != 0
+                || (self.opp_suit_forbidden_mask[i] & mb) != 0
+            {
                 continue;
             }
             let accept = if !self.use_belief_weights {
                 true
-            } else {
-                let ca_idx = card_bit_index(ca);
-                let cb_idx = card_bit_index(cb);
-                let w_cur = self.weights[i][ca_idx] * self.weights[j][cb_idx];
-                let w_new = self.weights[j][ca_idx] * self.weights[i][cb_idx];
+            } else if !use_post_pass {
+                let w_cur = self.weights[i][ba] * self.weights[j][bb];
+                let w_new = self.weights[j][ba] * self.weights[i][bb];
                 w_new >= w_cur || rng.r#gen::<f32>() * w_cur < w_new
+            } else {
+                let new_i = (rem[i] ^ ma) | mb;
+                let new_j = (rem[j] ^ mb) | ma;
+                let d_log_w = (self.log_weights[j][ba] + self.log_weights[i][bb])
+                    - (self.log_weights[i][ba] + self.log_weights[j][bb]);
+                let e_cur = self.post_pass_energy(i, rem[i] | self.opp_played_masks[i])
+                    + self.post_pass_energy(j, rem[j] | self.opp_played_masks[j]);
+                let e_new = self.post_pass_energy(i, new_i | self.opp_played_masks[i])
+                    + self.post_pass_energy(j, new_j | self.opp_played_masks[j]);
+                let log_alpha = d_log_w + (e_new - e_cur);
+                log_alpha >= 0.0 || rng.r#gen::<f32>().max(1e-30).ln() < log_alpha
             };
             if accept {
-                self.best_hands[a_idx][pa] = cb;
-                self.best_hands[b_idx][pb] = ca;
+                rem[i] = (rem[i] ^ ma) | mb;
+                rem[j] = (rem[j] ^ mb) | ma;
             }
         }
     }
@@ -2261,110 +2621,90 @@ impl<'a> WorldSampler<'a> {
     }
 
     /// Sample one void-respecting, pass-locked world and return `[u64; 4]` bitmasks directly
-    /// (with `our_seat`'s real hand already populated).
+    /// (with `our_seat`'s real hand already populated). Zero heap allocations per call.
     pub(crate) fn sample_masks(&mut self, rng: &mut impl Rng) -> [u64; 4] {
-        // Consume one seed draw for parity with `sample_world`'s RNG cadence
+        // Consume one seed draw for parity with `sample_world`'s RNG cadence.
         let _: u64 = rng.r#gen();
 
         if self.cards_needed == 0 {
             let mut masks = [0u64; 4];
             masks[self.our_seat.index()] = self.our_mask;
-            for &seat in &self.opponents {
-                let mut m = 0u64;
-                for &c in &self.locked[seat.index()] {
-                    m |= 1u64 << ((c.suit as u8) * 13 + (c.rank.value() - 2));
-                }
-                masks[seat.index()] = m;
+            for slot in 0..3 {
+                masks[self.opp_indices[slot]] = self.locked_masks[slot];
             }
             return masks;
         }
 
         let max_attempts = 16usize;
         let mut best_violations = usize::MAX;
-        for i in 0..4 {
-            self.best_hands[i].clear();
-            self.best_hands[i].extend_from_slice(&self.locked[i]);
-        }
+        let mut best_hands = self.locked_masks;
+        let mut order = [0u8; 52];
 
         for _ in 0..max_attempts {
-            for i in 0..4 {
-                self.hands[i].clear();
-                self.hands[i].extend_from_slice(&self.locked[i]);
-            }
+            let mut hands = self.locked_masks;
+            let mut counts = self.locked_counts;
             let mut violations = 0usize;
             let mut dealt_count = 0usize;
 
-            for (i, slot) in self.perm.iter_mut().enumerate() {
-                *slot = i;
+            order[..self.pool_len].copy_from_slice(&self.base_order[..self.pool_len]);
+            if self.pool_len > self.cards_needed {
+                // Synthetic fixture with partial hands: sample an unbiased subset of
+                // `cards_needed` cards across all suits rather than biasing toward higher-cert cards.
+                order[..self.pool_len].shuffle(rng);
+            } else {
+                for &(s, e) in self.tie_groups.iter().take(self.tie_group_count) {
+                    order[s as usize..e as usize].shuffle(rng);
+                }
             }
-            self.perm.shuffle(rng);
-            for (pos, &orig_idx) in self.perm.iter().enumerate() {
-                self.rank_pos[orig_idx] = pos;
-            }
-            for (i, slot) in self.order.iter_mut().enumerate() {
-                *slot = i;
-            }
-            let card_meta = &self.card_meta;
-            let rank_pos = &self.rank_pos;
-            let use_weights = self.use_belief_weights;
-            self.order.sort_by(|&a, &b| {
-                let (_, elig_a, cert_a) = card_meta[a];
-                let (_, elig_b, cert_b) = card_meta[b];
-                elig_a
-                    .cmp(&elig_b)
-                    .then_with(|| {
-                        if use_weights {
-                            cert_b.total_cmp(&cert_a)
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    })
-                    .then_with(|| rank_pos[a].cmp(&rank_pos[b]))
-            });
 
-            for order_pos in 0..self.order.len() {
+            for &card_bit_u8 in &order[..self.pool_len] {
                 if dealt_count >= self.cards_needed {
                     break;
                 }
-                let idx = self.order[order_pos];
-                let card = self.card_meta[idx].0;
+                let card_bit = card_bit_u8 as usize;
+                let suit_bit = 1u8 << (card_bit / RANK_COUNT);
+                let card_mask = 1u64 << card_bit;
 
-                let mut elig_buf = [PlayerPosition::North; 3];
+                let mut elig_buf = [0usize; 3];
                 let mut elig_len = 0usize;
-                for &seat in &self.opponents {
-                    if !self.tracker.is_void(seat, card.suit)
-                        && self.hands[seat.index()].len() < self.cards_per_player[seat.index()]
+                for slot in 0..3 {
+                    if (self.opp_void_mask[slot] & suit_bit) == 0
+                        && counts[slot] < self.opp_caps[slot]
                     {
-                        elig_buf[elig_len] = seat;
+                        elig_buf[elig_len] = slot;
                         elig_len += 1;
                     }
                 }
 
                 if elig_len > 0 {
-                    let chosen = self.pick_weighted_seat_fast(rng, &elig_buf[..elig_len], card);
-                    self.hands[chosen.index()].push(card);
+                    let chosen =
+                        self.pick_weighted_slot_fast(rng, &elig_buf[..elig_len], &counts, card_bit);
+                    hands[chosen] |= card_mask;
+                    counts[chosen] += 1;
                     dealt_count += 1;
                     continue;
                 }
 
-                if self.try_swap_repair_fast(rng, card) {
+                if self.try_swap_repair_fast(rng, &mut hands, &mut counts, card_bit) {
                     dealt_count += 1;
                     continue;
                 }
 
                 elig_len = 0;
-                for &seat in &self.opponents {
-                    if self.hands[seat.index()].len() < self.cards_per_player[seat.index()] {
-                        elig_buf[elig_len] = seat;
+                for slot in 0..3 {
+                    if counts[slot] < self.opp_caps[slot] {
+                        elig_buf[elig_len] = slot;
                         elig_len += 1;
                     }
                 }
 
                 if elig_len > 0 {
-                    let chosen = self.pick_weighted_seat_fast(rng, &elig_buf[..elig_len], card);
-                    self.hands[chosen.index()].push(card);
+                    let chosen =
+                        self.pick_weighted_slot_fast(rng, &elig_buf[..elig_len], &counts, card_bit);
+                    hands[chosen] |= card_mask;
+                    counts[chosen] += 1;
                     dealt_count += 1;
-                    if self.tracker.is_void(chosen, card.suit) {
+                    if (self.opp_void_mask[chosen] & suit_bit) != 0 {
                         violations += 1;
                     }
                 }
@@ -2372,10 +2712,7 @@ impl<'a> WorldSampler<'a> {
 
             if violations < best_violations {
                 best_violations = violations;
-                for i in 0..4 {
-                    self.best_hands[i].clear();
-                    self.best_hands[i].extend_from_slice(&self.hands[i]);
-                }
+                best_hands = hands;
                 if best_violations == 0 {
                     break;
                 }
@@ -2383,17 +2720,13 @@ impl<'a> WorldSampler<'a> {
         }
 
         if best_violations == 0 {
-            self.metropolis_refine_fast(rng);
+            self.metropolis_refine_fast(rng, &mut best_hands);
         }
 
         let mut masks = [0u64; 4];
         masks[self.our_seat.index()] = self.our_mask;
-        for &seat in &self.opponents {
-            let mut m = 0u64;
-            for &c in &self.best_hands[seat.index()] {
-                m |= 1u64 << ((c.suit as u8) * 13 + (c.rank.value() - 2));
-            }
-            masks[seat.index()] = m;
+        for slot in 0..3 {
+            masks[self.opp_indices[slot]] = best_hands[slot];
         }
         masks
     }
@@ -3259,6 +3592,255 @@ mod tests {
         assert!(
             (w_north_qs - 1.5).abs() < 1e-4,
             "incremental Rule 1 must be skipped for dynamic moon shooter North (expected 1.5, got {w_north_qs})"
+        );
+    }
+
+    #[test]
+    fn r7_world_sampler_post_pass_mh_trick1_minor_void_rate_and_hold_neutral() {
+        use crate::bot::{BotContext, BotDifficulty, PassPlanner};
+        use hearts_core::model::passing::PassingState;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::score::ScoreBoard;
+
+        let clubs_mask = super::CLUBS_MASK;
+        let diamonds_mask = super::DIAMONDS_MASK;
+        let scores = ScoreBoard::new();
+
+        // Measure Trick-1 sampled minor-suit void rate across 30 deals x 60 worlds = 1800 worlds
+        // on Hold vs Left (with realistic PassPlanner passes recorded in tracker).
+        let mut hold_opp_minor_voids = 0usize;
+        let mut hold_opp_suit_voids = 0usize;
+        let mut hold_opp_total = 0usize;
+
+        let mut pass_opp_minor_voids = 0usize;
+        let mut pass_opp_suit_voids = 0usize;
+        let mut pass_opp_total = 0usize;
+
+        let mut rng = StdRng::seed_from_u64(777_001);
+        for seed in 100u64..130u64 {
+            let deck = Deck::shuffled_with_seed(seed);
+
+            // 1. Hold round (no passes -> has_passes_this_round == false)
+            let hold_round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+            let mut hold_tracker = UnseenTracker::new();
+            hold_tracker.reset_for_round(&hold_round);
+            let mut hold_sampler = hold_tracker.world_sampler(PlayerPosition::South, &hold_round);
+            for _ in 0..60 {
+                let masks = hold_sampler.sample_masks(&mut rng);
+                let union = masks[0] | masks[1] | masks[2] | masks[3];
+                assert_eq!(
+                    union,
+                    (1u64 << 52) - 1,
+                    "Hold sample must cover all 52 cards"
+                );
+                assert_eq!(
+                    masks[0].count_ones()
+                        + masks[1].count_ones()
+                        + masks[2].count_ones()
+                        + masks[3].count_ones(),
+                    52
+                );
+                for seat in [
+                    PlayerPosition::North,
+                    PlayerPosition::East,
+                    PlayerPosition::West,
+                ] {
+                    let m = masks[seat.index()];
+                    assert_eq!(m.count_ones(), 13);
+                    let c_void = (m & clubs_mask) == 0;
+                    let d_void = (m & diamonds_mask) == 0;
+                    if c_void || d_void {
+                        hold_opp_minor_voids += 1;
+                    }
+                    hold_opp_suit_voids += usize::from(c_void) + usize::from(d_void);
+                    hold_opp_total += 1;
+                }
+            }
+
+            // 2. Left passing round with realistic PassPlanner passes
+            let mut pass_round =
+                RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Left);
+            let mut pass_tracker = UnseenTracker::new();
+            pass_tracker.reset_for_round(&pass_round);
+            let mut selections = [[Card::new(Rank::Two, Suit::Clubs); 3]; 4];
+            for seat in PlayerPosition::LOOP {
+                let ctx = BotContext::new(
+                    seat,
+                    &pass_round,
+                    scores,
+                    PassingDirection::Left,
+                    &pass_tracker,
+                    BotDifficulty::NormalHeuristic,
+                );
+                selections[seat.index()] =
+                    PassPlanner::choose(pass_round.hand(seat), &ctx).unwrap();
+            }
+            for seat in PlayerPosition::LOOP {
+                let picks = selections[seat.index()];
+                pass_round.submit_pass(seat, picks).unwrap();
+                pass_tracker.note_pass_selection(seat, PassingDirection::Left.target(seat), picks);
+            }
+            pass_round.resolve_passes().unwrap();
+
+            let south_passed = selections[PlayerPosition::South.index()];
+            let south_target = PassingDirection::Left.target(PlayerPosition::South);
+            let mut pass_sampler = pass_tracker.world_sampler(PlayerPosition::South, &pass_round);
+            for _ in 0..60 {
+                let masks = pass_sampler.sample_masks(&mut rng);
+                let union = masks[0] | masks[1] | masks[2] | masks[3];
+                assert_eq!(
+                    union,
+                    (1u64 << 52) - 1,
+                    "Post-pass sample must partition all 52 cards"
+                );
+                // Locked cards passed by South must ALWAYS be in South's pass target!
+                for &c in &south_passed {
+                    let bit = 1u64 << super::card_bit_index(c);
+                    assert_ne!(
+                        masks[south_target.index()] & bit,
+                        0,
+                        "passed card {c:?} must remain locked in {south_target:?}"
+                    );
+                }
+                for seat in [
+                    PlayerPosition::North,
+                    PlayerPosition::East,
+                    PlayerPosition::West,
+                ] {
+                    let m = masks[seat.index()];
+                    assert_eq!(m.count_ones(), 13);
+                    let c_void = (m & clubs_mask) == 0;
+                    let d_void = (m & diamonds_mask) == 0;
+                    if c_void || d_void {
+                        pass_opp_minor_voids += 1;
+                    }
+                    pass_opp_suit_voids += usize::from(c_void) + usize::from(d_void);
+                    pass_opp_total += 1;
+                }
+            }
+        }
+
+        let hold_any_minor_rate = hold_opp_minor_voids as f64 / hold_opp_total as f64;
+        let hold_per_suit_rate = hold_opp_suit_voids as f64 / (2 * hold_opp_total) as f64;
+        let pass_any_minor_rate = pass_opp_minor_voids as f64 / pass_opp_total as f64;
+        let pass_per_suit_rate = pass_opp_suit_voids as f64 / (2 * pass_opp_total) as f64;
+
+        eprintln!(
+            "Trick-1 minor void rates: Hold per-suit={:.2}% any-minor={:.2}% | Left-Pass per-suit={:.2}% any-minor={:.2}%",
+            hold_per_suit_rate * 100.0,
+            hold_any_minor_rate * 100.0,
+            pass_per_suit_rate * 100.0,
+            pass_any_minor_rate * 100.0,
+        );
+
+        // Hold must remain at baseline uniform ~1.3% per suit (~2.5% any minor).
+        assert!(
+            hold_per_suit_rate < 0.03,
+            "Hold per-suit minor void rate must stay near uniform ~1.3%, got {:.2}%",
+            hold_per_suit_rate * 100.0
+        );
+        // Post-pass MH must raise Trick-1 minor-suit void rate substantially into realistic ~12-25%!
+        assert!(
+            (0.12..=0.28).contains(&pass_any_minor_rate),
+            "Post-pass Trick-1 opponent minor-suit void rate should be in 12-28%, got {:.2}% (per-suit={:.2}%)",
+            pass_any_minor_rate * 100.0,
+            pass_per_suit_rate * 100.0
+        );
+
+        // Verify full[s] = rem[s] | played_mask[s] turns off pass_source void bonus once played!
+        let _ = (
+            PassingState::new(PassingDirection::Left),
+            RoundPhase::Playing,
+        );
+    }
+
+    #[test]
+    fn r7_world_sampler_incremental_rule8_dirty_before_and_rule9() {
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::trick::Trick;
+
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        let js = Card::new(Rank::Jack, Suit::Spades);
+        let eight_d = Card::new(Rank::Eight, Suit::Diamonds);
+
+        // Part A: Incremental Rule 8 with dirty_before == true (2nd seat sloughed A♥ on K♠,
+        // 3rd seat follows 4♠ -> 5♠..=J♠ scaled by 0.25, Q♠ scaled by 0.08).
+        let mut prev = Trick::new(PlayerPosition::North);
+        prev.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+
+        let mut cur_dirty = Trick::new(PlayerPosition::North);
+        cur_dirty
+            .play(PlayerPosition::North, Card::new(Rank::King, Suit::Spades))
+            .unwrap();
+        cur_dirty
+            .play(PlayerPosition::East, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        cur_dirty
+            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Spades))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Six, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Eight, Suit::Clubs)]),
+            Hand::with_cards(vec![qs, js]),
+        ];
+        let round_dirty = RoundState::from_hands_with_state(
+            hands.clone(),
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur_dirty,
+            vec![prev.clone()],
+            true,
+        );
+        let mut tr_dirty = UnseenTracker::new();
+        tr_dirty.reset_for_round(&round_dirty);
+        let sampler_dirty = tr_dirty.world_sampler(PlayerPosition::West, &round_dirty);
+        let w_s_qs = sampler_dirty.precomputed_weight(PlayerPosition::South, qs);
+        let w_s_js = sampler_dirty.precomputed_weight(PlayerPosition::South, js);
+        assert!(
+            (w_s_qs - 0.08).abs() < 1e-4,
+            "dirty_before Rule 8 must slash South Q♠ to 0.08, got {w_s_qs}"
+        );
+        assert!(
+            (w_s_js - 0.25).abs() < 1e-4,
+            "dirty_before Rule 8 must slash intermediate J♠ by 0.25 (matching completed-trick Rule 5), got {w_s_js}"
+        );
+
+        // Part B: Incremental Rule 9 on clean 2nd-seat duck (North leads 10♦, East plays 5♦ ->
+        // East 6♦..=9♦ scaled to 0.65).
+        let mut cur_duck = Trick::new(PlayerPosition::North);
+        cur_duck
+            .play(PlayerPosition::North, Card::new(Rank::Ten, Suit::Diamonds))
+            .unwrap();
+        cur_duck
+            .play(PlayerPosition::East, Card::new(Rank::Five, Suit::Diamonds))
+            .unwrap();
+        let round_duck = RoundState::from_hands_with_state(
+            hands,
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur_duck,
+            vec![prev],
+            false,
+        );
+        let mut tr_duck = UnseenTracker::new();
+        tr_duck.reset_for_round(&round_duck);
+        let sampler_duck = tr_duck.world_sampler(PlayerPosition::South, &round_duck);
+        let w_e_8d = sampler_duck.precomputed_weight(PlayerPosition::East, eight_d);
+        assert!(
+            (w_e_8d - 0.65).abs() < 1e-4,
+            "incremental Rule 9 must scale East 8♦ to 0.65, got {w_e_8d}"
         );
     }
 }

@@ -772,8 +772,13 @@ fn score_slough(
             // Guaranteed fellow-defender moon-kill: every remaining non-void seat is a fellow
             // defender, so never dilute by `prov_certainty_pct`, and enforce a +20,000 floor so
             // any moon-breaking penalty slough ALWAYS beats dumping bare A♠/K♠ (+18,600) or K♣!
+            // Still penalize kingmaking busts so a safe 1-pt heart moon-kill outscores a
+            // kingmaking Q♠ kill!
             let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
             score += fv.max(20_000);
+            if is_kingmaker_bust(pw, card_pen, ctx, info.table_penalties) {
+                score -= 30_000;
+            }
         } else {
             let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
             score += (fv * prov_certainty_pct) / 100;
@@ -1523,9 +1528,9 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
         if style == BotStyle::Cautious && ctx.round.hearts_broken() && ctx.cards_played() < 16 {
             score -= weights().early_hearts_lead_caution;
         }
-        if style == BotStyle::Cautious && higher_unseen > 0 && non_void_opps > 0 {
+        if (style == BotStyle::Cautious || p_win > 25) && higher_unseen > 0 && non_void_opps > 0 {
             // Price p_win-scaled heart self-capture risk so risky mid-high hearts (e.g. 9♥ at
-            // p_win = 46%) don't outscore clean side-suit leads like 10♦.
+            // p_win = 46%) don't outscore clean side-suit leads like 10♦ (including in HuntLeader!).
             score -= p_win * 45;
         }
         if style == BotStyle::HuntLeader && higher_unseen >= 1 && p_win <= 25 {

@@ -146,8 +146,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
         ctx.difficulty,
         BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
     ) && ctx.passing_direction.requires_selection()
-        && n == 13
-        && !passing_to_kingmaker_target;
+        && n == 13;
 
     let moon_eval = if use_pimc_pass {
         Some(super::evaluate_moon_hand(ctx))
@@ -156,8 +155,14 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
     };
     let inject_moon_alts = use_pimc_pass
         && style != BotStyle::AggressiveMoon
-        && moon_eval.is_some_and(|e| e.winners >= 6);
+        && moon_eval.is_some_and(|e| {
+            e.has_heart_control
+                && ((e.winners >= 7 && e.losers <= 6)
+                    || (my_score > snapshot.min_score + 20 && e.winners >= 6 && e.losers <= 6))
+        });
     let inject_safe_alts = use_pimc_pass && style == BotStyle::AggressiveMoon;
+    let allow_extras_to_force_pimc = inject_safe_alts
+        || moon_eval.is_some_and(|e| e.has_heart_control && e.winners >= 7 && e.losers <= 6);
     let safe_eval_ctx = PassEvalContext {
         style: BotStyle::Cautious,
         ..eval_ctx
@@ -230,7 +235,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
                 // Calibrate cross-mode score relative to primary `best_score` so PIMC rollouts
                 // arbitrate Moon vs Safe fairly without corrupting `best_planner_score`.
                 let calibrated = primary_score
-                    .max(best_score.saturating_sub(1_600 + (rank_idx as i32) * 800))
+                    .max(best_score.saturating_sub(3_200 + (rank_idx as i32) * 800))
                     .min(best_score);
                 extra_candidates.push((calibrated, triple, ordered));
             }
@@ -241,6 +246,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
             orig_counts,
             orig_has_qs,
             &extra_candidates,
+            allow_extras_to_force_pimc,
         )
     } else {
         Vec::new()
@@ -254,7 +260,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
     })
 }
 
-/// Build a structurally diverse candidate pool (up to 12 triples) for PIMC pass verification.
+/// Build a structurally diverse candidate pool (up to 16 triples) for PIMC pass verification.
 /// Injects the best structurally diverse triples within `DIVERSE_WINDOW` (5,000) — Club-void,
 /// Diamond-void, Spade-void, Heart-shed, Keep-Q♠, Pass-Q♠ — plus any cross-mode Moon/Safe
 /// candidates, then fills remaining slots within `STRICT_WINDOW` (3,500).
@@ -266,12 +272,13 @@ fn select_pimc_pass_candidates(
     orig_counts: [usize; 4],
     hand_has_qs: bool,
     extra_candidates: &[(i32, [Card; 3], [Card; 3])],
+    allow_extras_to_force_pimc: bool,
 ) -> Vec<([Card; 3], i32)> {
     if all_scored.is_empty() {
         return Vec::new();
     }
 
-    const MAX_CANDIDATES: usize = 12;
+    const MAX_CANDIDATES: usize = 16;
     const STRICT_WINDOW: i32 = 3_500;
     const DIVERSE_WINDOW: i32 = 5_000;
 
@@ -353,10 +360,17 @@ fn select_pimc_pass_candidates(
         }
     }
 
-    // Inject cross-mode Moon / Safe arbitration candidates (e.g. top-2 score_moon_pass triples
-    // when moon_eval.winners >= 6, or top-2 safe triples when style == AggressiveMoon).
-    for &item in extra_candidates {
-        push_unique(&mut chosen, item);
+    // Inject cross-mode Moon / Safe arbitration candidates, but do NOT let weaker desperation
+    // moon alts bypass the clear-winner skip when primary candidates already have a runaway winner.
+    let has_close_primary = chosen.len() >= 2
+        || all_scored
+            .iter()
+            .skip(1)
+            .any(|item| best_score - item.0 <= STRICT_WINDOW);
+    if has_close_primary || allow_extras_to_force_pimc {
+        for &item in extra_candidates {
+            push_unique(&mut chosen, item);
+        }
     }
 
     // Fill remaining slots up to MAX_CANDIDATES with top overall triples within STRICT_WINDOW.
@@ -1527,7 +1541,7 @@ mod tests {
         // Clear winner (gap 5_500 > DIVERSE_WINDOW 5_000): must return empty (skip PIMC).
         let clear = vec![(10_000, c1, sort_t(c1)), (4_500, c2, sort_t(c2))];
         assert!(
-            select_pimc_pass_candidates(&clear, 10_000, [3, 3, 4, 3], true, &[]).is_empty(),
+            select_pimc_pass_candidates(&clear, 10_000, [3, 3, 4, 3], true, &[], false).is_empty(),
             "clear PassPlanner winner must skip PIMC"
         );
 
@@ -1606,11 +1620,11 @@ mod tests {
             (6_400, club_void, sort_t(club_void)),
             (6_200, diam_void, sort_t(diam_void)),
         ];
-        let pool = select_pimc_pass_candidates(&close, 10_000, [3, 3, 4, 3], true, &[]);
+        let pool = select_pimc_pass_candidates(&close, 10_000, [3, 3, 4, 3], true, &[], false);
         assert_eq!(
             pool.len(),
             9,
-            "widened 12-candidate pool retains all 9 qualifying triples"
+            "widened 16-candidate pool retains all 9 qualifying triples"
         );
         assert_eq!(
             pool[0],
@@ -1676,7 +1690,8 @@ mod tests {
             (8_500, keep6, sort_t(keep6)),
             (6_800, pass_qs, sort_t(pass_qs)),
         ];
-        let sym_pool = select_pimc_pass_candidates(&keep_heavy, 10_000, [4, 4, 4, 1], true, &[]);
+        let sym_pool =
+            select_pimc_pass_candidates(&keep_heavy, 10_000, [4, 4, 4, 1], true, &[], false);
         assert_eq!(sym_pool.len(), 7);
         assert!(
             sym_pool.iter().any(|&(t, s)| t == pass_qs && s == 6_800),
@@ -1694,7 +1709,8 @@ mod tests {
             (10_000, c1, sort_t(c1)),
             (5_800, spade_void, sort_t(spade_void)),
         ];
-        let l1_pool = select_pimc_pass_candidates(&l1_scored, 10_000, [4, 3, 3, 3], false, &[]);
+        let l1_pool =
+            select_pimc_pass_candidates(&l1_scored, 10_000, [4, 3, 3, 3], false, &[], false);
         assert_eq!(
             l1_pool.len(),
             2,
@@ -1705,26 +1721,9 @@ mod tests {
             "Spade-void triple must be injected"
         );
 
-        // Pool cap = 12 when > 12 close triples exist.
+        // Pool cap = 16 when > 16 close triples exist.
         let mut many = Vec::new();
-        for (idx, r) in [
-            Rank::Two,
-            Rank::Three,
-            Rank::Four,
-            Rank::Five,
-            Rank::Six,
-            Rank::Seven,
-            Rank::Eight,
-            Rank::Nine,
-            Rank::Ten,
-            Rank::Jack,
-            Rank::Queen,
-            Rank::King,
-            Rank::Ace,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, r) in Rank::ORDERED.into_iter().enumerate() {
             let t = [
                 Card::new(r, Suit::Clubs),
                 Card::new(Rank::Ace, Suit::Diamonds),
@@ -1732,7 +1731,18 @@ mod tests {
             ];
             many.push((10_000 - (idx as i32) * 100, t, sort_t(t)));
         }
-        let capped = select_pimc_pass_candidates(&many, 10_000, [4, 4, 3, 2], false, &[]);
-        assert_eq!(capped.len(), 12, "candidate pool must cap at 12");
+        for (idx, r) in [Rank::Two, Rank::Three, Rank::Four, Rank::Five, Rank::Six]
+            .into_iter()
+            .enumerate()
+        {
+            let t = [
+                Card::new(r, Suit::Clubs),
+                Card::new(Rank::Ace, Suit::Diamonds),
+                Card::new(Rank::Queen, Suit::Diamonds),
+            ];
+            many.push((8_600 - (idx as i32) * 100, t, sort_t(t)));
+        }
+        let capped = select_pimc_pass_candidates(&many, 10_000, [4, 4, 3, 2], false, &[], false);
+        assert_eq!(capped.len(), 16, "candidate pool must cap at 16");
     }
 }
