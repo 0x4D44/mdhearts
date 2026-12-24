@@ -1805,10 +1805,7 @@ fn record_pimc_stats(ctx: &BotContext<'_>, res: &super::search_deep::DeepSearchR
             ab_margin: 200,
         },
     };
-    let cap_ms = match ctx.difficulty {
-        BotDifficulty::SearchLookahead => 150u32,
-        _ => 40u32,
-    };
+    let cap_ms = super::search_deep::difficulty_time_cap_ms(ctx);
     let utilization = (((res.elapsed_ms as f32) / (cap_ms as f32)) * 100.0)
         .round()
         .clamp(0.0, 100.0) as u8;

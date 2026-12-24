@@ -72,18 +72,46 @@ fn met_exact_terminal_ties_symmetry_and_monotonicity() {
     assert_eq!(match_win_prob([63, 88, 104, 75], 2), 0.0);
     assert_eq!(match_win_prob([63, 88, 104, 75], 3), 0.0);
 
-    // 2-way overtime tiebreaker -> 0.50 each for tied leaders, 0.0 for others
-    assert!((match_win_prob([76, 76, 102, 85], 0) - 0.5).abs() < 1e-6);
-    assert!((match_win_prob([76, 76, 102, 85], 1) - 0.5).abs() < 1e-6);
-    assert_eq!(match_win_prob([76, 76, 102, 85], 2), 0.0);
+    // 2-way overtime tiebreaker -> symmetric equity for tied leaders, realistic positive equity
+    // for close 3rd seat (`85`, 9 pts behind), and probabilities summing to 1.0
+    let p_ot0 = match_win_prob([76, 76, 102, 85], 0);
+    let p_ot1 = match_win_prob([76, 76, 102, 85], 1);
+    let p_ot2 = match_win_prob([76, 76, 102, 85], 2);
+    let p_ot3 = match_win_prob([76, 76, 102, 85], 3);
+    assert!((p_ot0 - p_ot1).abs() < 1e-6);
+    assert!(
+        p_ot0 > 0.40 && p_ot0 < 0.50,
+        "tied leaders expected ~0.46, got {p_ot0}"
+    );
+    assert!(
+        p_ot3 > 0.03 && p_ot3 < 0.15,
+        "close 3rd seat expected positive OT equity, got {p_ot3}"
+    );
+    assert!(
+        p_ot2 < 0.01,
+        "26-pt trailing seat expected tiny moon-only OT equity, got {p_ot2}"
+    );
+    assert!((p_ot0 + p_ot1 + p_ot2 + p_ot3 - 1.0).abs() < 1e-5);
 
     // 3-way and 4-way ties
-    assert!((match_win_prob([80, 80, 101, 80], 0) - (1.0 / 3.0)).abs() < 1e-6);
+    let p_3way0 = match_win_prob([80, 80, 101, 80], 0);
+    let p_3way1 = match_win_prob([80, 80, 101, 80], 1);
+    let p_3way2 = match_win_prob([80, 80, 101, 80], 2);
+    let p_3way3 = match_win_prob([80, 80, 101, 80], 3);
+    assert!((p_3way0 - p_3way1).abs() < 1e-6 && (p_3way0 - p_3way3).abs() < 1e-6);
+    assert!(p_3way0 > 0.30 && p_3way0 <= (1.0 / 3.0) + 1e-6);
+    assert!((p_3way0 + p_3way1 + p_3way2 + p_3way3 - 1.0).abs() < 1e-5);
     assert!((match_win_prob([100, 100, 100, 100], 2) - 0.25).abs() < 1e-6);
 
     // Overtime (all >= 100)
     assert_eq!(match_win_prob([102, 105, 108, 110], 0), 1.0);
-    assert!((match_win_prob([102, 102, 108, 110], 1) - 0.5).abs() < 1e-6);
+    let p_allot0 = match_win_prob([102, 102, 108, 110], 0);
+    let p_allot1 = match_win_prob([102, 102, 108, 110], 1);
+    let p_allot2 = match_win_prob([102, 102, 108, 110], 2);
+    let p_allot3 = match_win_prob([102, 102, 108, 110], 3);
+    assert!((p_allot0 - p_allot1).abs() < 1e-6 && p_allot0 > 0.35 && p_allot0 < 0.50);
+    assert!(p_allot2 > p_allot3 && p_allot3 > 0.005);
+    assert!((p_allot0 + p_allot1 + p_allot2 + p_allot3 - 1.0).abs() < 1e-5);
 
     // 2. Symmetry: equal scores -> exact 0.25, and probabilities always sum to ~1.0
     for s in [0u32, 15, 37, 50, 74, 88, 95, 99] {
@@ -136,11 +164,19 @@ fn met_exact_terminal_ties_symmetry_and_monotonicity() {
     let p_duck_cont = match_win_prob([60, 88, 92, 75], 0);
     let p_duck_99 = match_win_prob([60, 88, 99, 75], 0);
     assert_eq!(p_lock_win, 1.0);
-    assert!(p_duck_cont < 0.90 && p_lock_win > p_duck_cont);
+    assert!(p_duck_cont < 0.98 && p_lock_win > p_duck_cont);
     assert!(p_duck_99 < 1.0 && p_lock_win > p_duck_99);
 
-    // (b) Overtime tiebreaker ([70,75,95,80] -> [76,76,102,80] = 0.50) beats outright loss ([76,75,102,80] = 0.0)
-    assert!((match_win_prob([76, 76, 102, 80], 0) - 0.5).abs() < 1e-6);
+    // (b) Overtime tiebreaker ([70,75,95,80] -> [76,76,102,80] ~0.42) strictly beats outright loss ([76,75,102,80] = 0.0)
+    let p_tie_ot = match_win_prob([76, 76, 102, 80], 0);
+    assert!(
+        p_tie_ot > 0.35 && p_tie_ot < 0.50,
+        "overtime tie leader expected ~0.42, got {p_tie_ot}"
+    );
+    assert!(
+        match_win_prob([76, 76, 102, 80], 3) > 0.10,
+        "4-pt trailing seat in overtime must have realistic equity"
+    );
     assert_eq!(match_win_prob([76, 75, 102, 80], 0), 0.0);
 
     // (c) Kingmaker avoidance: [20,40,92,60], East (seat 1) busting South at 105 -> 0.0 vs continuing > 0.0

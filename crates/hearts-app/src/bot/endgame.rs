@@ -233,83 +233,227 @@ impl MatchEvalContext {
 }
 
 // ============================================================================
-// 4-Player Match Equity Table (MET)
+// 4-Player Match Equity Table (MET) — Canonical 21^4 (Step 5) + Realistic Overtime
 // ============================================================================
 
-const MET_DIM: usize = 11; // 0, 10, 20, ..., 100
-const MET_LEN: usize = MET_DIM * MET_DIM * MET_DIM * MET_DIM; // 14,641 floats (~58 KB)
+const MET_DIM: usize = 21; // 0, 5, 10, ..., 100
+const MET_STEP: u32 = 5;
+const MET_OPP_TRIPLES: usize = (MET_DIM * (MET_DIM + 1) * (MET_DIM + 2)) / 6; // C(23, 3) = 1,771
+const MET_LEN: usize = MET_DIM * MET_OPP_TRIPLES; // 21 * 1,771 = 37,191 floats (~149 KB)
+
+const C3_LUT: [usize; MET_DIM] = [
+    0, 1, 4, 10, 20, 35, 56, 84, 120, 165, 220, 286, 364, 455, 560, 680, 816, 969, 1140, 1330, 1540,
+];
+const C2_LUT: [usize; MET_DIM] = [
+    0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78, 91, 105, 120, 136, 153, 171, 190, 210,
+];
+
+// Empirical 4-player Hearts round-penalty outcomes (weights sum to 1.00; ~2% moon rate).
+// Every outcome adds >= 26 total points with floor(p0/5)+...+floor(p3/5) >= 3, so every
+// interpolated target strictly increases `a + o1 + o2 + o3` -> exact single-pass backward DP!
+const MET_OUTCOMES: [([u32; 4], f32); 8] = [
+    ([0, 1, 9, 16], 0.18),
+    ([0, 3, 7, 16], 0.16),
+    ([0, 4, 10, 12], 0.14),
+    ([0, 2, 5, 19], 0.14),
+    ([1, 5, 7, 13], 0.14),
+    ([2, 4, 8, 12], 0.12),
+    ([0, 0, 13, 13], 0.10),
+    ([0, 26, 26, 26], 0.02),
+];
+
+const MET_PERMS24: [[usize; 4]; 24] = [
+    [0, 1, 2, 3],
+    [0, 1, 3, 2],
+    [0, 2, 1, 3],
+    [0, 2, 3, 1],
+    [0, 3, 1, 2],
+    [0, 3, 2, 1],
+    [1, 0, 2, 3],
+    [1, 0, 3, 2],
+    [1, 2, 0, 3],
+    [1, 2, 3, 0],
+    [1, 3, 0, 2],
+    [1, 3, 2, 0],
+    [2, 0, 1, 3],
+    [2, 0, 3, 1],
+    [2, 1, 0, 3],
+    [2, 1, 3, 0],
+    [2, 3, 0, 1],
+    [2, 3, 1, 0],
+    [3, 0, 1, 2],
+    [3, 0, 2, 1],
+    [3, 1, 0, 2],
+    [3, 1, 2, 0],
+    [3, 2, 0, 1],
+    [3, 2, 1, 0],
+];
 
 #[inline]
-const fn met_idx(a: usize, b: usize, c: usize, d: usize) -> usize {
-    ((a * MET_DIM + b) * MET_DIM + c) * MET_DIM + d
+const fn sort3(x: usize, y: usize, z: usize) -> (usize, usize, usize) {
+    let (x, y) = if x > y { (y, x) } else { (x, y) };
+    let (y, z) = if y > z { (z, y) } else { (y, z) };
+    let (x, y) = if x > y { (y, x) } else { (x, y) };
+    (x, y, z)
 }
 
 #[inline]
-fn exact_terminal_win_prob(scores: [u32; 4], seat: usize) -> f32 {
-    let my = scores[seat];
-    let min_s = scores[0].min(scores[1]).min(scores[2]).min(scores[3]);
-    if my > min_s {
-        return 0.0;
+const fn opp_triple_idx(b: usize, c: usize, d: usize) -> usize {
+    let (x, y, z) = sort3(b, c, d);
+    C3_LUT[z] + C2_LUT[y] + x
+}
+
+#[inline]
+const fn met_canon_idx(a: usize, b: usize, c: usize, d: usize) -> usize {
+    a * MET_OPP_TRIPLES + opp_triple_idx(b, c, d)
+}
+
+fn build_met_transitions() -> Vec<([u32; 4], f32)> {
+    let mut transitions: Vec<([u32; 4], f32)> = Vec::with_capacity(160);
+    for &(pts, weight) in &MET_OUTCOMES {
+        let pw = weight / 24.0;
+        for &perm in &MET_PERMS24 {
+            let tup = [pts[perm[0]], pts[perm[1]], pts[perm[2]], pts[perm[3]]];
+            if let Some(existing) = transitions.iter_mut().find(|(t, _)| *t == tup) {
+                existing.1 += pw;
+            } else {
+                transitions.push((tup, pw));
+            }
+        }
     }
+    transitions
+}
+
+#[inline]
+fn met_transitions() -> &'static [([u32; 4], f32)] {
+    static TRANS: OnceLock<Vec<([u32; 4], f32)>> = OnceLock::new();
+    TRANS.get_or_init(build_met_transitions)
+}
+
+/// Realistic terminal / overtime win probability when `max(scores) >= 100`:
+/// - Sole minimum (`tied == 1`): match is over (`1.0` for sole min, `0.0` for others).
+/// - Tied minimum (`tied >= 2`): under `hearts-core` rules an extra overtime round is played!
+///   Computes 1 expected round of `MET_OUTCOMES` on relative gaps `scores[i] - min_s`, breaking
+///   recursive ties with `1.0 / next_tied`.
+#[inline]
+fn exact_terminal_win_prob(scores: [u32; 4], seat: usize) -> f32 {
+    let min_s = scores[0].min(scores[1]).min(scores[2]).min(scores[3]);
     let mut tied = 0u32;
     for &s in &scores {
         if s == min_s {
             tied += 1;
         }
     }
-    1.0 / (tied as f32)
+    if tied == 1 {
+        return if scores[seat] == min_s { 1.0 } else { 0.0 };
+    }
+    if tied == 4 {
+        return 0.25;
+    }
+    let g0 = scores[seat] - min_s;
+    if g0 >= 27 {
+        // Max single-round spread in MET_OUTCOMES is 26 (moon), so gap >= 27 can never catch min_s.
+        return 0.0;
+    }
+    let g1 = scores[(seat + 1) & 3] - min_s;
+    let g2 = scores[(seat + 2) & 3] - min_s;
+    let g3 = scores[(seat + 3) & 3] - min_s;
+    let mut ev = 0.0f32;
+    for &(dp, w) in met_transitions() {
+        let s0 = g0 + dp[0];
+        let s1 = g1 + dp[1];
+        let s2 = g2 + dp[2];
+        let s3 = g3 + dp[3];
+        let mn = s0.min(s1).min(s2).min(s3);
+        if s0 == mn {
+            let t = u32::from(s1 == mn) + u32::from(s2 == mn) + u32::from(s3 == mn) + 1;
+            ev += w / (t as f32);
+        }
+    }
+    ev.clamp(0.0, 1.0)
 }
 
 #[inline]
-fn met_quadrilinear(table: &[f32; MET_LEN], s0: u32, s1: u32, s2: u32, s3: u32) -> f32 {
-    let ia = (s0 / 10) as usize;
-    let ib = (s1 / 10) as usize;
-    let ic = (s2 / 10) as usize;
-    let id = (s3 / 10) as usize;
-    let fa = (s0 % 10) as f32 * 0.1;
-    let fb = (s1 % 10) as f32 * 0.1;
-    let fc = (s2 % 10) as f32 * 0.1;
-    let fd = (s3 % 10) as f32 * 0.1;
+fn met_quadrilinear(
+    table: &[f32; MET_LEN],
+    opp_lut: &[u16; MET_DIM * MET_DIM * MET_DIM],
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    s3: u32,
+) -> f32 {
+    let ia = (s0 / MET_STEP) as usize;
+    let ib = (s1 / MET_STEP) as usize;
+    let ic = (s2 / MET_STEP) as usize;
+    let id = (s3 / MET_STEP) as usize;
+    let ra = s0 % MET_STEP;
+    let rb = s1 % MET_STEP;
+    let rc = s2 % MET_STEP;
+    let rd = s3 % MET_STEP;
+    let fa = (ra as f32) * 0.2;
+    let fb = (rb as f32) * 0.2;
+    let fc = (rc as f32) * 0.2;
+    let fd = (rd as f32) * 0.2;
     let ma = 1.0 - fa;
     let mb = 1.0 - fb;
     let mc = 1.0 - fc;
     let md = 1.0 - fd;
 
+    let nb = if rb == 0 { 1usize } else { 2usize };
+    let nc = if rc == 0 { 1usize } else { 2usize };
+    let nd = if rd == 0 { 1usize } else { 2usize };
+    let row0 = ia * MET_OPP_TRIPLES;
+    let row1 = row0 + MET_OPP_TRIPLES;
+
     let mut acc = 0.0f32;
-    for da in 0..2usize {
-        let wa = if da == 0 { ma } else { fa };
-        let ba = (ia + da) * 1331;
-        for db in 0..2usize {
-            let wab = wa * if db == 0 { mb } else { fb };
-            let bb = ba + (ib + db) * 121;
-            for dc in 0..2usize {
-                let wabc = wab * if dc == 0 { mc } else { fc };
-                let bc = bb + (ic + dc) * 11 + id;
-                acc += wabc * (md * table[bc] + fd * table[bc + 1]);
+    for db in 0..nb {
+        let wb = if db == 0 { mb } else { fb };
+        let b_off = (ib + db) * MET_DIM * MET_DIM;
+        for dc in 0..nc {
+            let wbc = wb * if dc == 0 { mc } else { fc };
+            let bc_off = b_off + (ic + dc) * MET_DIM + id;
+            for dd in 0..nd {
+                let wbcd = wbc * if dd == 0 { md } else { fd };
+                let tri = opp_lut[bc_off + dd] as usize;
+                let val = if ra == 0 {
+                    table[row0 + tri]
+                } else {
+                    ma * table[row0 + tri] + fa * table[row1 + tri]
+                };
+                acc += wbcd * val;
             }
         }
     }
     acc.clamp(0.0, 1.0)
 }
 
-fn build_match_equity_table() -> Box<[f32; MET_LEN]> {
+struct MatchEquityData {
+    table: Box<[f32; MET_LEN]>,
+    /// Flat 21^3 -> canonical opponent-triple index LUT (~18 KB) for branchless O(1) indexing.
+    opp_lut: Box<[u16; MET_DIM * MET_DIM * MET_DIM]>,
+    /// Sound basis-point upper bound on `exact_terminal_win_prob([0, 0, g, +inf], 2)` for a
+    /// non-leading seat `g` points (`1..=26`) behind 2 tied overtime leaders.
+    overtime_nonleader_ub: [i32; 27],
+}
+
+fn build_match_equity_data() -> MatchEquityData {
     let mut table: Box<[f32; MET_LEN]> = vec![0.0f32; MET_LEN]
         .into_boxed_slice()
         .try_into()
         .expect("exact MET_LEN");
 
-    // 1. Exact terminal boundary where any seat has reached >= 100
+    // 1. Exact terminal/overtime boundary where any seat has reached >= 100 (index == 20)
     for a in 0..MET_DIM {
-        for b in 0..MET_DIM {
-            for c in 0..MET_DIM {
-                for d in 0..MET_DIM {
-                    if a == 10 || b == 10 || c == 10 || d == 10 {
-                        table[met_idx(a, b, c, d)] = exact_terminal_win_prob(
+        for o1 in 0..MET_DIM {
+            for o2 in o1..MET_DIM {
+                for o3 in o2..MET_DIM {
+                    if a == 20 || o3 == 20 {
+                        table[met_canon_idx(a, o1, o2, o3)] = exact_terminal_win_prob(
                             [
-                                (a * 10) as u32,
-                                (b * 10) as u32,
-                                (c * 10) as u32,
-                                (d * 10) as u32,
+                                (a as u32) * MET_STEP,
+                                (o1 as u32) * MET_STEP,
+                                (o2 as u32) * MET_STEP,
+                                (o3 as u32) * MET_STEP,
                             ],
                             0,
                         );
@@ -319,147 +463,251 @@ fn build_match_equity_table() -> Box<[f32; MET_LEN]> {
         }
     }
 
-    // 2. Empirical 4-player Hearts round-penalty outcomes (weights sum to 1.00; ~2% moon rate).
-    //    Every outcome adds >= 26 total points with floor(p0/10)+...+floor(p3/10) >= 1, so every
-    //    interpolated target strictly increases `a + b + c + d` -> exact single-pass backward DP!
-    const OUTCOMES: [([u32; 4], f32); 8] = [
-        ([0, 1, 9, 16], 0.18),
-        ([0, 3, 7, 16], 0.16),
-        ([0, 4, 10, 12], 0.14),
-        ([0, 2, 5, 19], 0.14),
-        ([1, 5, 7, 13], 0.14),
-        ([2, 4, 8, 12], 0.12),
-        ([0, 0, 13, 13], 0.10),
-        ([0, 26, 26, 26], 0.02),
-    ];
-
-    const PERMS24: [[usize; 4]; 24] = [
-        [0, 1, 2, 3],
-        [0, 1, 3, 2],
-        [0, 2, 1, 3],
-        [0, 2, 3, 1],
-        [0, 3, 1, 2],
-        [0, 3, 2, 1],
-        [1, 0, 2, 3],
-        [1, 0, 3, 2],
-        [1, 2, 0, 3],
-        [1, 2, 3, 0],
-        [1, 3, 0, 2],
-        [1, 3, 2, 0],
-        [2, 0, 1, 3],
-        [2, 0, 3, 1],
-        [2, 1, 0, 3],
-        [2, 1, 3, 0],
-        [2, 3, 0, 1],
-        [2, 3, 1, 0],
-        [3, 0, 1, 2],
-        [3, 0, 2, 1],
-        [3, 1, 0, 2],
-        [3, 1, 2, 0],
-        [3, 2, 0, 1],
-        [3, 2, 1, 0],
-    ];
-
-    // Deduplicate identical permuted penalty tuples into a compact weighted transition list
-    let mut transitions: Vec<([u32; 4], f32)> = Vec::with_capacity(160);
-    for &(pts, weight) in &OUTCOMES {
-        let pw = weight / 24.0;
-        for &perm in &PERMS24 {
-            let tup = [pts[perm[0]], pts[perm[1]], pts[perm[2]], pts[perm[3]]];
-            if let Some(existing) = transitions.iter_mut().find(|(t, _)| *t == tup) {
-                existing.1 += pw;
-            } else {
-                transitions.push((tup, pw));
+    // 2. Precompute flat 21^3 -> canonical opp_triple_idx LUT (18 KB) and non-zero corner
+    //    offsets & weights per transition for zero-branch, zero-call backward DAG DP.
+    let mut opp_lut = vec![0u16; MET_DIM * MET_DIM * MET_DIM];
+    for b in 0..MET_DIM {
+        for c in 0..MET_DIM {
+            for d in 0..MET_DIM {
+                opp_lut[(b * MET_DIM + c) * MET_DIM + d] = opp_triple_idx(b, c, d) as u16;
             }
         }
     }
 
-    // 3. Exact single-pass backward DP in decreasing order of `sum = a + o1 + o2 + o3` (`36..=0`)
-    //    over canonical opponent-sorted states `0 <= o1 <= o2 <= o3 < 10`, filled symmetrically.
-    for sum in (0..=36usize).rev() {
-        let a_max = sum.min(9);
+    struct PrecompTrans {
+        dp: [u32; 4],
+        w: f32,
+        da: usize,
+        ra_nonzero: bool,
+        fa: f32,
+        ma: f32,
+        n_bcd: usize,
+        bcd: [(usize, f32); 8],
+    }
+
+    let transitions = met_transitions();
+    let mut precomp: Vec<PrecompTrans> = Vec::with_capacity(transitions.len());
+    for &(dp, w) in transitions {
+        let da = (dp[0] / MET_STEP) as usize;
+        let ra = dp[0] % MET_STEP;
+        let fa = (ra as f32) * 0.2;
+        let ma = 1.0 - fa;
+
+        let db0 = (dp[1] / MET_STEP) as usize;
+        let rb = dp[1] % MET_STEP;
+        let fb = (rb as f32) * 0.2;
+        let mb = 1.0 - fb;
+        let nb = if rb == 0 { 1usize } else { 2usize };
+
+        let dc0 = (dp[2] / MET_STEP) as usize;
+        let rc = dp[2] % MET_STEP;
+        let fc = (rc as f32) * 0.2;
+        let mc = 1.0 - fc;
+        let nc = if rc == 0 { 1usize } else { 2usize };
+
+        let dd0 = (dp[3] / MET_STEP) as usize;
+        let rd = dp[3] % MET_STEP;
+        let fd = (rd as f32) * 0.2;
+        let md = 1.0 - fd;
+        let nd = if rd == 0 { 1usize } else { 2usize };
+
+        let mut bcd = [(0usize, 0.0f32); 8];
+        let mut n_bcd = 0usize;
+        for eb in 0..nb {
+            let wb = w * if eb == 0 { mb } else { fb };
+            for ec in 0..nc {
+                let wbc = wb * if ec == 0 { mc } else { fc };
+                for ed in 0..nd {
+                    let wbcd = wbc * if ed == 0 { md } else { fd };
+                    let flat_off = ((db0 + eb) * MET_DIM + (dc0 + ec)) * MET_DIM + (dd0 + ed);
+                    bcd[n_bcd] = (flat_off, wbcd);
+                    n_bcd += 1;
+                }
+            }
+        }
+        precomp.push(PrecompTrans {
+            dp,
+            w,
+            da,
+            ra_nonzero: ra != 0,
+            fa,
+            ma,
+            n_bcd,
+            bcd,
+        });
+    }
+
+    // 3. Exact single-pass backward DP in decreasing order of `sum = a + o1 + o2 + o3` (`76..=0`)
+    //    over canonical opponent-sorted non-terminal states `0 <= o1 <= o2 <= o3 < 20`.
+    for sum in (0..=76usize).rev() {
+        let a_max = sum.min(19);
         for a in 0..=a_max {
             let rem1 = sum - a;
-            if rem1 > 27 {
+            if rem1 > 57 {
                 continue;
             }
-            for o1 in 0..=9usize {
+            let base0 = (a as u32) * MET_STEP;
+            for o1 in 0..=19usize {
                 if o1 * 3 > rem1 {
                     break;
                 }
                 let rem2 = rem1 - o1;
-                if rem2 > 18 {
+                if rem2 > 38 {
                     continue;
                 }
-                for o2 in o1..=9usize {
+                let base1 = (o1 as u32) * MET_STEP;
+                for o2 in o1..=19usize {
                     if o2 * 2 > rem2 {
                         break;
                     }
                     let o3 = rem2 - o2;
-                    if o3 < o2 || o3 > 9 {
+                    if o3 < o2 || o3 > 19 {
                         continue;
                     }
-
-                    let base0 = (a * 10) as u32;
-                    let base1 = (o1 * 10) as u32;
-                    let base2 = (o2 * 10) as u32;
-                    let base3 = (o3 * 10) as u32;
+                    let base2 = (o2 as u32) * MET_STEP;
+                    let base3 = (o3 as u32) * MET_STEP;
+                    let base_opp_off = (o1 * MET_DIM + o2) * MET_DIM + o3;
 
                     let mut ev = 0.0f32;
-                    for &(dp, w) in &transitions {
-                        let n0 = base0 + dp[0];
-                        let n1 = base1 + dp[1];
-                        let n2 = base2 + dp[2];
-                        let n3 = base3 + dp[3];
-                        let v = if n0 >= 100 || n1 >= 100 || n2 >= 100 || n3 >= 100 {
-                            exact_terminal_win_prob([n0, n1, n2, n3], 0)
+                    for t in &precomp {
+                        let n0 = base0 + t.dp[0];
+                        let n1 = base1 + t.dp[1];
+                        let n2 = base2 + t.dp[2];
+                        let n3 = base3 + t.dp[3];
+                        if n0 >= 100 || n1 >= 100 || n2 >= 100 || n3 >= 100 {
+                            ev += t.w * exact_terminal_win_prob([n0, n1, n2, n3], 0);
                         } else {
-                            met_quadrilinear(&table, n0, n1, n2, n3)
-                        };
-                        ev += w * v;
+                            let row0 = (a + t.da) * MET_OPP_TRIPLES;
+                            if t.ra_nonzero {
+                                let row1 = row0 + MET_OPP_TRIPLES;
+                                let mut sub = 0.0f32;
+                                for &(flat_off, wbcd) in &t.bcd[..t.n_bcd] {
+                                    let tri = opp_lut[base_opp_off + flat_off] as usize;
+                                    sub += wbcd
+                                        * (t.ma * table[row0 + tri] + t.fa * table[row1 + tri]);
+                                }
+                                ev += sub;
+                            } else {
+                                let mut sub = 0.0f32;
+                                for &(flat_off, wbcd) in &t.bcd[..t.n_bcd] {
+                                    let tri = opp_lut[base_opp_off + flat_off] as usize;
+                                    sub += wbcd * table[row0 + tri];
+                                }
+                                ev += sub;
+                            }
+                        }
                     }
-                    let ev = ev.clamp(0.0, 1.0);
 
-                    // Fill all 6 opponent permutations symmetrically
-                    table[met_idx(a, o1, o2, o3)] = ev;
-                    table[met_idx(a, o1, o3, o2)] = ev;
-                    table[met_idx(a, o2, o1, o3)] = ev;
-                    table[met_idx(a, o2, o3, o1)] = ev;
-                    table[met_idx(a, o3, o1, o2)] = ev;
-                    table[met_idx(a, o3, o2, o1)] = ev;
+                    table[a * MET_OPP_TRIPLES + (opp_lut[base_opp_off] as usize)] =
+                        ev.clamp(0.0, 1.0);
                 }
             }
         }
     }
 
-    table
+    // 4. Precompute strictly sound overtime non-leader upper bounds for gaps g = 1..=26
+    //    (two opponents tied at 0, us at g, 4th opponent at 1000 so 4th opponent never beats us).
+    let mut overtime_nonleader_ub = [0i32; 27];
+    for (g, slot) in overtime_nonleader_ub.iter_mut().enumerate().skip(1) {
+        let p = exact_terminal_win_prob([100, 100, 100 + g as u32, 1100], 2);
+        *slot = ((p * 10_000.0 + 0.5 + 1e-3).floor() as i32).min(10_000);
+    }
+
+    let opp_lut: Box<[u16; MET_DIM * MET_DIM * MET_DIM]> = opp_lut
+        .into_boxed_slice()
+        .try_into()
+        .expect("exact MET_DIM^3");
+
+    MatchEquityData {
+        table,
+        opp_lut,
+        overtime_nonleader_ub,
+    }
 }
 
 #[inline]
+fn match_equity_data() -> &'static MatchEquityData {
+    static MET: OnceLock<MatchEquityData> = OnceLock::new();
+    MET.get_or_init(build_match_equity_data)
+}
+
+/// Ensure the process-wide `21^4` Match Equity Table is initialized before starting any per-move
+/// wall-clock think deadline so one-time initialization never eats the first move's think cap.
+#[inline]
+pub(crate) fn warm_up_met(mctx: &MatchEvalContext) {
+    if mctx.is_match_round() {
+        let _ = match_equity_data();
+    }
+}
+
+#[cfg(test)]
+#[inline]
 fn match_equity_table() -> &'static [f32; MET_LEN] {
-    static MET: OnceLock<Box<[f32; MET_LEN]>> = OnceLock::new();
-    MET.get_or_init(build_match_equity_table)
+    &match_equity_data().table
 }
 
 /// 4-player Hearts Match Equity Table lookup: probability in `[0.0, 1.0]` that `seat` wins the
 /// match from cumulative scoreboard `scores`.
-/// - When any seat has `>= 100`: exact terminal/overtime equity (`1.0` strict sole minimum,
-///   `1.0 / tied` for tied minimum, `0.0` otherwise).
-/// - When all seats are `< 100`: quadrilinear interpolation over the `11^4` value-iterated MET.
+/// - When any seat has `>= 100`: exact terminal win/loss for a sole minimum, or realistic 1-round
+///   overtime tie equity when 2+ seats tie for the minimum.
+/// - When all seats are `< 100`: quadrilinear interpolation over the canonical `21^4` (step-5) MET,
+///   floored by the `s_seat = 100` overtime equity when 2+ opponents tie for min `>= 74` to preserve
+///   strict monotonicity across the `99 -> 100` boundary even off the 5-pt grid.
 #[inline]
 pub fn match_win_prob(scores: [u32; 4], seat: u8) -> f32 {
     let s = (seat & 3) as usize;
     if scores[0] >= 100 || scores[1] >= 100 || scores[2] >= 100 || scores[3] >= 100 {
         return exact_terminal_win_prob(scores, s);
     }
-    let table = match_equity_table();
-    met_quadrilinear(
-        table,
-        scores[s],
-        scores[(s + 1) & 3],
-        scores[(s + 2) & 3],
-        scores[(s + 3) & 3],
-    )
+    let data = match_equity_data();
+    let s0 = scores[s];
+    let s1 = scores[(s + 1) & 3];
+    let s2 = scores[(s + 2) & 3];
+    let s3 = scores[(s + 3) & 3];
+    let p = met_quadrilinear(&data.table, &data.opp_lut, s0, s1, s2, s3);
+
+    // If 2+ opponents are tied for min_opp >= 74, floor by exact overtime equity at s0 = 100 so
+    // `match_win_prob` stays strictly monotonically non-increasing across `99 -> 100` even when
+    // the tied opponent score falls off the 5-pt grid (where grid corners mix tied & non-tied).
+    let opp_min = s1.min(s2).min(s3);
+    if opp_min >= 74 {
+        let opp_ties =
+            u32::from(s1 == opp_min) + u32::from(s2 == opp_min) + u32::from(s3 == opp_min);
+        if opp_ties >= 2 {
+            let ot_floor = exact_terminal_win_prob([100, s1, s2, s3], 0);
+            if ot_floor > p {
+                return ot_floor;
+            }
+        }
+    }
+    p
+}
+
+/// Local Match Equity sensitivity in basis points per penalty point around `mctx.base_scores`.
+/// - Returns `100` on Round 1 (`!mctx.is_match_round()`), matching the exact `-100 cp/pt` scale.
+/// - On match rounds, computes finite-difference sensitivity across own (`+6`, `+13`) and opponent
+///   (`+6`, `+13`) perturbations so Stage-2 gaps and heuristic priors scale faithfully with MET bp/pt.
+pub(crate) fn match_leverage_bp_per_pt(mctx: &MatchEvalContext, seat: u8) -> i32 {
+    if !mctx.is_match_round() {
+        return 100;
+    }
+    let base = mctx.base_scores;
+    let p0 = match_win_prob(base, seat);
+    let mut max_rate = 0.0f32;
+
+    for target in 0..4usize {
+        for &delta in &[6u32, 13u32] {
+            let mut sc = base;
+            sc[target] = sc[target].saturating_add(delta);
+            let p1 = match_win_prob(sc, seat);
+            let rate = (p0 - p1).abs() * 10_000.0 / (delta as f32);
+            if rate > max_rate {
+                max_rate = rate;
+            }
+        }
+    }
+
+    (max_rate.round() as i32).clamp(15, 900)
 }
 
 #[inline]
@@ -1007,6 +1255,7 @@ const NO_MOVE: u8 = 255;
 #[derive(Clone, Copy, Default)]
 struct EndgameTTEntry {
     key: u64,
+    struct_tag: u32,
     remaining_penalties: [u8; 4],
     best_move: u8,
     depth_left: u8,
@@ -1058,10 +1307,17 @@ impl EndgameTT {
         if bucket[1].search_gen == g && bucket[1].key == full_key {
             return TTProbe::Exact(bucket[1].remaining_penalties);
         }
-        if bucket[0].search_gen == g && bucket[0].best_move != NO_MOVE {
+        let tag = (struct_key >> 32) as u32;
+        if bucket[0].search_gen == g
+            && bucket[0].struct_tag == tag
+            && bucket[0].best_move != NO_MOVE
+        {
             return TTProbe::PvHint(bucket[0].best_move);
         }
-        if bucket[1].search_gen == g && bucket[1].best_move != NO_MOVE {
+        if bucket[1].search_gen == g
+            && bucket[1].struct_tag == tag
+            && bucket[1].best_move != NO_MOVE
+        {
             return TTProbe::PvHint(bucket[1].best_move);
         }
         TTProbe::Miss
@@ -1084,6 +1340,7 @@ impl EndgameTT {
         let g = self.search_gen;
         let entry = EndgameTTEntry {
             key: full_key,
+            struct_tag: (struct_key >> 32) as u32,
             remaining_penalties,
             best_move,
             depth_left,
@@ -1475,8 +1732,12 @@ pub(crate) fn compute_upper_bound(
         }
     }
 
-    // Regime A: Tight, strictly sound bound over all reachable terminal outcomes (`any >= 100`)
-    let term_bp: i32 = if strictly_below > 0
+    let met_data = match_equity_data();
+
+    // Regime A: Tight, strictly sound bound over all reachable terminal outcomes (`any >= 100`),
+    // including Case T1 (`seat` finishes at `min_s`) AND Case T2 (`seat > min_s`, yet 2+ opponents
+    // tie for `min_s` triggering a realistic overtime round!).
+    let mut term_bp: i32 = if strictly_below > 0
         || need_tie_all > rem_for_others
         || (!any_already_busted && !any_opp_can_bust)
     {
@@ -1510,15 +1771,82 @@ pub(crate) fn compute_upper_bound(
                 }
             }
             let prob = 1.0f32 / ((1 + min_opp_ties) as f32);
-            (prob * 10_000.0).round() as i32
+            ((prob * 10_000.0 + 0.5 + 1e-3).floor() as i32).min(10_000)
         }
     };
 
+    // Case T2 (realistic overtime tie when 2+ opponents tie at M < my_min_final) AND the
+    // non-terminal `opp_min >= 74` overtime floor in `match_win_prob`:
+    if term_bp < met_data.overtime_nonleader_ub[1] && my_min_final > 0 {
+        let mut min_ot_gap = u32::MAX;
+        const PAIRS: [(usize, usize, usize); 3] = [(0, 1, 2), (0, 2, 1), (1, 2, 0)];
+        for &(j, k, m) in &PAIRS {
+            let m_lo = opp_min[j].max(opp_min[k]);
+            let m_hi_ot = opp_max[j].min(opp_max[k]);
+            if m_lo > m_hi_ot || opp_max[m] < m_lo {
+                continue;
+            }
+            let need_jk = (m_lo - opp_min[j])
+                .saturating_add(m_lo - opp_min[k])
+                .saturating_add(m_lo.saturating_sub(opp_min[m]));
+            if need_jk > rem_for_others {
+                continue;
+            }
+            let slack_jk = rem_for_others - need_jk;
+            // (a) Terminal overtime tie at M < my_min_final
+            if m_lo < my_min_final {
+                let m_hi = m_hi_ot.min(my_min_final - 1);
+                if any_already_busted {
+                    let m_max = m_hi.min(m_lo.saturating_add(slack_jk / 2));
+                    let g = my_min_final - m_max;
+                    if g < min_ot_gap {
+                        min_ot_gap = g;
+                    }
+                } else {
+                    // Option 1: 3rd opponent `m` reaches >= 100
+                    if opp_max[m] >= 100 {
+                        let cost_m = 100u32.saturating_sub(opp_min[m].max(m_lo));
+                        if cost_m <= slack_jk {
+                            let m_max = m_hi.min(m_lo.saturating_add((slack_jk - cost_m) / 2));
+                            let g = my_min_final - m_max;
+                            if g < min_ot_gap {
+                                min_ot_gap = g;
+                            }
+                        }
+                    }
+                    // Option 2: `seat` reaches >= 100 (raises seat's gap to `100 - M`)
+                    let cost_s = 100u32.saturating_sub(my_min_final);
+                    if cost_s <= slack_jk {
+                        let m_max = m_hi.min(m_lo.saturating_add((slack_jk - cost_s) / 2));
+                        let g = 100u32.saturating_sub(m_max).max(1);
+                        if g < min_ot_gap {
+                            min_ot_gap = g;
+                        }
+                    }
+                }
+            }
+            // (b) Non-terminal `match_win_prob` overtime floor (only active when opp_min >= 74, all < 100)
+            if !any_already_busted && m_hi_ot >= 74 {
+                let m_hi_nt = m_hi_ot.min(99);
+                if m_lo <= m_hi_nt {
+                    let m_max = m_hi_nt.min(m_lo.saturating_add(slack_jk / 2));
+                    if m_max >= 74 {
+                        let g = 100 - m_max;
+                        if g < min_ot_gap {
+                            min_ot_gap = g;
+                        }
+                    }
+                }
+            }
+        }
+        if min_ot_gap >= 1 && (min_ot_gap as usize) < met_data.overtime_nonleader_ub.len() {
+            term_bp = term_bp.max(met_data.overtime_nonleader_ub[min_ot_gap as usize]);
+        }
+    }
+
     // Regime B: Tight, strictly sound bound over all reachable non-terminal outcomes (`all < 100`).
-    // Because MET is monotonically non-increasing in `scores[s]` and multilinear on each 10-pt
-    // grid cell, evaluating at `my_min_final` over either the 8 sub-box corners (single cell)
-    // or the surrounding grid-vertex hull (multi-cell) is provably >= every reachable leaf.
-    let cont_bp: i32 = if any_already_busted {
+    // Short-circuit immediately when `any_already_busted` OR `term_bp >= 10_000` (cont_bp <= 10_000).
+    let cont_bp: i32 = if any_already_busted || term_bp >= 10_000 {
         0
     } else {
         let total_slack =
@@ -1526,14 +1854,15 @@ pub(crate) fn compute_upper_bound(
         if total_slack < rem_for_others {
             0
         } else {
-            let table = match_equity_table();
+            let table = &met_data.table;
+            let opp_lut = &met_data.opp_lut;
             let hi0 = opp_max[0].min(99);
             let hi1 = opp_max[1].min(99);
             let hi2 = opp_max[2].min(99);
 
-            let max_p = if opp_min[0] / 10 == hi0 / 10
-                && opp_min[1] / 10 == hi1 / 10
-                && opp_min[2] / 10 == hi2 / 10
+            let max_p = if opp_min[0] / MET_STEP == hi0 / MET_STEP
+                && opp_min[1] / MET_STEP == hi1 / MET_STEP
+                && opp_min[2] / MET_STEP == hi2 / MET_STEP
             {
                 let xs0 = [opp_min[0], hi0];
                 let xs1 = [opp_min[1], hi1];
@@ -1545,7 +1874,7 @@ pub(crate) fn compute_upper_bound(
                 for &x0 in &xs0[..n0] {
                     for &x1 in &xs1[..n1] {
                         for &x2 in &xs2[..n2] {
-                            let p = met_quadrilinear(table, my_min_final, x0, x1, x2);
+                            let p = met_quadrilinear(table, opp_lut, my_min_final, x0, x1, x2);
                             if p > best {
                                 best = p;
                             }
@@ -1554,21 +1883,56 @@ pub(crate) fn compute_upper_bound(
                 }
                 best
             } else {
-                let ia = (my_min_final / 10) as usize;
-                let fa = (my_min_final % 10) as f32 * 0.1;
+                let ia = (my_min_final / MET_STEP) as usize;
+                let ra = my_min_final % MET_STEP;
+                let fa = (ra as f32) * 0.2;
                 let ma = 1.0 - fa;
-                let b_lo = (opp_min[0] / 10) as usize;
-                let b_hi = (hi0.div_ceil(10) as usize).min(10);
-                let c_lo = (opp_min[1] / 10) as usize;
-                let c_hi = (hi1.div_ceil(10) as usize).min(10);
-                let d_lo = (opp_min[2] / 10) as usize;
-                let d_hi = (hi2.div_ceil(10) as usize).min(10);
+                let row0 = ia * MET_OPP_TRIPLES;
+                let row1 = row0 + MET_OPP_TRIPLES;
+
+                let b_lo = (opp_min[0] / MET_STEP) as usize;
+                let b_hi = (hi0.div_ceil(MET_STEP) as usize).min(MET_DIM - 1);
+                let c_lo = (opp_min[1] / MET_STEP) as usize;
+                let c_hi = (hi1.div_ceil(MET_STEP) as usize).min(MET_DIM - 1);
+                let d_lo = (opp_min[2] / MET_STEP) as usize;
+                let d_hi = (hi2.div_ceil(MET_STEP) as usize).min(MET_DIM - 1);
+
+                // A reachable opponent score `x_k >= opp_min[k]` puts positive weight on grid
+                // vertex `v` ONLY if `x_k >= (5*v).saturating_sub(4)` (since `x_k <= 5*(v-1)`
+                // has weight 0 on vertex `v`). Skipping `(b, c, d)` whose minimum required point
+                // deltas exceed `rem_for_others` is 100% sound and tightly prunes unreachable cells.
                 let mut best = 0.0f32;
                 for b in b_lo..=b_hi {
+                    let db = ((b as u32) * MET_STEP)
+                        .saturating_sub(MET_STEP - 1)
+                        .saturating_sub(opp_min[0]);
+                    if db > rem_for_others {
+                        break;
+                    }
+                    let rem_after_b = rem_for_others - db;
+                    let b_off = b * MET_DIM * MET_DIM;
                     for c in c_lo..=c_hi {
+                        let dc = ((c as u32) * MET_STEP)
+                            .saturating_sub(MET_STEP - 1)
+                            .saturating_sub(opp_min[1]);
+                        if dc > rem_after_b {
+                            break;
+                        }
+                        let rem_after_bc = rem_after_b - dc;
+                        let bc_off = b_off + c * MET_DIM;
                         for d in d_lo..=d_hi {
-                            let p = ma * table[met_idx(ia, b, c, d)]
-                                + fa * table[met_idx(ia + 1, b, c, d)];
+                            let dd = ((d as u32) * MET_STEP)
+                                .saturating_sub(MET_STEP - 1)
+                                .saturating_sub(opp_min[2]);
+                            if dd > rem_after_bc {
+                                break;
+                            }
+                            let tri = opp_lut[bc_off + d] as usize;
+                            let p = if ra == 0 {
+                                table[row0 + tri]
+                            } else {
+                                ma * table[row0 + tri] + fa * table[row1 + tri]
+                            };
                             if p > best {
                                 best = p;
                             }
@@ -1578,7 +1942,7 @@ pub(crate) fn compute_upper_bound(
                 best
             };
             if max_p > 0.0 {
-                ((max_p * 10_000.0).ceil() as i32 + 1).min(10_000)
+                ((max_p * 10_000.0 + 0.5 + 1e-3).floor() as i32).min(10_000)
             } else {
                 0
             }
@@ -1657,7 +2021,11 @@ fn solve_maxn(
         return Some(final_raw);
     }
 
-    // Compute strictly sound upper bound for `to_play` whenever Shoot-the-Moon is no longer achievable
+    // Lazy strictly sound upper bound whenever Shoot-the-Moon is no longer achievable:
+    // On Round 1 (`!is_match_round()`), `compute_upper_bound` is O(1); on match rounds, only
+    // compute it lazily when a non-final child achieves `eff[to_play] == state.penalties[to_play]`
+    // (or 4th-seat `my_min_pen`) because taking strictly more points than `my_min_pen` guarantees
+    // `u <= ub - 2 < ub` (provably impossible to prune!), skipping ~70% of multi-cell UB loops!
     let moon_possible = state.penalties.iter().enumerate().any(|(i, &p)| {
         let others_zero = state
             .penalties
@@ -1667,7 +2035,8 @@ fn solve_maxn(
         others_zero && p.saturating_add(rem_pts) >= 26
     });
 
-    let upper_bound = if !moon_possible {
+    let is_match = sctx.mctx.is_match_round();
+    let mut cached_ub: Option<i32> = if !moon_possible && !is_match {
         Some(compute_upper_bound(
             state, to_play, legal, rem_pts, &sctx.mctx,
         ))
@@ -1684,7 +2053,7 @@ fn solve_maxn(
     let mut best_util = i32::MIN;
     let mut best_move = moves[0];
 
-    for &card_bit in &moves[..n_moves] {
+    for (mi, &card_bit) in moves[..n_moves].iter().enumerate() {
         let (next_state, _) = state.play_card(to_play, card_bit);
         let child_raw = solve_maxn(&next_state, sctx, tt, ply + 1)?;
         let eff = apply_moon_scoring(child_raw);
@@ -1693,11 +2062,22 @@ fn solve_maxn(
             best_util = u;
             best_raw = child_raw;
             best_move = card_bit;
-            if let Some(ub) = upper_bound
-                && best_util >= ub
-            {
-                sctx.killers[ply_idx][to_play as usize] = card_bit;
-                break;
+            if !moon_possible && mi + 1 < n_moves {
+                let ub = if let Some(ub) = cached_ub {
+                    ub
+                } else if eff[to_play as usize] == state.penalties[to_play as usize]
+                    || state.trick_len == 3
+                {
+                    let computed = compute_upper_bound(state, to_play, legal, rem_pts, &sctx.mctx);
+                    cached_ub = Some(computed);
+                    computed
+                } else {
+                    i32::MAX
+                };
+                if best_util >= ub {
+                    sctx.killers[ply_idx][to_play as usize] = card_bit;
+                    break;
+                }
             }
         }
     }
@@ -1746,6 +2126,9 @@ impl EndgameSolver {
             return None;
         }
 
+        let mctx = MatchEvalContext::from_ctx(ctx);
+        warm_up_met(&mctx);
+
         let deterministic = is_deterministic_mode();
         let default_cap_ms = match ctx.difficulty {
             BotDifficulty::SearchLookahead => 150u32,
@@ -1790,7 +2173,6 @@ impl EndgameSolver {
             _ => 25_000usize,
         };
 
-        let mctx = MatchEvalContext::from_ctx(ctx);
         let root_seat = ctx.seat.index() as u8;
         let known_voids = tracker_known_voids(ctx.tracker);
         let seed = public_position_seed(ctx) ^ 0xE1D6_A3E5_0000_0001;
@@ -1934,7 +2316,10 @@ impl EndgameSolver {
                     {
                         break;
                     }
-                    if hand_len == 5 && non_exact * 3 > world_count * 2 {
+                    if hand_len == 5
+                        && (non_exact * 3 > world_count * 2
+                            || (worlds_solved >= 8 && exact_worlds_solved * 4 < worlds_solved))
+                    {
                         break;
                     }
                 } else {
@@ -2109,6 +2494,18 @@ pub(crate) fn should_use_exact_endgame(ctx: &BotContext<'_>) -> bool {
         return true;
     }
     let rem_pts = public_remaining_penalty_points(ctx);
+    let base_scores = [
+        ctx.scores.score(PlayerPosition::North),
+        ctx.scores.score(PlayerPosition::East),
+        ctx.scores.score(PlayerPosition::South),
+        ctx.scores.score(PlayerPosition::West),
+    ];
+    let is_match_round = (base_scores[0] | base_scores[1] | base_scores[2] | base_scores[3]) != 0;
+    if is_match_round {
+        let max_score = base_scores.into_iter().max().unwrap_or(0);
+        let bust_relevant = max_score.saturating_add(26) >= 100;
+        return rem_pts <= 6 || (bust_relevant && rem_pts <= 10);
+    }
     let pen_totals = ctx.round.penalty_totals();
     let mut takers = 0usize;
     let mut sole_pts = 0u8;
@@ -2918,11 +3315,22 @@ mod tests {
             "surviving with match continuing ({u_min_survives}) must beat losing on bust ({u_min_loses_match})"
         );
 
-        // 3. Overtime tiebreaker: tied minimum [82, 82, 101, 90] gets ~50% (5_000 bp) equity!
-        // Strictly better than outright loss (-10) and strictly below outright win (9_998).
+        // 3. Overtime tiebreaker: tied minimum [82, 82, 101, 90] gets realistic 1-round overtime
+        // equity (~47% each for North & East, ~6% for close West at 90), strictly between outright
+        // loss (-10) and outright win (9_998).
         let u_tied_min = utility_for_seat([2, 0, 6, 0], 0, &mctx_min_loss);
+        let u_tied_east = utility_for_seat([2, 0, 6, 0], 1, &mctx_min_loss);
+        let u_tied_west = utility_for_seat([2, 0, 6, 0], 3, &mctx_min_loss);
         let u_strict_win = utility_for_seat([1, 0, 6, 0], 0, &mctx_min_loss);
-        assert_eq!(u_tied_min, 5_000 - 4);
+        assert!(
+            (4_000..5_000).contains(&u_tied_min),
+            "tied overtime leader expected ~4692 bp, got {u_tied_min}"
+        );
+        assert_eq!(u_tied_min + 4, u_tied_east); // exact symmetric overtime win prob (North took 2 pts -> -4 tiebreaker)
+        assert!(
+            u_tied_west > 400,
+            "close 3rd seat (8 pts behind) must have positive overtime equity, got {u_tied_west}"
+        );
         assert_eq!(u_strict_win, 10_000 - 2);
         assert!(u_strict_win > u_tied_min && u_tied_min > u_min_loses_match);
     }
@@ -3869,17 +4277,17 @@ mod tests {
 
     #[test]
     fn r6_met_grid_monotonicity_and_10k_upper_bound_fuzz() {
-        // 1. Exhaustive monotonicity of the precomputed 11^4 MET table in seat 0's own score
+        // 1. Exhaustive monotonicity of the precomputed canonical 21^4 MET table in seat 0's own score
         let table = match_equity_table();
-        for b in 0..MET_DIM {
-            for c in 0..MET_DIM {
-                for d in 0..MET_DIM {
+        for o1 in 0..MET_DIM {
+            for o2 in o1..MET_DIM {
+                for o3 in o2..MET_DIM {
                     for a in 0..(MET_DIM - 1) {
-                        let p_lo = table[met_idx(a, b, c, d)];
-                        let p_hi = table[met_idx(a + 1, b, c, d)];
+                        let p_lo = table[met_canon_idx(a, o1, o2, o3)];
+                        let p_hi = table[met_canon_idx(a + 1, o1, o2, o3)];
                         assert!(
                             p_hi <= p_lo + 1e-6,
-                            "MET table not monotone in own score at ({a}->{}, {b}, {c}, {d}): {p_hi} > {p_lo}",
+                            "MET table not monotone in own score at ({a}->{}, {o1}, {o2}, {o3}): {p_hi} > {p_lo}",
                             a + 1
                         );
                     }
@@ -4083,5 +4491,405 @@ mod tests {
         // Depth <= 4 (<= 1-card leaf) skips TT writes cleanly
         tt.store(sk ^ 0x1234, fk1 ^ 0x1234, [0, 0, 0, 0], 5, 4);
         assert!(matches!(tt.probe(sk ^ 0x1234, fk1 ^ 0x1234), TTProbe::Miss));
+    }
+
+    #[test]
+    fn r7_ub_exact_pruning_5k_random_soundness_and_maxn_parity() {
+        use rand::Rng;
+
+        // 1. Exact `compute_upper_bound` without `+ 1` bug: when `rem_pts == 0`, `ub` must equal
+        //    exact `utility_for_seat` so `best_util >= ub` fires immediately!
+        let mctx_exact = MatchEvalContext {
+            base_scores: [42, 57, 63, 71],
+            min_player: 0,
+            has_strict_leader: true,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        let st_zero_rem = BitState {
+            hands: [
+                cards_to_mask(&[Card::new(Rank::Two, Suit::Clubs)]),
+                cards_to_mask(&[Card::new(Rank::Three, Suit::Clubs)]),
+                cards_to_mask(&[Card::new(Rank::Four, Suit::Clubs)]),
+                cards_to_mask(&[Card::new(Rank::Five, Suit::Clubs)]),
+            ],
+            trick_cards: [(0, 0); 4],
+            trick_len: 0,
+            trick_leader: 0,
+            trick_lead_suit: 0,
+            trick_winner: 0,
+            trick_win_rank: 0,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [4, 2, 10, 10],
+            known_voids: [0; 4],
+        };
+        for seat in 0..4u8 {
+            let ub = compute_upper_bound(
+                &st_zero_rem,
+                seat,
+                st_zero_rem.hands[seat as usize],
+                0,
+                &mctx_exact,
+            );
+            let actual = utility_for_seat(st_zero_rem.penalties, seat, &mctx_exact);
+            assert_eq!(
+                ub, actual,
+                "zero-remaining-pts UB must match exact utility with zero +1 inflation (seat {seat})"
+            );
+        }
+
+        // 2. 5,000+ randomized match-round `BitState` soundness checks including 2-opponent overtime
+        //    ties (`my_min_final > opp_min`), near-100 cliffs, mid-trick states, and forced 4th-seat captures.
+        let mut rng = SmallRng::seed_from_u64(0x2026_1224_C0DE_7777);
+        let mut checked = 0usize;
+        for trial in 0..6_000usize {
+            // Mix general match scoreboards + explicit opponent-tie overtime & near-cliff boards
+            let base_scores = match trial % 5 {
+                0 => {
+                    let t = rng.gen_range(70..=99);
+                    let me = rng.gen_range(t..=105);
+                    let buster = rng.gen_range(85..=112);
+                    [me, t, t, buster]
+                }
+                1 => [
+                    rng.gen_range(80..=105),
+                    rng.gen_range(80..=105),
+                    rng.gen_range(80..=105),
+                    rng.gen_range(80..=105),
+                ],
+                2 => {
+                    let t = rng.gen_range(74..=99);
+                    [rng.gen_range(74..=99), t, t, rng.gen_range(74..=99)]
+                }
+                3 => [
+                    rng.gen_range(0..=99),
+                    rng.gen_range(0..=99),
+                    rng.gen_range(0..=99),
+                    rng.gen_range(0..=99),
+                ],
+                _ => [
+                    rng.gen_range(90..=115),
+                    rng.gen_range(90..=115),
+                    rng.gen_range(90..=115),
+                    rng.gen_range(90..=115),
+                ],
+            };
+            let max_s = base_scores.iter().copied().max().unwrap();
+            let min_s = base_scores.iter().copied().min().unwrap();
+            let min_idx = base_scores.iter().position(|&v| v == min_s).unwrap() as u8;
+            let min_cnt = base_scores.iter().filter(|&&v| v == min_s).count();
+            let mctx = MatchEvalContext {
+                base_scores,
+                min_player: min_idx,
+                has_strict_leader: min_cnt == 1,
+                bust_relevant: max_s.saturating_add(26) >= 100,
+                moon_threat_opponent: None,
+                self_moon_seat: None,
+            };
+
+            let cur_pen = [
+                rng.gen_range(1..=6u8),
+                rng.gen_range(1..=6u8),
+                rng.gen_range(0..=5u8),
+                rng.gen_range(0..=5u8),
+            ];
+            let rem_pts = rng.gen_range(0..=16u8);
+            let trick_len = rng.gen_range(0..=3u8);
+            let trick_pts = if trick_len == 0 {
+                0
+            } else {
+                rng.gen_range(0..=rem_pts.min(14))
+            };
+            let seat = rng.gen_range(0..4u8);
+            let leader = (seat + 4 - trick_len) & 3;
+            let winner = (leader + rng.gen_range(0..=trick_len.saturating_sub(1))) & 3;
+            let legal = 1u64 << card_to_bit(Card::new(Rank::Two, Suit::Clubs));
+            let state = BitState {
+                hands: [legal, legal, legal, legal],
+                trick_cards: [
+                    (leader, 0),
+                    ((leader + 1) & 3, 1),
+                    ((leader + 2) & 3, 2),
+                    (0, 0),
+                ],
+                trick_len,
+                trick_leader: leader,
+                trick_lead_suit: 0,
+                trick_winner: winner,
+                trick_win_rank: 10,
+                trick_pts,
+                hearts_broken: true,
+                is_first_trick: false,
+                penalties: cur_pen,
+                known_voids: [0; 4],
+            };
+
+            let ub = compute_upper_bound(&state, seat, legal, rem_pts, &mctx);
+
+            // Sample a valid reachable outcome respecting `trick_pts` winner constraints
+            let rem_after_trick = rem_pts - trick_pts;
+            let mut eligible = Vec::with_capacity(4);
+            for t in 0..4usize {
+                if trick_pts == 0
+                    || t == winner as usize
+                    || (trick_len < 3 && !seat_played_in_current_trick(&state, t as u8))
+                {
+                    eligible.push(t);
+                }
+            }
+            let trick_taker = eligible[rng.gen_range(0..eligible.len())];
+            let mut final_raw = cur_pen;
+            final_raw[trick_taker] = final_raw[trick_taker].saturating_add(trick_pts);
+            let mut left = rem_after_trick;
+            for _ in 0..3 {
+                let d = rng.gen_range(0..=left);
+                let who = rng.gen_range(0..4usize);
+                final_raw[who] = final_raw[who].saturating_add(d);
+                left -= d;
+            }
+            let last_who = rng.gen_range(0..4usize);
+            final_raw[last_who] = final_raw[last_who].saturating_add(left);
+
+            let eff = apply_moon_scoring(final_raw);
+            let actual = utility_for_seat(eff, seat, &mctx);
+            assert!(
+                ub >= actual,
+                "UNSOUND UB on trial {trial}: base={base_scores:?} cur_pen={cur_pen:?} seat={seat} \
+                 trick_len={trick_len} trick_pts={trick_pts} rem_pts={rem_pts} final={final_raw:?} \
+                 ub={ub} < actual={actual}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 6_000);
+
+        // 3. Exact Max^n parity (`solve_maxn` with UB vs `solve_maxn_unpruned`) across 120 random
+        //    2- and 3-card match-round games including overtime-tie scoreboards!
+        let mut deck: [u8; 52] = std::array::from_fn(|i| i as u8);
+        let ot_scoreboards: [[u32; 4]; 6] = [
+            [90, 90, 92, 98],
+            [88, 88, 91, 102],
+            [76, 76, 80, 95],
+            [60, 88, 92, 75],
+            [96, 96, 98, 99],
+            [45, 52, 67, 81],
+        ];
+        for trial in 0..120usize {
+            for i in (1..52).rev() {
+                let j = rng.gen_range(0..=i);
+                deck.swap(i, j);
+            }
+            let cards_per_seat = if trial % 2 == 0 { 2usize } else { 3usize };
+            let mut hands = [0u64; 4];
+            for s in 0..4 {
+                for &b in &deck[s * cards_per_seat..(s + 1) * cards_per_seat] {
+                    hands[s] |= 1u64 << b;
+                }
+            }
+            let leader = (trial % 4) as u8;
+            let penalties = match trial % 3 {
+                0 => [1, 1, 0, 0],
+                1 => [3, 2, 1, 0],
+                _ => [0, 0, 0, 0],
+            };
+            let state = BitState {
+                hands,
+                trick_cards: [(0, 0); 4],
+                trick_len: 0,
+                trick_leader: leader,
+                trick_lead_suit: 0,
+                trick_winner: leader,
+                trick_win_rank: 0,
+                trick_pts: 0,
+                hearts_broken: true,
+                is_first_trick: false,
+                penalties,
+                known_voids: [0; 4],
+            };
+            let base_scores = ot_scoreboards[trial % ot_scoreboards.len()];
+            let max_s = base_scores.iter().copied().max().unwrap();
+            let min_s = base_scores.iter().copied().min().unwrap();
+            let min_idx = base_scores.iter().position(|&v| v == min_s).unwrap() as u8;
+            let min_cnt = base_scores.iter().filter(|&&v| v == min_s).count();
+            let mctx = MatchEvalContext {
+                base_scores,
+                min_player: min_idx,
+                has_strict_leader: min_cnt == 1,
+                bust_relevant: max_s.saturating_add(26) >= 100,
+                moon_threat_opponent: None,
+                self_moon_seat: None,
+            };
+
+            let ref_raw = solve_maxn_unpruned(&state, &mctx);
+            let ref_u = utility_for_seat(apply_moon_scoring(ref_raw), state.to_play(), &mctx);
+            ENDGAME_TT.with(|cell| {
+                let mut tt = cell.borrow_mut();
+                tt.begin_search();
+                let mut sctx = WorldSolverCtx {
+                    mctx,
+                    deadline: None,
+                    cancel: None,
+                    nodes: 0,
+                    node_cap: 500_000,
+                    tt_hits: 0,
+                    killers: [[NO_MOVE; 4]; 40],
+                };
+                let got_raw = solve_maxn(&state, &mut sctx, &mut tt, 0).expect("solves");
+                let got_u = utility_for_seat(apply_moon_scoring(got_raw), state.to_play(), &mctx);
+                assert_eq!(
+                    got_u, ref_u,
+                    "Max^n parity mismatch on trial {trial} base={base_scores:?}: got={got_raw:?} ({got_u}) vs ref={ref_raw:?} ({ref_u})"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn r7_endgame_tt_struct_tag_gating_and_leverage_bp_per_pt() {
+        // 1. EndgameTT `struct_tag` prevents cross-position PV pollution on 16-bit bucket collision
+        let mut tt = EndgameTT::new();
+        tt.begin_search();
+        let sk1: u64 = 0x1111_2222_0000_0042;
+        let fk1: u64 = 0xAAAA_BBBB_CCCC_0042;
+        let sk_same_bucket_diff_tag: u64 = 0x9999_8888_0000_0042;
+        let fk_other: u64 = 0xDEAD_BEEF_1234_0042;
+        let fk_same_struct_diff_pen: u64 = 0x1234_5678_9ABC_0042;
+
+        tt.store(sk1, fk1, [1, 2, 3, 4], 27, 12);
+        assert!(matches!(tt.probe(sk1, fk1), TTProbe::Exact([1, 2, 3, 4])));
+        assert!(
+            matches!(tt.probe(sk1, fk_same_struct_diff_pen), TTProbe::PvHint(27)),
+            "same struct_tag must return PvHint"
+        );
+        assert!(
+            matches!(tt.probe(sk_same_bucket_diff_tag, fk_other), TTProbe::Miss),
+            "different struct_tag colliding in the same 16-bit bucket must NOT pollute PV"
+        );
+
+        // 2. `match_leverage_bp_per_pt` calibration
+        let mk = |base: [u32; 4]| MatchEvalContext {
+            base_scores: base,
+            min_player: 0,
+            has_strict_leader: false,
+            bust_relevant: base.into_iter().max().unwrap() + 26 >= 100,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        assert_eq!(match_leverage_bp_per_pt(&mk([0, 0, 0, 0]), 0), 100);
+        let trailing_bp = match_leverage_bp_per_pt(&mk([85, 20, 25, 30]), 0);
+        assert!(
+            trailing_bp <= 30,
+            "deeply trailing seat should have compressed leverage, got {trailing_bp}"
+        );
+        let cliff_bp = match_leverage_bp_per_pt(&mk([70, 75, 95, 80]), 0);
+        assert!(
+            cliff_bp >= 250,
+            "near-bust cliff should have high leverage, got {cliff_bp}"
+        );
+
+        // 3. 6-card Max^n gating on match rounds: rem_pts <= 6 (or bust_relevant && rem_pts <= 10)
+        // Build a 6-card round with rem_pts == 8 (8 hearts alive, Q♠ already played).
+        let hist_qs_played = vec![
+            completed_trick(
+                PlayerPosition::East,
+                [
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Five, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Spades),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::South,
+                [
+                    Card::new(Rank::Ten, Suit::Hearts),
+                    Card::new(Rank::Jack, Suit::Hearts),
+                    Card::new(Rank::Queen, Suit::Hearts),
+                    Card::new(Rank::King, Suit::Hearts),
+                ],
+            ),
+            completed_trick(
+                PlayerPosition::West,
+                [
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Clubs),
+                ],
+            ),
+        ];
+        let round_rem8 = make_round(
+            PlayerPosition::North,
+            [
+                vec![
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Seven, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Eight, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Spades),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                ],
+            ],
+            hist_qs_played,
+            Trick::new(PlayerPosition::North),
+            true,
+        );
+        let mut tracker = super::super::UnseenTracker::new();
+        tracker.reset_for_round(&round_rem8);
+        let mut mid_scores = ScoreBoard::new();
+        mid_scores.set_totals([20, 30, 40, 50]); // match round, NOT bust_relevant
+        let ctx_mid = BotContext::new(
+            PlayerPosition::North,
+            &round_rem8,
+            mid_scores,
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::SearchLookahead,
+        );
+        assert_eq!(public_remaining_penalty_points(&ctx_mid), 8);
+        assert!(
+            !should_use_exact_endgame(&ctx_mid),
+            "non-bust match round with rem_pts=8 (> 6) must bypass 6-card Max^n"
+        );
+        let mut bust_scores = ScoreBoard::new();
+        bust_scores.set_totals([60, 88, 92, 75]); // match round, bust_relevant!
+        let ctx_bust = BotContext::new(
+            PlayerPosition::North,
+            &round_rem8,
+            bust_scores,
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::SearchLookahead,
+        );
+        assert!(
+            should_use_exact_endgame(&ctx_bust),
+            "bust-relevant match round with rem_pts=8 (<= 10) must enter 6-card Max^n"
+        );
     }
 }

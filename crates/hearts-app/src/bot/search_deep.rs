@@ -17,8 +17,9 @@ use super::endgame::{
     ACE_OF_SPADES_BIT, AS_MASK, BitState, EndgameSolver, HEARTS_MASK, KING_OF_SPADES_BIT, KS_MASK,
     MatchEvalContext, PENALTY_MASK, QS_MASK, QUEEN_OF_SPADES_BIT, SUIT_MASKS, TWO_OF_CLUBS_MASK,
     apply_moon_scoring, card_to_bit, cards_to_mask, equivalence_reps_for_alive, hand_to_mask,
-    highest_bit, is_deterministic_mode, lowest_bit, public_position_seed, root_equivalence_reps,
-    should_use_exact_endgame, tracker_known_voids, utility_for_seat,
+    highest_bit, is_deterministic_mode, lowest_bit, match_leverage_bp_per_pt, public_position_seed,
+    root_equivalence_reps, should_use_exact_endgame, tracker_known_voids, utility_for_seat,
+    warm_up_met,
 };
 use super::{
     BotContext, BotDifficulty, DecisionLimit, PlayPlanner, PlayPlannerHard, card_sort_key,
@@ -104,8 +105,8 @@ fn pimc_refine_world_count(ctx: &BotContext<'_>) -> usize {
     }
 }
 
-/// Default wall-clock cap per move in milliseconds.
-fn difficulty_time_cap_ms(ctx: &BotContext<'_>) -> u32 {
+/// Default wall-clock cap per move in milliseconds (shared with `search.rs` telemetry).
+pub(crate) fn difficulty_time_cap_ms(ctx: &BotContext<'_>) -> u32 {
     if let Ok(raw) = std::env::var("MDH_SEARCH_TIME_MS")
         && let Ok(v) = raw.trim().parse::<u32>()
     {
@@ -229,6 +230,22 @@ fn lowest_danger_across_suits(mask: u64, other_hands: u64) -> u8 {
     best_bit
 }
 
+/// Returns `true` iff letting `shooter` successfully shoot the moon (+26 to every other seat)
+/// clinches a near-certain match victory (`>= 0.99` win prob) for `seat`.
+#[inline]
+fn shooter_moon_clinches_for_seat(mctx: &MatchEvalContext, shooter: u8, seat: u8) -> bool {
+    if !mctx.is_match_round() || shooter == seat {
+        return false;
+    }
+    let mut moon_scores = mctx.base_scores;
+    for (i, sc) in moon_scores.iter_mut().enumerate() {
+        if i != shooter as usize {
+            *sc = sc.saturating_add(26);
+        }
+    }
+    match_win_prob(moon_scores, seat) >= 0.99
+}
+
 #[inline]
 fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalContext) -> u8 {
     if legal.count_ones() <= 1 {
@@ -251,23 +268,28 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
     }
 
     // If an opponent is already winning a dirty trick and `seat` cannot follow higher in
-    // `lead_suit`, an opponent is guaranteed to take >= 1 point on this trick -> moon is DEAD!
-    let moon_dead_this_trick =
-        if state.trick_len > 0 && state.trick_pts > 0 && state.trick_winner != seat {
-            let lead_suit = state.trick_lead_suit;
+    // `lead_suit`, OR `seat` is void in `lead_suit` and forced to slough a penalty card onto an
+    // opponent's winning trick, an opponent is guaranteed to take >= 1 point -> moon is DEAD!
+    let moon_dead_this_trick = if state.trick_len > 0 && state.trick_winner != seat {
+        let lead_suit = state.trick_lead_suit;
+        let follow = legal & SUIT_MASKS[lead_suit as usize];
+        if state.trick_pts > 0 {
             let win_bit = lead_suit * 13 + state.trick_win_rank;
-            let follow_above = legal
-                & SUIT_MASKS[lead_suit as usize]
-                & !(((1u64 << win_bit) - 1) | (1u64 << win_bit));
+            let follow_above = follow & !(((1u64 << win_bit) - 1) | (1u64 << win_bit));
             follow_above == 0
         } else {
-            false
-        };
+            follow == 0 && (legal & !PENALTY_MASK) == 0
+        }
+    } else {
+        false
+    };
 
     // Allow strong hands (including opponents!) to play an aggressive moon line when:
-    // - `self_moon_seat` is active and still has LIVE winners / high points / early hand
-    //   (aborting collapsed marginal moon attempts with 0 live winners, <13 pts, <10 cards), OR
-    // - sole taker at >= 8 pts with strong live winners / >= 13 sole pts with boss support, OR
+    // - `self_moon_seat` is active and still has genuine live-winner control (aborting collapsed
+    //   attempts with 0 live winners, or only 1 live winner in midgame, to avoid suicide!), OR
+    // - sole taker at >= 8 pts with strong live winners / >= 13 sole pts with boss support (and
+    //   relaxed for a flagged `moon_threat_opponent` so simulated shooters actually try to run
+    //   their suits instead of self-aborting!), OR
     // - any seat (even at 0..7 pts) holding a genuine monster near-lock moon hand (counting dead
     //   cards ONLY on lead when `live_top_wins >= 1 && live_top_wins + dead_cards == my_cnt`).
     let sole_or_clean =
@@ -277,14 +299,21 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
     } else {
         let (live_top_wins, dead_cards) = count_top_winners(my_hand, other_hands);
         let my_pts = state.penalties[seat as usize];
+        let locked_run =
+            state.trick_len == 0 && live_top_wins >= 1 && live_top_wins + dead_cards == my_cnt;
         if mctx.self_moon_seat == Some(seat) {
-            my_pts >= 13 || my_cnt >= 10 || live_top_wins > 0
+            locked_run
+                || (my_cnt >= 10 && live_top_wins >= 1)
+                || live_top_wins >= 2
+                || (live_top_wins == 1 && my_cnt <= 3)
         } else {
-            let locked_run =
-                state.trick_len == 0 && live_top_wins >= 1 && live_top_wins + dead_cards == my_cnt;
+            let flagged_threat_moon = mctx.moon_threat_opponent == Some(seat)
+                && my_pts >= 13
+                && (live_top_wins >= 2 || my_cnt <= 5);
             let established_moon = takers == 1
                 && my_pts >= 8
                 && (locked_run
+                    || flagged_threat_moon
                     || (live_top_wins >= 2 && live_top_wins * 2 >= my_cnt)
                     || (my_pts >= 13
                         && (live_top_wins * 2 >= my_cnt
@@ -317,6 +346,40 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
         })
     } else if takers == 0 {
         mctx.moon_threat_opponent.filter(|&t| t != seat)
+    } else {
+        None
+    };
+
+    // Lightweight MET match awareness: self-bust caution (`my_proj >= 82`) and sole-leader
+    // `bust_target` (opponent projected `>= 85` when we are dynamically sole match leader).
+    let my_proj =
+        mctx.base_scores[seat as usize].saturating_add(state.penalties[seat as usize] as u32);
+    let self_bust_caution = mctx.is_match_round() && my_proj >= 82;
+    let bust_target: Option<u8> = if mctx.is_match_round() {
+        let mut i_am_sole_leader = true;
+        let mut best_target: Option<(u32, u8)> = None;
+        for o in 0..4u8 {
+            if o == seat {
+                continue;
+            }
+            let o_now =
+                mctx.base_scores[o as usize].saturating_add(state.penalties[o as usize] as u32);
+            if o_now <= my_proj {
+                i_am_sole_leader = false;
+                break;
+            }
+            if o_now >= 85
+                && opp_moon_threat != Some(o)
+                && best_target.is_none_or(|(bs, _)| o_now > bs)
+            {
+                best_target = Some((o_now, o));
+            }
+        }
+        if i_am_sole_leader {
+            best_target.map(|(_, o)| o)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -490,19 +553,21 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
                 if higher_out > 0 {
                     score += 28;
                     if guaranteed_duck {
-                        score += 18;
+                        score += if self_bust_caution { 30 } else { 18 };
                     }
                 } else {
                     // Guaranteed to win the trick
-                    score -= 65;
+                    score -= if self_bust_caution { 90 } else { 65 };
                 }
                 // Heavily penalize leading suits where opponents are publicly known void
                 // (unless we hold a guaranteed ducking exit)
                 if void_opps > 0 && !guaranteed_duck {
+                    let bust_extra = if self_bust_caution { 15 } else { 0 };
                     if higher_out == 0 {
-                        score -= void_opps * 75;
+                        score -= void_opps * (75 + bust_extra);
                     } else {
-                        score -= void_opps * if qs_in_other && suit != 2 { 45 } else { 32 };
+                        score -= void_opps
+                            * (if qs_in_other && suit != 2 { 45 } else { 32 } + bust_extra);
                     }
                 }
                 // Favor building voids in short minor suits with safe low cards & no known voids
@@ -605,7 +670,8 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
                 }
                 let hi = highest_bit(safe);
                 let safe_below = below & !QS_MASK;
-                if my_cnt <= 5
+                let exit_check_cards = if self_bust_caution { 7 } else { 5 };
+                if my_cnt <= exit_check_cards
                     && (hi % 13) > state.trick_win_rank
                     && safe_below != 0
                     && state.remaining_penalty_points() > 0
@@ -621,7 +687,13 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
                         let other_s = other_hands & sm;
                         let lo_r = lowest_bit(rem_s);
                         let (lo_hi, lo_lo) = higher_lower_out(other_s, lo_r);
-                        if other_s != 0 && lo_hi > 0 && lo_lo <= 1 && (suit != 3 || lo_lo == 0) {
+                        let heart_lead_ok =
+                            state.hearts_broken || (rem_after_win & !HEARTS_MASK) == 0;
+                        if other_s != 0
+                            && lo_hi > 0
+                            && lo_lo <= 1
+                            && (suit != 3 || (lo_lo == 0 && heart_lead_ok))
+                        {
                             has_safe_exit = true;
                         }
                         if other_s == 0
@@ -680,6 +752,7 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
             && my_cnt >= 8
             && other_suit.count_ones() >= 7
             && legal.count_ones() <= 3
+            && !(self_bust_caution && my_proj + 13 >= 100 && qs_in_other)
             && (state.trick_len == 2
                 || !qs_in_other
                 || (legal.count_ones() <= 2 && other_suit.count_ones() >= 8))
@@ -761,26 +834,38 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
         return QUEEN_OF_SPADES_BIT;
     }
 
-    // Blind spot #3 (kingmaker & match-leader awareness on 4th-seat sloughs):
+    // Blind spot #3 (kingmaker, bust-target & match-leader awareness on 2nd/3rd/4th-seat sloughs):
     let w = state.trick_winner as usize;
+    let winner_likely_holds = if state.trick_len == 3 {
+        true
+    } else {
+        let suit_bit = 1u8 << state.trick_lead_suit;
+        let seats_behind = 3 - state.trick_len;
+        let all_behind_void = (1..=seats_behind).all(|step| {
+            let opp = (seat + step) & 3;
+            (state.known_voids[opp as usize] & suit_bit) != 0
+        });
+        state.trick_win_rank >= 10 || all_behind_void
+    };
+
     let feeding_leader = mctx.has_strict_leader
         && mctx.min_player != seat
         && mctx.moon_threat_opponent != Some(mctx.min_player)
         && state.trick_len == 3
         && state.trick_winner == mctx.min_player;
+    let feeding_bust_target =
+        bust_target.is_some_and(|t| state.trick_winner == t && winner_likely_holds);
 
     let any_already_busted =
         (0..4usize).any(|i| mctx.base_scores[i].saturating_add(state.penalties[i] as u32) >= 100);
     let (would_kingmake_qs, would_kingmake_heart) = if mctx.bust_relevant
         && !any_already_busted
-        && state.trick_len == 3
+        && winner_likely_holds
         && state.trick_winner != seat
     {
         let w_before = mctx.base_scores[w]
             .saturating_add(state.penalties[w] as u32)
             .saturating_add(state.trick_pts as u32);
-        let my_now =
-            mctx.base_scores[seat as usize].saturating_add(state.penalties[seat as usize] as u32);
         let is_kingmake = |add_pts: u32| -> bool {
             if w_before >= 100 || w_before.saturating_add(add_pts) < 100 {
                 return false;
@@ -794,7 +879,7 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
                 } else {
                     mctx.base_scores[o].saturating_add(state.penalties[o] as u32)
                 };
-                o_proj <= my_now
+                o_proj <= my_proj
             })
         };
         (is_kingmake(13), is_kingmake(1))
@@ -820,6 +905,16 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
     if (legal & QS_MASK) != 0 && (!would_kingmake_qs || legal == QS_MASK) {
         return QUEEN_OF_SPADES_BIT;
     }
+    // 1b. If we are sole match leader and a single heart busts our bust_target RIGHT NOW
+    //     to clinch the match, feed the highest heart immediately (even before A♠/K♠)!
+    if feeding_bust_target && hearts != 0 && !would_kingmake_heart {
+        let target_proj = mctx.base_scores[w]
+            .saturating_add(state.penalties[w] as u32)
+            .saturating_add(state.trick_pts as u32);
+        if target_proj < 100 && target_proj.saturating_add(1) >= 100 {
+            return highest_bit(hearts);
+        }
+    }
     // 2. Dump A♠ / K♠ while Q♠ is still held by an opponent
     if qs_in_other {
         if (legal & AS_MASK) != 0 {
@@ -829,11 +924,12 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
             return KING_OF_SPADES_BIT;
         }
     }
-    // 3. Dump dangerous high hearts (using live relative rank!) or feed match leader
+    // 3. Dump dangerous high hearts (using live relative rank!) or feed match leader / bust_target
     if hearts != 0 && !would_kingmake_heart {
         let hi_h = highest_bit(hearts);
         let (h_higher, h_lower) = higher_lower_out(other_hands & HEARTS_MASK, hi_h);
-        if (feeding_leader && h_lower >= 1)
+        if feeding_bust_target
+            || (feeding_leader && h_lower >= 1)
             || (h_lower >= 3 && h_higher <= 5)
             || (h_higher == 0 && h_lower >= 1)
         {
@@ -1176,8 +1272,9 @@ fn tactical_lead_arms(state: &BitState, seat: u8, legal: u64, pol_bit: u8) -> [u
 
 /// Four world-adaptive tactical macro-policy arms when sloughing (void in lead suit) on Trick 2:
 /// `{0: Policy, 1: DumpPenaltiesFirst, 2: DumpHighMinorHonor, 3: ProtectStoppersAndVoid}`.
-/// When `avoid_feed_moon` (bucket `4`), Arm 3 uses `lowest_danger_across_suits` on non-penalties
-/// so stopper-preserving discards directly compete with Policy/voiding.
+/// When `avoid_feed_moon` (bucket `4`), Arm 3 clears the shortest non-heart, non-Q♠ suit using a
+/// non-A/K card (preserving A/K stoppers while building a void), and Arm 1 stays penalty-safe
+/// unless `allow_feed_moon_win` (letting the moon shooter succeed clinches our match win).
 #[inline]
 fn tactical_slough_arms(
     state: &BitState,
@@ -1185,13 +1282,25 @@ fn tactical_slough_arms(
     legal: u64,
     pol_bit: u8,
     avoid_feed_moon: bool,
+    allow_feed_moon_win: bool,
 ) -> [u8; NUM_IS_ARMS] {
     let my_hand = state.hands[seat as usize];
     let other_hands = state.all_hands_mask() & !my_hand;
     let qs_in_other = (other_hands & QS_MASK) != 0;
 
-    // Arm 1: DumpPenaltiesFirst (Q♠ or highest heart)
-    let dump_pen = if (legal & QS_MASK) != 0 {
+    // Arm 1: DumpPenaltiesFirst (Q♠ or highest heart) — EXCEPT under `avoid_feed_moon` when
+    // letting the moon shooter succeed does NOT clinch our match win, keep Arm 1 penalty-safe so
+    // bucket 4 never overfits feeding Q♠/hearts to a live moon shooter!
+    let dump_pen = if avoid_feed_moon && !allow_feed_moon_win {
+        let non_pen = legal & !PENALTY_MASK;
+        if non_pen != 0 {
+            pol_bit
+        } else if (legal & HEARTS_MASK) != 0 {
+            lowest_bit(legal & HEARTS_MASK)
+        } else {
+            pol_bit
+        }
+    } else if (legal & QS_MASK) != 0 {
         QUEEN_OF_SPADES_BIT
     } else if (legal & HEARTS_MASK) != 0 {
         highest_bit(legal & HEARTS_MASK)
@@ -1444,9 +1553,20 @@ impl InfoSet2TrickAcc {
             (obs, tactical_lead_arms(&cur, root_seat, legal_t2, pol_bit))
         } else if (cur.hands[root_seat as usize] & SUIT_MASKS[cur.trick_lead_suit as usize]) == 0 {
             let obs = classify_slough_bucket(&cur, root_seat, legal_t2, mctx);
+            let allow_feed_moon_win = obs == 4
+                && mctx
+                    .moon_threat_opponent
+                    .is_some_and(|sh| shooter_moon_clinches_for_seat(mctx, sh, root_seat));
             (
                 obs,
-                tactical_slough_arms(&cur, root_seat, legal_t2, pol_bit, obs == 4),
+                tactical_slough_arms(
+                    &cur,
+                    root_seat,
+                    legal_t2,
+                    pol_bit,
+                    obs == 4,
+                    allow_feed_moon_win,
+                ),
             )
         } else {
             let fobs = if cur.trick_pts > 0 || cur.trick_lead_suit == 3 {
@@ -1622,8 +1742,6 @@ pub(crate) fn run_pimc_search(
         return None;
     }
 
-    let start = Instant::now();
-
     // Fast path: forced single legal move (zero sampling, zero allocations)
     if legal.len() == 1 {
         let c = legal[0];
@@ -1644,6 +1762,14 @@ pub(crate) fn run_pimc_search(
     {
         return None;
     }
+
+    // Warm up the one-time MET OnceLock BEFORE starting the per-move wall-clock timer so table
+    // init never eats into the very first match-round move's endgame or Stage-1 think budget.
+    let mctx = MatchEvalContext::from_ctx(ctx);
+    warm_up_met(&mctx);
+    let root_seat = ctx.seat.index() as u8;
+
+    let start = Instant::now();
 
     let deterministic = is_deterministic_mode();
     let cap_ms = difficulty_time_cap_ms(ctx);
@@ -1705,6 +1831,8 @@ pub(crate) fn run_pimc_search(
 
     let base_scores = PlayPlanner::explain_candidates(legal, ctx);
 
+    let bp_per_pt = match_leverage_bp_per_pt(&mctx, root_seat);
+
     // 2. Whole-Trick Bitmask PIMC Search
     // Compute Stage-1's deadline from `Instant::now()` AFTER any endgame attempt, with a
     // guaranteed minimum fallback budget (>= 15ms and >= 16 rollout worlds unless external
@@ -1760,8 +1888,6 @@ pub(crate) fn run_pimc_search(
     };
 
     let trick_depth = target_trick_depth(ctx);
-    let mctx = MatchEvalContext::from_ctx(ctx);
-    let root_seat = ctx.seat.index() as u8;
     let known_voids = tracker_known_voids(ctx.tracker);
 
     let seed = public_position_seed(ctx) ^ 0x9E37_79B9_7F4A_7C15;
@@ -1784,12 +1910,17 @@ pub(crate) fn run_pimc_search(
         }
     }
 
-    // Calibrated uncertainty-scaled PlayPlanner prior (capped at -45 cp early, -15 cp midgame,
-    // 0 endgame so genuine PIMC tactical discoveries are never drowned out by 1-ply heuristics).
+    // Calibrated uncertainty-scaled PlayPlanner prior:
+    // - Round 1 (`!is_match_round()`): exact centipoint caps (`-50 / -45 / -15 / 0`).
+    // - Match rounds: scaled proportionally by `bp_per_pt / 100` so trailing seats' compressed
+    //   10..40 bp MET equity is never drowned out by 1-ply non-MET heuristics.
+    // - Moon-defense prior guard (P0 #5): when `mctx.moon_threat_opponent` is active AND letting
+    //   them shoot does NOT clinch our match win, do NOT crush PlayPlanner's massive `-20,000`
+    //   `feeding_moon_shooter` penalty down to `-15` / `0` at `hand_len >= 6`!
     let best_base = base_scores.iter().map(|&(_, s)| s).max().unwrap_or(0);
     let hand_len = ctx.hand().len();
     let committed_moon = mctx.self_moon_seat.is_some();
-    let (prior_div, prior_cap) = if committed_moon {
+    let (prior_div, base_prior_cap) = if committed_moon {
         (30i32, 50i32)
     } else if hand_len >= 10 {
         (60i32, 45i32)
@@ -1798,18 +1929,44 @@ pub(crate) fn run_pimc_search(
     } else {
         (1i32, 0i32)
     };
+    let prior_cap = if !mctx.is_match_round() || base_prior_cap == 0 {
+        base_prior_cap
+    } else {
+        ((base_prior_cap * bp_per_pt) / 100).clamp(8, 220)
+    };
+    let guard_moon_feed = hand_len >= 6
+        && mctx.moon_threat_opponent.is_some_and(|sh| {
+            sh != root_seat && !shooter_moon_clinches_for_seat(&mctx, sh, root_seat)
+        });
+    let moon_def_cap = ((150 * bp_per_pt) / 100).clamp(150, 800);
     let priors: Vec<i32> = legal
         .iter()
         .map(|&card| {
-            if prior_cap == 0 {
-                return 0;
-            }
             let base = base_scores
                 .iter()
                 .find(|(c, _)| *c == card)
                 .map(|(_, s)| *s)
                 .unwrap_or(0);
-            (base.saturating_sub(best_base) / prior_div).clamp(-prior_cap, 0)
+            let delta = base.saturating_sub(best_base);
+            if guard_moon_feed && delta <= -10_000 {
+                let eff_cap = prior_cap.max(moon_def_cap);
+                let eff_div = if base_prior_cap > 0 { prior_div } else { 40 };
+                let scaled = if !mctx.is_match_round() {
+                    delta / eff_div
+                } else {
+                    ((delta as i64) * (bp_per_pt as i64) / ((eff_div as i64) * 100)) as i32
+                };
+                return scaled.clamp(-eff_cap, 0);
+            }
+            if prior_cap == 0 {
+                return 0;
+            }
+            let scaled = if !mctx.is_match_round() {
+                delta / prior_div
+            } else {
+                ((delta as i64) * (bp_per_pt as i64) / ((prior_div as i64) * 100)) as i32
+            };
+            scaled.clamp(-prior_cap, 0)
         })
         .collect();
 
@@ -1972,9 +2129,16 @@ pub(crate) fn run_pimc_search(
         });
 
         let top_score = ranked_idx[0].1;
-        let close_gap = match ctx.difficulty {
+        let base_gap = match ctx.difficulty {
             BotDifficulty::SearchLookahead => 260,
             _ => 250,
+        };
+        let close_gap = if !mctx.is_match_round() {
+            base_gap
+        } else {
+            let scaled = (base_gap * bp_per_pt) / 100;
+            let min_gap = if mctx.bust_relevant { 550 } else { 80 };
+            scaled.clamp(min_gap, 2_500)
         };
         let mut shortlist_reps: Vec<usize> = Vec::with_capacity(3);
         let mut shortlist_pub_reps: Vec<u8> = Vec::with_capacity(3);
@@ -2240,14 +2404,14 @@ fn fast_bitmask_pass(hand: u64, direction: PassingDirection) -> u64 {
     let safe_qs = low_spade_guards >= 4;
     let safe_high_spade = low_spade_guards >= 3;
 
-    // Direction-aware spade guard nuance:
-    // - Passing Left: unguarded Q♠/A♠/K♠ are extra risky because Left acts after us; 3-guard Q♠
-    //   is still dangerous.
-    // - Passing Right: Right acts before us, so keeping Q♠ with 3 low guards is slightly safer
-    //   (-8) while unguarded A♠/K♠ is slightly riskier (+6) since Right can receive/hold Q♠.
+    // Direction-aware spade guard nuance (aligned with `pass.rs`):
+    // - Passing Left: keeping 3-guard Q♠ is preferred over passing it to Left (who acts after us),
+    //   while unguarded A♠/K♠ (<= 2 guards) are riskier to hold.
+    // - Passing Right: passing 3-guard Q♠ to Right (who acts before us) is safer than keeping it,
+    //   while guarded A♠/K♠ are slightly safer to hold.
     let (qs_dir_adj, hi_spade_dir_adj) = match direction {
-        PassingDirection::Left => (6i32, 4i32),
-        PassingDirection::Right => (if low_spade_guards == 3 { -8 } else { -2 }, 6),
+        PassingDirection::Left => (if low_spade_guards == 3 { -6i32 } else { 4i32 }, 4i32),
+        PassingDirection::Right => (if low_spade_guards == 3 { 6i32 } else { 2i32 }, -2i32),
         PassingDirection::Across | PassingDirection::Hold => (0, 0),
     };
 
@@ -2405,6 +2569,75 @@ fn fast_bitmask_pass(hand: u64, direction: PassingDirection) -> u64 {
     best_mask
 }
 
+/// Lightweight bitmask check on our actual post-pass 13-card hand to decide whether THIS
+/// candidate's post-pass hand should roll out with `self_moon_seat = Some(our_seat)`.
+/// Ensures Safe pass alternatives that dump hearts/honors roll out as Safe (`None`), while true
+/// Moon pass alternatives roll out as Moon iff the resulting 13-card hand actually supports it.
+#[inline]
+fn post_pass_hand_supports_moon(hand: u64, mctx: &MatchEvalContext, seat: u8) -> bool {
+    const ACE_H: u64 = 1u64 << (3 * 13 + 12);
+    const KING_H: u64 = 1u64 << (3 * 13 + 11);
+    const QUEEN_H: u64 = 1u64 << (3 * 13 + 10);
+
+    let hearts = hand & HEARTS_MASK;
+    let heart_cnt = hearts.count_ones();
+    if heart_cnt < 3 {
+        return false;
+    }
+    let has_boss_heart = (hearts & ACE_H) != 0
+        || ((hearts & KING_H) != 0 && (hearts & QUEEN_H) != 0 && heart_cnt >= 4);
+    if !has_boss_heart {
+        return false;
+    }
+
+    let mut top_winners = 0u32;
+    let mut losers = 0u32;
+    for (suit, &sm) in SUIT_MASKS.iter().enumerate() {
+        let s = (hand & sm) >> (suit * 13);
+        if s == 0 {
+            continue;
+        }
+        let cnt = s.count_ones();
+        let mut suit_top = 0u32;
+        let mut holes = 0u32;
+        let mut r = 12i32;
+        while r >= 0 {
+            if (s & (1u64 << r)) != 0 {
+                if holes == 0 || (holes == 1 && cnt >= 3) {
+                    suit_top += 1;
+                } else {
+                    break;
+                }
+            } else {
+                holes += 1;
+                if holes >= 2 {
+                    break;
+                }
+            }
+            r -= 1;
+        }
+        top_winners += suit_top;
+        // Long suit (>= 5) headed by A-K runs out opponents after ~4 tricks
+        let run_winners = if cnt >= 5 && (s & (1u64 << 12)) != 0 && (s & (1u64 << 11)) != 0 {
+            suit_top.max(cnt.saturating_sub(1))
+        } else {
+            suit_top
+        };
+        losers += cnt.saturating_sub(run_winners);
+    }
+
+    let trailing_by_over_15 = if mctx.is_match_round() {
+        let min_s = mctx.base_scores.into_iter().min().unwrap_or(0);
+        mctx.base_scores[seat as usize].saturating_sub(min_s) > 15
+    } else {
+        false
+    };
+
+    (top_winners >= 8 && losers <= 3)
+        || (top_winners >= 7 && losers <= 2)
+        || (trailing_by_over_15 && top_winners >= 7 && losers <= 3)
+}
+
 /// Evaluate candidate pass triples via Common Random Numbers full-round bitmask PIMC rollouts.
 /// Strictly fair & deterministic: RNG seed depends ONLY on `ctx.seat`, `ctx.hand()`,
 /// `ctx.passing_direction`, and `ctx.scores` — never reads hidden opponent hands.
@@ -2483,6 +2716,12 @@ pub fn choose_pass_pimc_scored(
         48usize
     };
 
+    let our_seat = ctx.seat.index();
+    let our_seat_u8 = our_seat as u8;
+    // Warm up MET OnceLock + compute leverage BEFORE starting Pass PIMC's wall-clock cap!
+    let mctx = MatchEvalContext::from_ctx(ctx);
+    let bp_per_pt = match_leverage_bp_per_pt(&mctx, our_seat_u8);
+
     let deterministic = is_deterministic_mode();
     #[cfg(target_arch = "wasm32")]
     const PASS_PIMC_CAP_MS: u64 = 40;
@@ -2500,8 +2739,6 @@ pub fn choose_pass_pimc_scored(
     };
     let cancel = limit.and_then(|l| l.cancel);
 
-    let our_seat = ctx.seat.index();
-    let our_seat_u8 = our_seat as u8;
     let pass_dir = ctx.passing_direction;
     let pass_target = pass_dir.target(ctx.seat).index();
     let mut opp_seats = [0usize; 3];
@@ -2526,7 +2763,6 @@ pub fn choose_pass_pimc_scored(
     }
     debug_assert_eq!(ulen, 39);
 
-    let mctx = MatchEvalContext::from_ctx(ctx);
     let mut sums = vec![0i64; valid.len()];
     let mut counts = vec![0usize; valid.len()];
     let mut nodes = 0usize;
@@ -2589,7 +2825,11 @@ pub fn choose_pass_pimc_scored(
             known_voids: [0; 4],
         };
 
-        rollout_to_round_end(&state, our_seat_u8, &mctx, nodes)
+        let mut cand_mctx = mctx;
+        cand_mctx.self_moon_seat =
+            post_pass_hand_supports_moon(hands[our_seat], &mctx, our_seat_u8)
+                .then_some(our_seat_u8);
+        rollout_to_round_end(&state, our_seat_u8, &cand_mctx, nodes)
     };
 
     // Stage 1: evaluate all <= 16 candidates on the exact same CRN deals
@@ -2620,12 +2860,39 @@ pub fn choose_pass_pimc_scored(
         return None;
     }
 
-    // Calibrated PassPlanner score-delta prior
+    // Calibrated PassPlanner score-delta prior (scaled proportionally on match rounds so
+    // non-MET heuristic scores never drown out compressed MET equity when trailing)
     let best_planner_score = valid.iter().map(|&(_, _, s)| s).max().unwrap_or(0);
+    let pass_prior_cap = if !mctx.is_match_round() {
+        60i32
+    } else {
+        ((60 * bp_per_pt) / 100).clamp(10, 200)
+    };
     let priors: Vec<i32> = valid
         .iter()
-        .map(|&(_, _, pscore)| (pscore.saturating_sub(best_planner_score) / 80).clamp(-60, 0))
+        .map(|&(_, _, pscore)| {
+            let delta = pscore.saturating_sub(best_planner_score) as i64;
+            let scaled = if !mctx.is_match_round() {
+                delta / 80
+            } else {
+                (delta * (bp_per_pt as i64)) / 8_000
+            };
+            (scaled as i32).clamp(-pass_prior_cap, 0)
+        })
         .collect();
+
+    let scale_pass_gap = |base_gap: i32| -> i32 {
+        if !mctx.is_match_round() {
+            return base_gap;
+        }
+        let scaled = (base_gap * bp_per_pt) / 100;
+        let floor = if mctx.bust_relevant {
+            (base_gap * 2).min(450)
+        } else {
+            (base_gap / 3).max(30)
+        };
+        scaled.clamp(floor, 2_000)
+    };
 
     let rank_indices = |indices: &[usize], sums: &[i64], counts: &[usize]| -> Vec<(usize, i32)> {
         let mut r: Vec<(usize, i32)> = indices
@@ -2687,7 +2954,9 @@ pub fn choose_pass_pimc_scored(
             &mut nodes,
         );
         let ranked_s2 = rank_indices(&s2_finalists, &sums, &counts);
-        if ranked_s2.len() >= 2 && ranked_s2[0].1.saturating_sub(ranked_s2[1].1) <= 220 {
+        if ranked_s2.len() >= 2
+            && ranked_s2[0].1.saturating_sub(ranked_s2[1].1) <= scale_pass_gap(220)
+        {
             let s3_finalists = [ranked_s2[0].0, ranked_s2[1].0];
             let s3_done = run_crn_stage(
                 &s3_finalists,
@@ -2709,9 +2978,11 @@ pub fn choose_pass_pimc_scored(
     if is_search {
         // 2-stage Sequential Halving for SearchLookahead with <= 6 candidates:
         // Stage 1: N×96 -> Stage 2: top-2/3 × 256
-        if ranked_s1.len() >= 2 && ranked_s1[0].1.saturating_sub(ranked_s1[1].1) <= 180 {
-            let use_three =
-                ranked_s1.len() >= 3 && ranked_s1[0].1.saturating_sub(ranked_s1[2].1) <= 90;
+        if ranked_s1.len() >= 2
+            && ranked_s1[0].1.saturating_sub(ranked_s1[1].1) <= scale_pass_gap(180)
+        {
+            let use_three = ranked_s1.len() >= 3
+                && ranked_s1[0].1.saturating_sub(ranked_s1[2].1) <= scale_pass_gap(90);
             let mut finalists_buf = [ranked_s1[0].0, ranked_s1[1].0, 0];
             let finalists = if use_three {
                 finalists_buf[2] = ranked_s1[2].0;
@@ -2733,7 +3004,9 @@ pub fn choose_pass_pimc_scored(
                 return Some(valid[ranked_s2[0].0].0);
             }
         }
-    } else if ranked_s1.len() >= 2 && ranked_s1[0].1.saturating_sub(ranked_s1[1].1) <= 180 {
+    } else if ranked_s1.len() >= 2
+        && ranked_s1[0].1.saturating_sub(ranked_s1[1].1) <= scale_pass_gap(180)
+    {
         // 2-stage Sequential Halving for FutureHard: N×48 -> top-2×64
         let finalists = [ranked_s1[0].0, ranked_s1[1].0];
         let s2_done = run_crn_stage(
@@ -4692,7 +4965,7 @@ mod tests {
         // `lowest_danger_across_suits` and keep A♦ (discarding 3♦)!
         let legal_b4 = st_b4.legal_mask(0);
         let pol_b4 = choose_policy_card(&st_b4, 0, legal_b4, &mctx_leader);
-        let arms_b4 = tactical_slough_arms(&st_b4, 0, legal_b4, pol_b4, true);
+        let arms_b4 = tactical_slough_arms(&st_b4, 0, legal_b4, pol_b4, true, false);
         assert_eq!(
             arms_b4[3],
             card_to_bit(Card::new(Rank::Three, Suit::Diamonds)),
@@ -5058,7 +5331,7 @@ mod tests {
         };
         let leg = st_b4.legal_mask(0);
         let pol = choose_policy_card(&st_b4, 0, leg, &mctx_plain);
-        let arms = tactical_slough_arms(&st_b4, 0, leg, pol, true);
+        let arms = tactical_slough_arms(&st_b4, 0, leg, pol, true, false);
         assert_eq!(arms[0], card_to_bit(Card::new(Rank::Two, Suit::Clubs)));
         assert_eq!(
             arms[3],
@@ -5097,6 +5370,393 @@ mod tests {
         assert_eq!(
             mp, expected_losers,
             "monster moon hand must keep all top honors and pass the 3 low losers"
+        );
+    }
+
+    #[test]
+    fn r7_post_pass_moon_check_we_shooting_abort_and_policy_fixes() {
+        let mctx_plain = MatchEvalContext {
+            base_scores: [20, 20, 20, 20],
+            min_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+
+        // 1. `post_pass_hand_supports_moon`: Safe gutted post-pass hand MUST return false;
+        //    true Moon post-pass hand MUST return true!
+        let gutted_safe = cards_to_mask(&[
+            Card::new(Rank::Two, Suit::Hearts),
+            Card::new(Rank::Four, Suit::Hearts),
+            Card::new(Rank::Six, Suit::Hearts),
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Eight, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Diamonds),
+            Card::new(Rank::Seven, Suit::Diamonds),
+            Card::new(Rank::Nine, Suit::Diamonds),
+            Card::new(Rank::Two, Suit::Spades),
+            Card::new(Rank::Four, Suit::Spades),
+            Card::new(Rank::Six, Suit::Spades),
+            Card::new(Rank::Eight, Suit::Spades),
+        ]);
+        assert!(
+            !post_pass_hand_supports_moon(gutted_safe, &mctx_plain, 0),
+            "gutted safe post-pass hand must NOT set self_moon_seat"
+        );
+        let monster_moon = cards_to_mask(&[
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Hearts),
+            Card::new(Rank::Ace, Suit::Spades),
+            Card::new(Rank::King, Suit::Spades),
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::Ace, Suit::Diamonds),
+            Card::new(Rank::King, Suit::Diamonds),
+            Card::new(Rank::Queen, Suit::Diamonds),
+            Card::new(Rank::Ace, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Two, Suit::Diamonds),
+        ]);
+        assert!(
+            post_pass_hand_supports_moon(monster_moon, &mctx_plain, 0),
+            "true moon post-pass hand must set self_moon_seat"
+        );
+
+        // 2. Collapsed `self_moon_seat` with 14 pts & 8 cards but only 0 live winners MUST abort!
+        let mctx_self = MatchEvalContext {
+            self_moon_seat: Some(0),
+            ..mctx_plain
+        };
+        let st_collapsed = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::King, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Spades),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Spades),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Ace, Suit::Clubs),
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                    Card::new(Rank::Six, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Five, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Spades),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Eight, Suit::Clubs),
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Ten, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Seven, Suit::Spades),
+                    Card::new(Rank::Eight, Suit::Spades),
+                ]),
+            ],
+            trick_cards: [
+                (3, card_to_bit(Card::new(Rank::Queen, Suit::Clubs))),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+            trick_len: 1,
+            trick_leader: 3,
+            trick_lead_suit: 0,
+            trick_winner: 3,
+            trick_win_rank: 10, // Queen
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [14, 0, 0, 0],
+            known_voids: [0, 1, 0, 0], // East known void in clubs -> no fresh-minor honor shed
+        };
+        // Give East 7♥ instead of A♣ so wait: North still needs A♣ out (in South) -> 0 live winners!
+        let mut st_collapsed = st_collapsed;
+        st_collapsed.hands[1] = (st_collapsed.hands[1]
+            & !(1u64 << card_to_bit(Card::new(Rank::Ace, Suit::Clubs))))
+            | (1u64 << card_to_bit(Card::new(Rank::Eight, Suit::Hearts)));
+        st_collapsed.hands[2] = (st_collapsed.hands[2]
+            & !(1u64 << card_to_bit(Card::new(Rank::Seven, Suit::Hearts))))
+            | (1u64 << card_to_bit(Card::new(Rank::Ace, Suit::Clubs)));
+        assert_eq!(
+            choose_policy_card(&st_collapsed, 0, st_collapsed.legal_mask(0), &mctx_self),
+            card_to_bit(Card::new(Rank::Two, Suit::Clubs)),
+            "collapsed self_moon_seat with 0 live winners must abort and duck 2♣ (not overtake K♣)"
+        );
+
+        // 3. `moon_dead_this_trick` on clean trick when void and forced to slough a penalty card:
+        //    North has self_moon_seat=Some(0), void in clubs, holds only {Q♠, 2♥} -> forced to give
+        //    points to West -> moon is DEAD -> must dump Q♠ (not 2♥ as if still shooting)!
+        let st_forced_pen = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Hearts),
+                ]),
+                cards_to_mask(&[Card::new(Rank::Five, Suit::Hearts)]),
+            ],
+            trick_cards: [
+                (3, card_to_bit(Card::new(Rank::Ace, Suit::Clubs))),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+            trick_len: 1,
+            trick_leader: 3,
+            trick_lead_suit: 0,
+            trick_winner: 3,
+            trick_win_rank: 12,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [10, 0, 0, 0],
+            known_voids: [0; 4],
+        };
+        assert_eq!(
+            choose_policy_card(&st_forced_pen, 0, st_forced_pen.legal_mask(0), &mctx_self),
+            QUEEN_OF_SPADES_BIT,
+            "forced penalty slough onto opponent kills moon and must dump Q♠ instead of 2♥"
+        );
+
+        // 4. 4th-seat endgame heart exit fix: when !hearts_broken and we still hold non-hearts
+        //    (A♣), 2♥ is NOT a legal exit -> must duck 3♦ instead of winning A♦!
+        let st_unbroken_exit = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Ace, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Hearts),
+                ]),
+            ],
+            trick_cards: [
+                (1, card_to_bit(Card::new(Rank::Five, Suit::Diamonds))),
+                (2, card_to_bit(Card::new(Rank::Six, Suit::Diamonds))),
+                (3, card_to_bit(Card::new(Rank::Seven, Suit::Diamonds))),
+                (0, 0),
+            ],
+            trick_len: 3,
+            trick_leader: 1,
+            trick_lead_suit: 1,
+            trick_winner: 3,
+            trick_win_rank: 5, // Seven
+            trick_pts: 0,
+            hearts_broken: false,
+            is_first_trick: false,
+            penalties: [0, 0, 0, 0],
+            known_voids: [0; 4],
+        };
+        assert_eq!(
+            choose_policy_card(
+                &st_unbroken_exit,
+                0,
+                st_unbroken_exit.legal_mask(0),
+                &mctx_plain
+            ),
+            card_to_bit(Card::new(Rank::Three, Suit::Diamonds)),
+            "with !hearts_broken, 2♥ is not a legal lead exit -> 4th seat must duck 3♦"
+        );
+
+        // 5. Bucket-4 (`avoid_feed_moon`) Arm 1 stays penalty-safe unless allow_feed_moon_win
+        let st_arm1 = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Ace, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Five, Suit::Clubs),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                ]),
+            ],
+            trick_cards: [
+                (1, card_to_bit(Card::new(Rank::Ace, Suit::Clubs))),
+                (2, card_to_bit(Card::new(Rank::Two, Suit::Clubs))),
+                (3, card_to_bit(Card::new(Rank::Three, Suit::Clubs))),
+                (0, 0),
+            ],
+            trick_len: 3,
+            trick_leader: 1,
+            trick_lead_suit: 0,
+            trick_winner: 1, // East shooter winning
+            trick_win_rank: 12,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [0, 12, 0, 0],
+            known_voids: [0; 4],
+        };
+        let leg1 = st_arm1.legal_mask(0);
+        let pol1 = choose_policy_card(&st_arm1, 0, leg1, &mctx_plain);
+        let arms_safe = tactical_slough_arms(&st_arm1, 0, leg1, pol1, true, false);
+        assert!(
+            (PENALTY_MASK & (1u64 << arms_safe[1])) == 0,
+            "Bucket-4 Arm 1 must NOT dump Q♠/hearts onto moon shooter when not clinching match"
+        );
+        let arms_clinch = tactical_slough_arms(&st_arm1, 0, leg1, pol1, true, true);
+        assert_eq!(
+            arms_clinch[1], QUEEN_OF_SPADES_BIT,
+            "Bucket-4 Arm 1 may feed Q♠ when shooter's moon clinches our match win"
+        );
+
+        // 6. MET-aware sloughing: sole leader feeds bust_target at 99 (98+1) immediately (even before A♠!),
+        //    and 2nd-seat kingmaker check avoids dumping Q♠ onto 92-pt opp winning with A♣!
+        let mctx_bust_target = MatchEvalContext {
+            base_scores: [50, 98, 75, 80],
+            min_player: 0,
+            has_strict_leader: true,
+            bust_relevant: true,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        let st_bust_feed = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                ]),
+            ],
+            trick_cards: [
+                (1, card_to_bit(Card::new(Rank::Ace, Suit::Clubs))),
+                (2, card_to_bit(Card::new(Rank::Two, Suit::Clubs))),
+                (3, card_to_bit(Card::new(Rank::Three, Suit::Clubs))),
+                (0, 0),
+            ],
+            trick_len: 3,
+            trick_leader: 1,
+            trick_lead_suit: 0,
+            trick_winner: 1, // East at 99!
+            trick_win_rank: 12,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [1, 1, 0, 0],
+            known_voids: [0; 4],
+        };
+        assert_eq!(
+            choose_policy_card(
+                &st_bust_feed,
+                0,
+                st_bust_feed.legal_mask(0),
+                &mctx_bust_target
+            ),
+            card_to_bit(Card::new(Rank::Two, Suit::Hearts)),
+            "sole match leader must feed 2♥ to bust East at 99+1=100 immediately, even before A♠"
+        );
+
+        // 2nd-seat kingmaker avoidance: base=[60, 20, 92, 70], seat 0 (North=60) void in clubs,
+        // South (92) led A♣! Dumping Q♠ onto South gives South 105 and hands East (20) the match!
+        let mctx_km2 = MatchEvalContext {
+            base_scores: [60, 20, 92, 70],
+            min_player: 1,
+            has_strict_leader: true,
+            bust_relevant: true,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+        };
+        let st_km2 = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[Card::new(Rank::Four, Suit::Diamonds)]),
+                cards_to_mask(&[
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                ]),
+            ],
+            trick_cards: [
+                (2, card_to_bit(Card::new(Rank::Ace, Suit::Clubs))),
+                (3, card_to_bit(Card::new(Rank::Four, Suit::Clubs))),
+                (0, 0),
+                (0, 0),
+            ],
+            trick_len: 2,
+            trick_leader: 2,
+            trick_lead_suit: 0,
+            trick_winner: 2, // South at 92 winning with A♣!
+            trick_win_rank: 12,
+            trick_pts: 0,
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [1, 1, 0, 0],
+            known_voids: [0; 4],
+        };
+        assert_ne!(
+            choose_policy_card(&st_km2, 0, st_km2.legal_mask(0), &mctx_km2),
+            QUEEN_OF_SPADES_BIT,
+            "3rd-seat slough onto 92-pt opp winning with A♣ must avoid kingmaking Q♠ dump"
         );
     }
 }
