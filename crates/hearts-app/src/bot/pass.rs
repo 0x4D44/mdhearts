@@ -158,7 +158,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
         && moon_eval.is_some_and(|e| {
             e.has_heart_control
                 && ((e.winners >= 7 && e.losers <= 6)
-                    || (my_score > snapshot.min_score + 20 && e.winners >= 6 && e.losers <= 6))
+                    || (my_score > snapshot.min_score + 20 && e.winners >= 6 && e.losers <= 7))
         });
     let inject_safe_alts = use_pimc_pass && style == BotStyle::AggressiveMoon;
     let allow_extras_to_force_pimc = inject_safe_alts
@@ -285,7 +285,11 @@ fn select_pimc_pass_candidates(
     let mut chosen: Vec<(i32, [Card; 3], [Card; 3])> = Vec::with_capacity(MAX_CANDIDATES);
     let push_unique = |chosen: &mut Vec<(i32, [Card; 3], [Card; 3])>,
                        item: (i32, [Card; 3], [Card; 3])| {
-        if chosen.len() < MAX_CANDIDATES && !chosen.iter().any(|(_, _, ord)| *ord == item.2) {
+        if let Some(existing) = chosen.iter_mut().find(|(_, _, ord)| *ord == item.2) {
+            if item.0 > existing.0 {
+                existing.0 = item.0;
+            }
+        } else if chosen.len() < MAX_CANDIDATES {
             chosen.push(item);
         }
     };
@@ -745,6 +749,32 @@ fn score_pass_triple(
         score += 400;
     }
 
+    // 5b. Moon-gift hazard check: avoid concentrating top heart control and multiple bosses
+    // into a single opponent's hand when a comparable split pass exists (skip when busting).
+    if !eval.passing_to_bust_target && eval.direction.requires_selection() {
+        let passed_high_hearts = triple
+            .iter()
+            .filter(|c| c.suit == Suit::Hearts && c.rank >= Rank::Ten)
+            .count();
+        let passed_very_high_hearts = triple
+            .iter()
+            .filter(|c| c.suit == Suit::Hearts && c.rank >= Rank::Queen)
+            .count();
+        let passed_aces = triple.iter().filter(|c| c.rank == Rank::Ace).count();
+        let passed_ah = triple.contains(&Card::new(Rank::Ace, Suit::Hearts));
+        let passed_kh = triple.contains(&Card::new(Rank::King, Suit::Hearts));
+
+        if passed_high_hearts == 3 && passed_ah && passed_kh {
+            score -= 3_200;
+        } else if passed_high_hearts == 3 && (passed_ah || passed_kh) {
+            score -= 2_200;
+        } else if (passed_ah && passed_kh && (passed_aces >= 2 || passed_qs))
+            || (passed_aces >= 2 && passed_very_high_hearts >= 1)
+        {
+            score -= 1_800;
+        }
+    }
+
     // 6. Scoreboard & leader targeting (ONLY when scores are non-tied; never on Round 1 0-0-0-0!).
     let passed_penalties: i32 = triple.iter().map(|c| c.penalty_value() as i32).sum();
     // Exclude low ducking hearts (2♥..=6♥) and 4+-guarded Q♠ (measured on the ORIGINAL
@@ -846,7 +876,8 @@ fn score_moon_pass(
         let long_running = rem_len >= 6
             && (top3_gaps == 0 || (top4_gaps <= 1 && (top5_gaps <= 1 || rem_len >= 7)));
 
-        for rank in Rank::ORDERED {
+        let mut seen_one_gap_loser = false;
+        for rank in Rank::ORDERED.into_iter().rev() {
             if !has_rank(rank) {
                 continue;
             }
@@ -855,8 +886,21 @@ fn score_moon_pass(
                 .iter()
                 .filter(|&&r| r.value() > rank.value() && !has_rank(r))
                 .count();
-            let is_winner =
-                higher_missing == 0 || (higher_missing == 1 && rem_len >= 4) || long_running;
+            // Match `mod.rs::evaluate_moon_hand`: when `!long_running` and
+            // `higher_missing == 1 && rem_len >= 4`, the first card loses to the missing higher
+            // card (cap Ace-less 4-card suits like K-Q-J-10 to at most `rem_len - 1` winners).
+            let is_winner = if higher_missing == 0 || long_running {
+                true
+            } else if higher_missing == 1 && rem_len >= 4 {
+                if !seen_one_gap_loser {
+                    seen_one_gap_loser = true;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
 
             if is_winner {
                 score += 6_500 + rank_val * 260;
@@ -1744,5 +1788,53 @@ mod tests {
         }
         let capped = select_pimc_pass_candidates(&many, 10_000, [4, 4, 3, 2], false, &[], false);
         assert_eq!(capped.len(), 16, "candidate pool must cap at 16");
+    }
+
+    #[test]
+    fn r8_select_pimc_candidates_upgrades_in_window_cross_mode_score() {
+        let sort_t = |mut t: [Card; 3]| {
+            t.sort_by_key(|c| card_sort_key(*c));
+            t
+        };
+        let best = [
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+        ];
+        // In-window Club-void triple (raw primary_score 5_500 = best_score - 4_500 <= DIVERSE_WINDOW),
+        // which is ALSO the #1 cross-mode candidate (calibrated = best_score - 3_200 = 6_800).
+        let moon1 = [
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Clubs),
+            Card::new(Rank::Four, Suit::Clubs),
+        ];
+        // Out-of-window #2 cross-mode candidate (calibrated = best_score - 4_000 = 6_000).
+        let moon2 = [
+            Card::new(Rank::Two, Suit::Diamonds),
+            Card::new(Rank::Three, Suit::Diamonds),
+            Card::new(Rank::Four, Suit::Diamonds),
+        ];
+        let all_scored = vec![(10_000, best, sort_t(best)), (5_500, moon1, sort_t(moon1))];
+        let extras = vec![(6_800, moon1, sort_t(moon1)), (6_000, moon2, sort_t(moon2))];
+        let pool =
+            select_pimc_pass_candidates(&all_scored, 10_000, [3, 4, 3, 3], true, &extras, true);
+        let s1 = pool
+            .iter()
+            .find(|&&(t, _)| t == moon1)
+            .expect("moon1 must be in pool")
+            .1;
+        let s2 = pool
+            .iter()
+            .find(|&&(t, _)| t == moon2)
+            .expect("moon2 must be in pool")
+            .1;
+        assert_eq!(
+            s1, 6_800,
+            "in-window cross-mode triple must upgrade to calibrated score 6_800, got {s1}"
+        );
+        assert!(
+            s1 > s2,
+            "in-window #1 cross-mode triple ({s1}) must strictly outscore out-of-window #2 ({s2})"
+        );
     }
 }

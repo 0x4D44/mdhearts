@@ -502,13 +502,20 @@ fn qs_behind_risk_pct(ctx: &BotContext<'_>, info: &PublicTrickInfo, non_void_aft
     }
     let qs = queen_of_spades();
     let cur_plays = ctx.round.current_trick().plays();
-    let flush_leader = cur_plays.first().and_then(|p| {
-        if p.card.suit == Suit::Spades && p.card.rank <= Rank::Jack {
-            Some(p.position)
-        } else {
-            None
-        }
-    });
+    let flush_leader = if info.moon_threat.is_none() {
+        cur_plays.first().and_then(|p| {
+            if p.card.suit == Suit::Spades
+                && p.card.rank <= Rank::Jack
+                && ctx.tracker.moon_state(p.position) == super::MoonState::Inactive
+            {
+                Some(p.position)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
     // Current-trick Rule 8: an inactive opponent who already followed `< Q♠` under `K♠`/`A♠`
     // on this trick while `Q♠` was still unseen is very unlikely to hold `Q♠`.
     let mut missed_qs_drop = [false; 4];
@@ -765,20 +772,17 @@ fn score_slough(
         && let Some(pw) = info.prov_winner
         && card_pen > 0
     {
-        if info.moon_threat.is_none() && is_kingmaker_bust(pw, card_pen, ctx, info.table_penalties)
-        {
-            score -= 22_000 + card_pen * 1_500;
+        if is_kingmaker_bust(pw, card_pen, ctx, info.table_penalties) {
+            // Kingmaker bust refusal (scaled by `card_pen` so singleton Q♠ drops strictly below
+            // every safe 1-pt heart even on Tricks 1-7 with +2,800 void bonus AND below 2♥ when
+            // `pw` is at 99).
+            score -= 25_000 + card_pen * 2_200;
         } else if info.moon_threat.is_some() {
             // Guaranteed fellow-defender moon-kill: every remaining non-void seat is a fellow
             // defender, so never dilute by `prov_certainty_pct`, and enforce a +20,000 floor so
             // any moon-breaking penalty slough ALWAYS beats dumping bare A♠/K♠ (+18,600) or K♣!
-            // Still penalize kingmaking busts so a safe 1-pt heart moon-kill outscores a
-            // kingmaking Q♠ kill!
             let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
             score += fv.max(20_000);
-            if is_kingmaker_bust(pw, card_pen, ctx, info.table_penalties) {
-                score -= 30_000;
-            }
         } else {
             let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
             score += (fv * prov_certainty_pct) / 100;

@@ -786,11 +786,12 @@ impl UnseenTracker {
             } else if c.suit == Suit::Spades && matches!(c.rank, Rank::Ace | Rank::King) {
                 passed_as_or_ks = true;
             }
-            // High hearts (>= 9♥) and high spades (Q♠/K♠/A♠) are danger sheds rather than
-            // suit-voiding passes; exclude them so receiving Q♠/K♠/A♠ doesn't falsely imply
-            // the passer voided Spades.
+            // High hearts (>= 9♥), high spades (Q♠/K♠/A♠), and minor honors (Q/K/A of ♣/♦)
+            // are danger sheds rather than suit-voiding passes; exclude them so receiving
+            // Q♠/K♠/A♠ or A♦/K♦/Q♦ doesn't falsely imply the passer voided the suit.
             let is_danger_shed = (c.suit == Suit::Hearts && c.rank >= Rank::Nine)
-                || (c.suit == Suit::Spades && c.rank >= Rank::Queen);
+                || (c.suit == Suit::Spades && c.rank >= Rank::Queen)
+                || ((c.suit == Suit::Clubs || c.suit == Suit::Diamonds) && c.rank >= Rank::Queen);
             if !is_danger_shed {
                 suit_counts[Self::suit_index(c.suit)] =
                     suit_counts[Self::suit_index(c.suit)].saturating_add(1);
@@ -886,15 +887,39 @@ impl UnseenTracker {
             if k > 0 {
                 w *= 0.55f32.powi(k as i32);
             }
-            if card.is_queen_of_spades()
-                && self.received_pass_without_qs[observer.index()][seat.index()]
-            {
-                if self.passed_as_ks_without_qs[observer.index()][seat.index()] {
-                    // Passer shed A♠/K♠ without Q♠: PassPlanner keeps A♠/K♠ as guards when
-                    // keeping Q♠, so passer is very unlikely to hold Q♠.
-                    w *= 0.20;
-                } else {
-                    w *= 0.65;
+        }
+
+        if card.is_queen_of_spades() {
+            let received_without_qs = self.received_pass_recorded[observer.index()][seat.index()]
+                && self.received_pass_without_qs[observer.index()][seat.index()];
+            let is_our_target = self.passed_to_target[observer.index()] == Some(seat);
+            let is_left_or_right_source =
+                self.passed_to_target[observer.index()].is_some_and(|t| t != seat);
+
+            if !(is_our_target && self.passed_to_qs[observer.index()]) {
+                if received_without_qs {
+                    if self.passed_as_ks_without_qs[observer.index()][seat.index()] {
+                        // On Across (observer <-> seat) or isolated single-pass tests, no third
+                        // seat passed to `seat`, so shedding A♠/K♠ without Q♠ strongly implies
+                        // 0.20. On Left/Right, a third opponent simultaneously passed to `seat`,
+                        // so apply a mild 0.75 discount.
+                        w *= if is_left_or_right_source { 0.75 } else { 0.20 };
+                    } else if is_our_target && !self.passed_to_qs[observer.index()] {
+                        // Across without Q♠ passed either way: `seat` could only hold Q♠ by
+                        // choosing to keep it.
+                        w *= 0.45;
+                    } else if !is_left_or_right_source {
+                        // Single-pass receipt without recorded outgoing pass.
+                        w *= 0.65;
+                    } else {
+                        // Left/Right pass source without A♠/K♠ shed: third seat may have passed
+                        // Q♠ to them.
+                        w *= 0.90;
+                    }
+                } else if is_our_target && !self.passed_to_qs[observer.index()] {
+                    // Left/Right pass target when we did NOT pass Q♠ (and nobody else passed to
+                    // them): they could only hold Q♠ by choosing to keep it.
+                    w *= 0.45;
                 }
             }
         }
@@ -1786,6 +1811,14 @@ impl UnseenTracker {
                                             );
                                         }
                                     }
+                                    if dirty_before && prev_win == Rank::Ace.value() {
+                                        scale_slot_card(
+                                            &mut weights,
+                                            slot as usize,
+                                            king_spades,
+                                            0.25,
+                                        );
+                                    }
                                 } else if !dirty_before
                                     && play_idx <= 2
                                     && card_rank < prev_win
@@ -2449,17 +2482,20 @@ impl<'a> WorldSampler<'a> {
         if self.pass_source_slot == Some(slot) {
             for (s_idx, &k) in self.pass_source_suit_counts.iter().enumerate() {
                 if k >= 2 && (full_mask & SUIT_MASKS[s_idx]) == 0 {
-                    e += 0.8 * (k as f32);
+                    e += 0.45 * (k as f32);
                 }
             }
         }
         // 3. Unguarded bare Q♠ penalty: stronger on our pass target when we did NOT pass them Q♠
-        //    (they could only hold Q♠ by choosing to keep it), mild on others who may have received it.
+        //    (they could only hold Q♠ by choosing to keep it), skipped on our pass target when
+        //    we DID force Q♠ onto them, and mild on others who may have received it.
         if (full_mask & QS_MASK) != 0 {
             let eff_guards = (full_mask & SPADE_GUARDS_MASK).count_ones();
             if eff_guards <= 2 {
-                if self.our_pass_target_slot == Some(slot) && !self.our_passed_qs {
-                    e -= if eff_guards <= 1 { 1.1 } else { 0.6 };
+                if self.our_pass_target_slot == Some(slot) {
+                    if !self.our_passed_qs {
+                        e -= if eff_guards <= 1 { 1.1 } else { 0.6 };
+                    }
                 } else {
                     e -= if eff_guards <= 1 { 0.35 } else { 0.15 };
                 }
@@ -3287,13 +3323,13 @@ mod tests {
         let ah = Card::new(Rank::Ace, Suit::Hearts);
         let six_d = Card::new(Rank::Six, Suit::Diamonds);
 
-        // Pass receipt: West passed 2 Diamonds (without Q♠) to North.
+        // Pass receipt: West passed 2 non-honor Diamonds (without Q♠) to North.
         tracker.note_pass_selection(
             PlayerPosition::West,
             PlayerPosition::North,
             [
-                Card::new(Rank::King, Suit::Diamonds),
-                Card::new(Rank::Queen, Suit::Diamonds),
+                Card::new(Rank::Ten, Suit::Diamonds),
+                Card::new(Rank::Eight, Suit::Diamonds),
                 Card::new(Rank::Ten, Suit::Clubs),
             ],
         );
@@ -3841,6 +3877,108 @@ mod tests {
         assert!(
             (w_e_8d - 0.65).abs() < 1e-4,
             "incremental Rule 9 must scale East 8♦ to 0.65, got {w_e_8d}"
+        );
+    }
+
+    #[test]
+    fn r8_incremental_rule8_ks_parity_and_forced_qs_post_pass_energy() {
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::passing::PassingDirection;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::trick::Trick;
+
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        let ks = Card::new(Rank::King, Suit::Spades);
+        let js = Card::new(Rank::Jack, Suit::Spades);
+
+        // Part A: Incremental Rule 8 with dirty_before == true AND prev_win == A♠ ->
+        // K♠ MUST be scaled by 0.25 (matching completed-trick Rule 5/8)!
+        let mut prev = Trick::new(PlayerPosition::North);
+        prev.play(PlayerPosition::North, Card::new(Rank::Two, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::East, Card::new(Rank::Three, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::South, Card::new(Rank::Four, Suit::Clubs))
+            .unwrap();
+        prev.play(PlayerPosition::West, Card::new(Rank::Five, Suit::Clubs))
+            .unwrap();
+
+        let mut cur_as_dirty = Trick::new(PlayerPosition::North);
+        cur_as_dirty
+            .play(PlayerPosition::North, Card::new(Rank::Ace, Suit::Spades))
+            .unwrap();
+        cur_as_dirty
+            .play(PlayerPosition::East, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        cur_as_dirty
+            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Spades))
+            .unwrap();
+
+        let hands = [
+            Hand::with_cards(vec![Card::new(Rank::Six, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Seven, Suit::Clubs)]),
+            Hand::with_cards(vec![Card::new(Rank::Eight, Suit::Clubs)]),
+            Hand::with_cards(vec![qs, ks, js]),
+        ];
+        let round_as = RoundState::from_hands_with_state(
+            hands.clone(),
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur_as_dirty,
+            vec![prev],
+            true,
+        );
+        let mut tr_as = UnseenTracker::new();
+        tr_as.reset_for_round(&round_as);
+        let sampler_as = tr_as.world_sampler(PlayerPosition::West, &round_as);
+        let w_s_qs = sampler_as.precomputed_weight(PlayerPosition::South, qs);
+        let w_s_ks = sampler_as.precomputed_weight(PlayerPosition::South, ks);
+        let w_s_js = sampler_as.precomputed_weight(PlayerPosition::South, js);
+        assert!(
+            (w_s_qs - 0.08).abs() < 1e-4,
+            "dirty_before A♠ Rule 8 must slash South Q♠ to 0.08, got {w_s_qs}"
+        );
+        assert!(
+            (w_s_ks - 0.25).abs() < 1e-4,
+            "dirty_before A♠ Rule 8 must slash South K♠ to 0.25 (Rule 5/8 parity), got {w_s_ks}"
+        );
+        assert!(
+            (w_s_js - 0.25).abs() < 1e-4,
+            "dirty_before A♠ Rule 8 must slash South J♠ to 0.25, got {w_s_js}"
+        );
+
+        // Part B: post_pass_energy skips bare-Q♠ penalty on our_pass_target when our_passed_qs == true!
+        let deck = hearts_core::model::deck::Deck::standard();
+        let round_p = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Left);
+        let mut tr_forced = UnseenTracker::new();
+        tr_forced.reset_for_round(&round_p);
+        // South passes Left -> West WITH Q♠!
+        tr_forced.note_pass_selection(
+            PlayerPosition::South,
+            PlayerPosition::West,
+            [
+                qs,
+                Card::new(Rank::Two, Suit::Hearts),
+                Card::new(Rank::Three, Suit::Hearts),
+            ],
+        );
+        let sampler_forced = tr_forced.world_sampler(PlayerPosition::South, &round_p);
+        let west_slot = sampler_forced.our_pass_target_slot.unwrap();
+        let north_slot = (west_slot + 1) % 3;
+        // Build a mask with bare Q♠ (0 spade guards) + 1 Club + 1 Diamond (no minor voids).
+        let bare_qs_mask = super::QS_MASK
+            | (1u64 << super::card_bit_index(Card::new(Rank::Two, Suit::Clubs)))
+            | (1u64 << super::card_bit_index(Card::new(Rank::Two, Suit::Diamonds)));
+        let e_west = sampler_forced.post_pass_energy(west_slot, bare_qs_mask);
+        let e_north = sampler_forced.post_pass_energy(north_slot, bare_qs_mask);
+        assert!(
+            e_west.abs() < 1e-6,
+            "forced Q♠ pass target must have 0 bare-Q♠ energy penalty, got {e_west}"
+        );
+        assert!(
+            (e_north - (-0.35)).abs() < 1e-5,
+            "non-target opponent should still carry mild -0.35 bare-Q♠ penalty, got {e_north}"
         );
     }
 }

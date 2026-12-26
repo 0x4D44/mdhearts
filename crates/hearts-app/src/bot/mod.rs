@@ -232,9 +232,6 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> MoonHandEval {
     let mut has_heart_control = false;
     let mut heart_count = 0usize;
 
-    let is_opening =
-        ctx.round.trick_history().is_empty() && ctx.round.current_trick().plays().is_empty();
-
     for suit in Suit::ALL {
         let mut suit_cards: Vec<Rank> = hand
             .iter()
@@ -336,10 +333,11 @@ pub(super) fn evaluate_moon_hand(ctx: &BotContext<'_>) -> MoonHandEval {
         }
 
         if suit == Suit::Hearts && top_solid >= 1 {
-            // At opening / passing phase, require >= 3 hearts or >= 2 solid top hearts (e.g. A-K♥)
-            // so a bare singleton A♥ never triggers bogus moon control; mid-round keep single live
-            // boss heart valid when few hearts remain.
-            has_heart_control = if is_opening {
+            // While >= 6 opponent hearts remain unseen (passing, Trick 1 after 2♣, and early
+            // tricks), require >= 3 hearts or >= 2 solid top hearts (e.g. A-K♥) so a bare
+            // singleton A♥ never triggers bogus moon control; once few opponent hearts remain,
+            // a single live boss heart suffices.
+            has_heart_control = if unseen_opp_in_suit >= 6 {
                 heart_count >= 3 || (heart_count >= 2 && top_solid >= 2)
             } else {
                 true
