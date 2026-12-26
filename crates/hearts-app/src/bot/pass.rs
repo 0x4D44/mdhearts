@@ -1,3 +1,4 @@
+use super::nn_eval::{PassEval, card_to_bit, pass_net, relative_scores};
 use super::{
     BotContext, BotDifficulty, BotStyle, ScoreSnapshot, card_sort_key, determine_style,
     snapshot_scores,
@@ -52,6 +53,74 @@ impl PassPlanner {
             .map(|plan| plan.candidates)
             .unwrap_or_default()
     }
+}
+
+/// Default blend weight for `PassNet` utility inside `PassPlanner` (`0.0` disables `PassNet`).
+const DEFAULT_NN_PASS_WEIGHT: f32 = 0.35;
+
+/// Conversion from `PassNet` expected-penalty-point utility to `PassPlanner` score units
+/// (~2,000 planner units per expected penalty point, matching bare Q♠ = -26,000 / 13 pts).
+const NN_PTS_TO_PLANNER_SCALE: f32 = 2_000.0;
+
+/// Maximum `PassPlanner` score gap below `best_score` for injecting a `PassNet` top-3 candidate
+/// into Pass PIMC (`1.8x` wider than `DIVERSE_WINDOW = 5_000`, so genuine strategic passes
+/// outside `DIVERSE_WINDOW` are injected while extreme tactical guardrails — kingmaker busts
+/// at `-28_000` or hopeless 6w/7l moon passes at `-30_000` — are never bypassed).
+const NN_INJECT_MAX_GAP: i32 = 9_000;
+
+/// Attenuation factor for `NormalHeuristic` score blending relative to `MDH_NN_PASS_WEIGHT`.
+/// `Normal` decides directly from the blended heuristic score (without Pass PIMC verification),
+/// so attenuating to `0.35x` (~`0.1225` at default `0.35`) captures `PassNet`'s positional
+/// upgrade while preserving crisp tactical heuristics.
+const NORMAL_NN_BLEND_SCALE: f32 = 0.35;
+/// Read `MDH_NN_PASS_WEIGHT` (`f32 >= 0.0`, `0.0` disables `PassNet` completely).
+pub(crate) fn nn_pass_weight() -> f32 {
+    match std::env::var("MDH_NN_PASS_WEIGHT") {
+        Ok(raw) => match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            _ => DEFAULT_NN_PASS_WEIGHT,
+        },
+        Err(_) => DEFAULT_NN_PASS_WEIGHT,
+    }
+}
+
+/// Convert `PassNet` outputs into a match-aware utility in expected penalty points saved
+/// (higher is better).
+///
+/// `PassEval.expected_pen_self` and `expected_pen_target` are trained on post-moon-scoring
+/// effective penalties with Huber loss (`delta = 3.9` pts), which clips rare ±26 moon spikes.
+/// Explicit `p_moon_self` (attenuated to avoid double-counting `expected_pen_self` and its 2x
+/// positive BCE training weight) and `p_moon_target` (gifting a moon costs +26 to us) restore
+/// crisp tail sensitivity (`moon_auc = 0.9141`).
+#[inline]
+fn nn_pass_utility_pts(ev: PassEval, eval: &PassEvalContext) -> f32 {
+    let mut utility = -ev.expected_pen_self;
+
+    const MOON_SELF_PTS: f32 = 3.5;
+    const MOON_TARGET_PTS: f32 = 12.0;
+    utility += MOON_SELF_PTS * ev.p_moon_self;
+    utility -= MOON_TARGET_PTS * ev.p_moon_target;
+
+    // Match-round target penalty shaping (skip on Round 1 / tied scores where opponents are symmetric).
+    if eval.snapshot.max_score > eval.snapshot.min_score {
+        if eval.passing_to_kingmaker_target {
+            // Never push a near-100 kingmaker target over 100 when we trail a third seat.
+            utility -= 1.25 * ev.expected_pen_target;
+        } else if eval.passing_to_bust_target {
+            // Leading and target is near 100: reward hurting target to end the match.
+            utility += 0.45 * ev.expected_pen_target;
+        } else if eval.passing_to_leader {
+            // Target is the match leader (lowest score): reward hurting them, scaled by gap.
+            let gap = eval
+                .my_score
+                .saturating_sub(eval.snapshot.min_score)
+                .min(40) as f32;
+            let leader_w = 0.20 + (gap / 40.0) * 0.20;
+            utility += leader_w * ev.expected_pen_target;
+        }
+    }
+
+    utility
 }
 
 struct PassPlanEval {
@@ -148,6 +217,35 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
     ) && ctx.passing_direction.requires_selection()
         && n == 13;
 
+    let nn_weight = nn_pass_weight();
+    let use_nn_pass = nn_weight > 0.0
+        && n == 13
+        && ctx.passing_direction.requires_selection()
+        && !matches!(ctx.difficulty, BotDifficulty::EasyLegacy);
+    let effective_nn_blend_weight = if use_pimc_pass {
+        nn_weight
+    } else {
+        nn_weight * NORMAL_NN_BLEND_SCALE
+    };
+
+    let (pnet, hand_mask, rel_scores, card_bits) = if use_nn_pass {
+        let mut bits = [0u8; 13];
+        let mut mask = 0u64;
+        for (idx, &c) in cards.iter().enumerate() {
+            let b = card_to_bit(c);
+            bits[idx] = b;
+            mask |= 1u64 << b;
+        }
+        (
+            Some(pass_net()),
+            mask,
+            relative_scores(ctx.scores, ctx.seat),
+            bits,
+        )
+    } else {
+        (None, 0u64, [0u32; 4], [0u8; 13])
+    };
+
     let moon_eval = if use_pimc_pass {
         Some(super::evaluate_moon_hand(ctx))
     } else {
@@ -161,7 +259,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
                     || (my_score > snapshot.min_score + 20 && e.winners >= 6 && e.losers <= 7))
         });
     let inject_safe_alts = use_pimc_pass && style == BotStyle::AggressiveMoon;
-    let allow_extras_to_force_pimc = inject_safe_alts
+    let mut allow_extras_to_force_pimc = inject_safe_alts
         || moon_eval.is_some_and(|e| e.has_heart_control && e.winners >= 7 && e.losers <= 6);
     let safe_eval_ctx = PassEvalContext {
         style: BotStyle::Cautious,
@@ -180,14 +278,34 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
         } else {
             Vec::new()
         };
+    let mut nn_scored: Vec<(f32, [Card; 3], [Card; 3], i32)> = if use_pimc_pass && use_nn_pass {
+        Vec::with_capacity(286)
+    } else {
+        Vec::new()
+    };
 
     for i in 0..n - 2 {
         for j in i + 1..n - 1 {
             for k in j + 1..n {
                 let triple = [cards[i], cards[j], cards[k]];
-                let score = score_pass_triple(&cards, [i, j, k], &triple, &eval_ctx);
+                let base_score = score_pass_triple(&cards, [i, j, k], &triple, &eval_ctx);
+                let mut score = base_score;
                 let mut ordered = triple;
                 ordered.sort_by_key(|card| card_sort_key(*card));
+
+                if let Some(net) = pnet {
+                    let pass_mask =
+                        (1u64 << card_bits[i]) | (1u64 << card_bits[j]) | (1u64 << card_bits[k]);
+                    let rem_mask = hand_mask ^ pass_mask;
+                    let ev = net.eval(rem_mask, pass_mask, ctx.passing_direction, rel_scores);
+                    let nn_u = nn_pass_utility_pts(ev, &eval_ctx);
+                    let nn_blend =
+                        (nn_u * NN_PTS_TO_PLANNER_SCALE * effective_nn_blend_weight).round() as i32;
+                    score = base_score.saturating_add(nn_blend);
+                    if use_pimc_pass {
+                        nn_scored.push((nn_u, triple, ordered, score));
+                    }
+                }
 
                 if use_pimc_pass {
                     all_scored.push((score, triple, ordered));
@@ -217,7 +335,7 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
         }
     }
 
-    let (best_score, best_picks, _) = best?;
+    let (best_score, best_picks, best_ordered) = best?;
     let candidates = if use_pimc_pass {
         all_scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -238,6 +356,45 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
                     .max(best_score.saturating_sub(3_200 + (rank_idx as i32) * 800))
                     .min(best_score);
                 extra_candidates.push((calibrated, triple, ordered));
+            }
+        }
+        if !nn_scored.is_empty() {
+            nn_scored.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| compare_sorted_triples(&a.2, &b.2))
+            });
+            let eligible_nn: Vec<(f32, [Card; 3], [Card; 3], i32)> = nn_scored
+                .iter()
+                .take(3)
+                .copied()
+                .filter(|&(_, _, _, primary_score)| {
+                    best_score.saturating_sub(primary_score) <= NN_INJECT_MAX_GAP
+                })
+                .collect();
+            if let Some(&(best_nn_u, _, top_nn_ordered, _)) = eligible_nn.first() {
+                // If PassNet's top eligible pick disagrees with PassPlanner's top pick by a
+                // meaningful margin (>= 0.35 pts), let Pass PIMC arbitrate even when heuristic
+                // scores look like a runaway winner.
+                if top_nn_ordered != best_ordered {
+                    let planner_best_nn_u = nn_scored
+                        .iter()
+                        .find(|item| item.2 == best_ordered)
+                        .map(|item| item.0)
+                        .unwrap_or(best_nn_u);
+                    if best_nn_u - planner_best_nn_u >= 0.35 {
+                        allow_extras_to_force_pimc = true;
+                    }
+                }
+                for (nn_u, triple, ordered, primary_score) in eligible_nn {
+                    let nn_delta_pts = (best_nn_u - nn_u).max(0.0);
+                    let nn_delta_planner = (nn_delta_pts * NN_PTS_TO_PLANNER_SCALE).round() as i32;
+                    // Convert PassNet utility delta into PassPlanner-scale prior score without
+                    // exceeding `best_score` (preserving `best_planner_score` in Pass PIMC).
+                    let calibrated = primary_score
+                        .max(best_score.saturating_sub(2_400i32.saturating_add(nn_delta_planner)))
+                        .min(best_score);
+                    extra_candidates.push((calibrated, triple, ordered));
+                }
             }
         }
         select_pimc_pass_candidates(
@@ -765,7 +922,7 @@ fn score_pass_triple(
         let passed_kh = triple.contains(&Card::new(Rank::King, Suit::Hearts));
 
         if passed_high_hearts == 3 && passed_ah && passed_kh {
-            score -= 3_200;
+            score -= 4_000;
         } else if passed_high_hearts == 3 && (passed_ah || passed_kh) {
             score -= 2_200;
         } else if (passed_ah && passed_kh && (passed_aces >= 2 || passed_qs))
