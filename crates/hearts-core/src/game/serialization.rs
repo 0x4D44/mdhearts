@@ -275,7 +275,8 @@ impl MatchSnapshot {
                     }
                     delta[i] = post[i] - start[i];
                 }
-                let is_normal_hand = delta.iter().map(|&d| u64::from(d)).sum::<u64>() == 26;
+                let is_normal_hand =
+                    delta.iter().map(|&d| u64::from(d)).sum::<u64>() == 26 && !delta.contains(&26);
                 let is_moon_hand =
                     delta.iter().filter(|&&d| d == 26).count() == 3 && delta.contains(&0);
                 if !is_normal_hand && !is_moon_hand {
@@ -1623,13 +1624,43 @@ mod tests {
         );
 
         // 7. Invalid +280 round delta must be rejected.
-        let mut plus_280 = base_legacy;
+        let mut plus_280 = base_legacy.clone();
         plus_280.round_start_scores = Some([20, 40, 60, 70]);
         plus_280.scores = [100, 120, 120, 130]; // delta = [80, 80, 60, 60], sum = 280
         plus_280.match_winner = Some(PlayerPosition::North);
         assert!(
             plus_280.try_restore_full().is_err(),
             "+280 round delta must be rejected for round: None"
+        );
+
+        // 8. Impossible single-seat +26 delta [0, 26, 0, 0] must be rejected (in Hearts, taking
+        //    all 26 points shoots the moon and produces [26, 0, 26, 26]).
+        let mut single_seat_26 = base_legacy.clone();
+        single_seat_26.round_start_scores = Some([10, 74, 50, 50]);
+        single_seat_26.scores = [10, 100, 50, 50]; // delta = [0, 26, 0, 0]
+        single_seat_26.match_winner = Some(PlayerPosition::North);
+        assert!(
+            single_seat_26.try_restore_full().is_err(),
+            "single-seat +26 delta [0, 26, 0, 0] must be rejected for round: None"
+        );
+
+        // 9. Valid split [0, 25, 1, 0] and moon [26, 0, 26, 26] must still be accepted.
+        let mut split_25_1 = base_legacy.clone();
+        split_25_1.round_start_scores = Some([10, 75, 49, 50]);
+        split_25_1.scores = [10, 100, 50, 50]; // delta = [0, 25, 1, 0]
+        split_25_1.match_winner = Some(PlayerPosition::North);
+        assert!(
+            split_25_1.try_restore_full().is_ok(),
+            "valid [0, 25, 1, 0] round delta must be accepted"
+        );
+
+        let mut moon_east = base_legacy;
+        moon_east.round_start_scores = Some([74, 40, 50, 50]);
+        moon_east.scores = [100, 40, 76, 76]; // delta = [26, 0, 26, 26]
+        moon_east.match_winner = Some(PlayerPosition::East);
+        assert!(
+            moon_east.try_restore_full().is_ok(),
+            "valid moon [26, 0, 26, 26] round delta must be accepted"
         );
     }
 

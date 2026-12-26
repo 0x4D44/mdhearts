@@ -11,11 +11,38 @@ use hearts_core::model::round::{RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
 use hearts_core::model::trick::Trick;
+use std::ffi::OsString;
 use std::sync::{Mutex, OnceLock};
 
 fn env_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 }
 
 #[test]
@@ -88,10 +115,7 @@ fn r7_met_step5_resolution_realistic_overtime_and_offgrid_monotonicity() {
 #[test]
 fn r7_pass_pimc_safe_pass_beats_broken_moon_pass_even_when_trailing() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let prev_det = std::env::var_os("MDH_HARD_DETERMINISTIC");
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
 
     // Construct a trap hand while trailing (`[55, 30, 35, 40]`) with Q♠ (1 guard 4♠) + A♥, K♥,
     // Q♥, 2♥, 3♥ and low minors (0 side-suit aces/kings -> impossible to shoot!).
@@ -165,16 +189,6 @@ fn r7_pass_pimc_safe_pass_beats_broken_moon_pass_even_when_trailing() {
     let cands = [(broken_moon_pass, 0), (safe_pass, 0)];
     let picked = choose_pass_pimc_scored(&ctx, &cands, None).expect("pass pimc");
 
-    if let Some(prev) = prev_det {
-        unsafe {
-            std::env::set_var("MDH_HARD_DETERMINISTIC", prev);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        }
-    }
-
     assert_eq!(
         picked, safe_pass,
         "Pass PIMC must roll out safe_pass as Safe (not forced into we_shooting suicide!) and prefer it over broken_moon_pass"
@@ -184,12 +198,8 @@ fn r7_pass_pimc_safe_pass_beats_broken_moon_pass_even_when_trailing() {
 #[test]
 fn r7_moon_defense_7card_prior_guard_and_stats_effective_cap_ms() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let prev_det = std::env::var_os("MDH_HARD_DETERMINISTIC");
-    let prev_cap = std::env::var_os("MDH_SEARCH_TIME_MS");
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_SEARCH_TIME_MS", "200");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _cap = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "200");
 
     // 7-card midgame position where East is an active moon threat (sole taker at 14 pts from
     // Q♠ + 1♥) and currently winning a Club trick with A♣. North is void in Clubs and holds
@@ -287,25 +297,6 @@ fn r7_moon_defense_7card_prior_guard_and_stats_effective_cap_ms() {
     let legal = round.legal_cards(PlayerPosition::North);
     let picked = PlayPlannerHard::choose(&legal, &ctx).expect("choose succeeds");
     let st = last_stats().expect("stats recorded");
-
-    if let Some(prev) = prev_det {
-        unsafe {
-            std::env::set_var("MDH_HARD_DETERMINISTIC", prev);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        }
-    }
-    if let Some(prev) = prev_cap {
-        unsafe {
-            std::env::set_var("MDH_SEARCH_TIME_MS", prev);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("MDH_SEARCH_TIME_MS");
-        }
-    }
 
     assert_ne!(
         picked.suit,

@@ -43,6 +43,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo clippy --target wasm32-unknown-unknown -p hearts-wasm -- -D warnings
           cargo build --target wasm32-unknown-unknown --release -p hearts-wasm
+          node --check web/app.js && node --check web/worker.js
       - name: Test
         run: cargo test --all --verbose
 

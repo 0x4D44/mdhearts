@@ -101,6 +101,21 @@ const ui = {
 
 const $ = (id) => document.getElementById(id);
 
+function applyState(nextState) {
+  const prevHuman = ui.state ? ui.state.human_seat : undefined;
+  const nextHuman = nextState ? nextState.human_seat : undefined;
+  if (prevHuman !== nextHuman) {
+    if (nextHuman === null) {
+      ui.revealAutoFromWatch = !ui.revealHands;
+      ui.revealHands = true;
+    } else if (prevHuman === null && ui.revealAutoFromWatch) {
+      ui.revealHands = false;
+      ui.revealAutoFromWatch = false;
+    }
+  }
+  ui.state = nextState;
+}
+
 function setBanner(text, thinking = false) {
   const el = $("status-banner");
   el.textContent = text;
@@ -703,7 +718,7 @@ async function onSubmitPass() {
   try {
     const nextState = await rpc("submit_pass", { cards: Array.from(ui.selectedPass) });
     if (epoch !== ui.stateEpoch) return;
-    ui.state = nextState;
+    applyState(nextState);
     ui.selectedPass.clear();
   } catch (e) {
     if (epoch === ui.stateEpoch) {
@@ -731,7 +746,7 @@ async function onAutoPass(fromPump = false) {
   try {
     const nextState = await rpc("auto_pass_all");
     if (epoch !== ui.stateEpoch) return false;
-    ui.state = nextState;
+    applyState(nextState);
     ui.selectedPass.clear();
   } catch (e) {
     if (epoch === ui.stateEpoch) {
@@ -757,7 +772,7 @@ async function onHumanPlay(code) {
   try {
     const res = await rpc("play_card", { card: code });
     if (epoch !== ui.stateEpoch) return;
-    ui.state = res.state;
+    applyState(res.state);
     if (res.trick_completed && res.state.last_trick) {
       await showCompletedTrick(res.state.last_trick, epoch);
       if (epoch !== ui.stateEpoch) return;
@@ -800,7 +815,7 @@ async function stepSingleBot() {
   try {
     const res = await rpc("step_bot");
     if (epoch !== ui.stateEpoch) return false;
-    ui.state = res.state;
+    applyState(res.state);
     if (res.explain) ui.lastExplain = res.explain;
     if (res.trick_completed && res.state.last_trick) {
       await showCompletedTrick(res.state.last_trick, epoch);
@@ -882,7 +897,7 @@ async function onFinishRound() {
   try {
     const nextState = await rpc("finish_round");
     if (epoch !== ui.stateEpoch) return;
-    ui.state = nextState;
+    applyState(nextState);
   } catch (e) {
     if (epoch === ui.stateEpoch) {
       ui.busy = false;
@@ -913,7 +928,7 @@ async function startNewMatch(seed) {
   try {
     const nextState = await rpc("new_match", { seed, difficulty: diff });
     if (epoch !== ui.stateEpoch) return;
-    ui.state = nextState;
+    applyState(nextState);
   } catch (e) {
     if (epoch === ui.stateEpoch) {
       ui.busy = false;
@@ -995,7 +1010,7 @@ function wireEvents() {
     try {
       const nextState = await rpc("set_difficulty", { difficulty: e.target.value });
       if (epoch !== ui.stateEpoch) return;
-      ui.state = nextState;
+      applyState(nextState);
       render();
     } catch (err) {
       if (epoch === ui.stateEpoch) setBanner(`Difficulty update error: ${err.message}`);
@@ -1077,7 +1092,7 @@ function wireEvents() {
     try {
       const nextState = await rpc("restart_round");
       if (epoch !== ui.stateEpoch) return;
-      ui.state = nextState;
+      applyState(nextState);
     } catch (e) {
       if (epoch === ui.stateEpoch) {
         ui.busy = false;
@@ -1106,14 +1121,7 @@ function wireEvents() {
     try {
       const nextState = await rpc("set_human_seat", { seat });
       if (epoch !== ui.stateEpoch) return;
-      if (seat === null) {
-        ui.revealAutoFromWatch = !ui.revealHands;
-        ui.revealHands = true;
-      } else if (ui.revealAutoFromWatch) {
-        ui.revealHands = false;
-        ui.revealAutoFromWatch = false;
-      }
-      ui.state = nextState;
+      applyState(nextState);
     } catch (err) {
       if (epoch === ui.stateEpoch) {
         ui.busy = false;
@@ -1138,7 +1146,7 @@ function wireEvents() {
     try {
       const nextState = await rpc("set_think_limit_ms", { ms });
       if (epoch !== ui.stateEpoch) return;
-      ui.state = nextState;
+      applyState(nextState);
       render();
     } catch (err) {
       if (epoch === ui.stateEpoch) setBanner(`Think limit error: ${err.message}`);
@@ -1159,7 +1167,7 @@ function wireEvents() {
           difficulty: e.target.value,
         });
         if (epoch !== ui.stateEpoch) return;
-        ui.state = nextState;
+        applyState(nextState);
         render();
       } catch (err) {
         if (epoch === ui.stateEpoch) setBanner(`Seat difficulty error: ${err.message}`);
@@ -1202,7 +1210,7 @@ function wireEvents() {
     try {
       const nextState = await rpc("import_snapshot", { json: raw });
       if (epoch !== ui.stateEpoch) return;
-      ui.state = nextState;
+      applyState(nextState);
       ui.selectedPass.clear();
       ui.hintCards.clear();
       ui.lastExplain = null;
@@ -1213,7 +1221,7 @@ function wireEvents() {
       if (epoch === ui.stateEpoch) {
         try {
           const synced = await rpc("state");
-          if (epoch === ui.stateEpoch) ui.state = synced;
+          if (epoch === ui.stateEpoch) applyState(synced);
         } catch {
           // Keep existing ui.state if resync fails
         }
@@ -1261,7 +1269,7 @@ async function boot() {
       await weightsPromise;
       return;
     }
-    ui.state = initState;
+    applyState(initState);
     if (diffSelect && initState.seat_difficulties?.north) {
       diffSelect.value = initState.seat_difficulties.north;
     }

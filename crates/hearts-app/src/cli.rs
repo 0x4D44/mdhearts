@@ -1463,6 +1463,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     ));
                 }
             }
+            let wrote_to_file = out_path.is_some();
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
                 std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
@@ -1476,11 +1477,16 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
-                println!(
+                let telemetry_line = format!(
                     "Telemetry written to {} (records: {})",
                     path.display(),
                     summary.record_count
                 );
+                if wrote_to_file {
+                    println!("{telemetry_line}");
+                } else {
+                    eprintln!("{telemetry_line}");
+                }
             }
             Ok(CliOutcome::Handled)
         }
@@ -1580,6 +1586,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     rows.push(format!("{}, {:?}, {}, {}", seed, seat, mix, res.penalty));
                 }
             }
+            let wrote_to_file = out_path.is_some();
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
                 std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
@@ -1593,11 +1600,16 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
-                println!(
+                let telemetry_line = format!(
                     "Telemetry written to {} (records: {})",
                     path.display(),
                     summary.record_count
                 );
+                if wrote_to_file {
+                    println!("{telemetry_line}");
+                } else {
+                    eprintln!("{telemetry_line}");
+                }
             }
             Ok(CliOutcome::Handled)
         }
@@ -1706,6 +1718,7 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                     }
                 }
             }
+            let wrote_to_file = out_path.is_some();
             if let Some(path) = out_path {
                 ensure_parent_dir(&path)?;
                 std::fs::write(&path, format!("{}\n", rows.join("\n"))).map_err(CliError::Io)?;
@@ -1719,11 +1732,16 @@ pub fn run_cli_with_args(mut args: impl Iterator<Item = String>) -> Result<CliOu
                 ensure_parent_dir(&path)?;
                 let (path, summary) =
                     crate::telemetry::hard::export(Some(path)).map_err(CliError::Io)?;
-                println!(
+                let telemetry_line = format!(
                     "Telemetry written to {} (records: {})",
                     path.display(),
                     summary.record_count
                 );
+                if wrote_to_file {
+                    println!("{telemetry_line}");
+                } else {
+                    eprintln!("{telemetry_line}");
+                }
             }
             Ok(CliOutcome::Handled)
         }
@@ -2210,7 +2228,7 @@ const CLI_MUTATED_ENV_VARS: &[&str] = &[
     "MDH_HARD_VERBOSE_CONT",
 ];
 
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 thread_local! {
     static ENV_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

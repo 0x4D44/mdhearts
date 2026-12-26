@@ -1411,19 +1411,10 @@ impl AppState {
         if let Some(thinking) = self.thinking.as_ref() {
             let seat = seat_name(thinking.seat);
             let elapsed = thinking.started_at.elapsed().as_secs();
-            let max_secs = thinking
+            let max_duration = thinking
                 .deadline
-                .map(|deadline| {
-                    deadline
-                        .saturating_duration_since(thinking.started_at)
-                        .as_secs()
-                })
-                .unwrap_or(0);
-            let mut text = if max_secs > 0 {
-                format!("{seat} is thinking... {elapsed}s so far. Maximum {max_secs}s.")
-            } else {
-                format!("{seat} is thinking... {elapsed}s so far.")
-            };
+                .map(|deadline| deadline.saturating_duration_since(thinking.started_at));
+            let mut text = format_thinking_hint(seat, elapsed, max_duration);
             if let Some(banner) = self.timeout_banner.as_ref()
                 && banner.is_active()
             {
@@ -2847,6 +2838,36 @@ fn update_difficulty_menu(hwnd: HWND, difficulty: crate::bot::BotDifficulty) {
     }
 }
 
+fn format_thinking_hint(seat: &str, elapsed_secs: u64, max_duration: Option<Duration>) -> String {
+    match max_duration {
+        Some(limit) if !limit.is_zero() && limit < Duration::from_secs(1) => {
+            format!(
+                "{seat} is thinking... {elapsed_secs}s so far. Maximum {}ms.",
+                limit.as_millis()
+            )
+        }
+        Some(limit) if !limit.is_zero() => {
+            format!(
+                "{seat} is thinking... {elapsed_secs}s so far. Maximum {}s.",
+                limit.as_secs()
+            )
+        }
+        _ => format!("{seat} is thinking... {elapsed_secs}s so far."),
+    }
+}
+
+fn think_limit_menu_item(max_duration: Duration) -> u32 {
+    if max_duration.is_zero() {
+        ID_OPTIONS_THINK_LIMIT_NONE
+    } else if max_duration <= Duration::from_secs(5) {
+        ID_OPTIONS_THINK_LIMIT_5
+    } else if max_duration.as_secs() == 15 {
+        ID_OPTIONS_THINK_LIMIT_15
+    } else {
+        ID_OPTIONS_THINK_LIMIT_10
+    }
+}
+
 fn update_think_limit_menu(hwnd: HWND, config: ThinkConfig) {
     unsafe {
         let top = GetMenu(hwnd);
@@ -2856,17 +2877,7 @@ fn update_think_limit_menu(hwnd: HWND, config: ThinkConfig) {
             if !game.0.is_null() {
                 let think_menu = GetSubMenu(game, 3);
                 if !think_menu.0.is_null() {
-                    let secs = if config.max_duration.is_zero() {
-                        0
-                    } else {
-                        config.max_duration.as_secs()
-                    };
-                    let selected = match secs {
-                        5 => ID_OPTIONS_THINK_LIMIT_5,
-                        15 => ID_OPTIONS_THINK_LIMIT_15,
-                        0 => ID_OPTIONS_THINK_LIMIT_NONE,
-                        _ => ID_OPTIONS_THINK_LIMIT_10,
-                    };
+                    let selected = think_limit_menu_item(config.max_duration);
                     let _ = CheckMenuRadioItem(
                         think_menu,
                         ID_OPTIONS_THINK_LIMIT_5,
@@ -6302,5 +6313,54 @@ mod worker_tests {
         let last = records.last().expect("post decision record");
         assert_eq!(last.timed_out, Some(false));
         assert_eq!(last.fallback, None);
+    }
+
+    #[test]
+    fn subsecond_think_limit_menu_and_hint_formatting() {
+        assert_eq!(
+            think_limit_menu_item(Duration::ZERO),
+            ID_OPTIONS_THINK_LIMIT_NONE
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_millis(1)),
+            ID_OPTIONS_THINK_LIMIT_5
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_millis(250)),
+            ID_OPTIONS_THINK_LIMIT_5
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_millis(999)),
+            ID_OPTIONS_THINK_LIMIT_5
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_secs(5)),
+            ID_OPTIONS_THINK_LIMIT_5
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_secs(10)),
+            ID_OPTIONS_THINK_LIMIT_10
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_secs(15)),
+            ID_OPTIONS_THINK_LIMIT_15
+        );
+
+        assert_eq!(
+            format_thinking_hint("North", 0, Some(Duration::from_millis(250))),
+            "North is thinking... 0s so far. Maximum 250ms."
+        );
+        assert_eq!(
+            format_thinking_hint("North", 2, Some(Duration::from_secs(5))),
+            "North is thinking... 2s so far. Maximum 5s."
+        );
+        assert_eq!(
+            format_thinking_hint("North", 3, None),
+            "North is thinking... 3s so far."
+        );
+        assert_eq!(
+            format_thinking_hint("North", 3, Some(Duration::ZERO)),
+            "North is thinking... 3s so far."
+        );
     }
 }

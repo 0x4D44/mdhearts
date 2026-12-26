@@ -53,6 +53,8 @@ pub struct EndgameExport {
     pub voids: Option<BTreeMap<String, [bool; 4]>>,
     #[serde(default)]
     pub pass_submissions: Option<[Option<[String; 3]>; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_passes: Option<[[String; 3]; 4]>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -174,6 +176,10 @@ impl EndgameExport {
             RoundPhase::Playing => None,
         };
 
+        let resolved_passes = round
+            .resolved_passes()
+            .map(|passes| array::from_fn(|seat_idx| passes[seat_idx].map(|c| c.to_string())));
+
         Self {
             version: 2,
             seed,
@@ -196,6 +202,7 @@ impl EndgameExport {
             moon_states: Some(moon_states),
             voids: Some(voids),
             pass_submissions,
+            resolved_passes,
         }
     }
 
@@ -300,14 +307,69 @@ impl EndgameExport {
             ));
         }
 
-        let phase = match self
+        let (phase, parsed_resolved_passes) = match self
             .phase
             .as_deref()
             .map(|p| p.trim().to_ascii_lowercase())
             .as_deref()
         {
-            None | Some("playing") => RoundPhase::Playing,
+            None | Some("playing") => {
+                let parsed_resolved_passes = if let Some(raw_passes) = &self.resolved_passes {
+                    if !passing_direction.requires_selection() {
+                        return Err(EndgameLoadError::InvalidPassingState(
+                            "resolved_passes cannot be set when passing_direction is Hold",
+                        ));
+                    }
+                    let mut seen_passed = HashSet::new();
+                    let mut parsed = [[Card::new(Rank::Two, Suit::Clubs); 3]; 4];
+                    for (seat_idx, [c0, c1, c2]) in raw_passes.iter().enumerate() {
+                        let cards = [parse_card(c0)?, parse_card(c1)?, parse_card(c2)?];
+                        for card in cards {
+                            if !seen_passed.insert(card) {
+                                return Err(EndgameLoadError::DuplicateCard(card.to_string()));
+                            }
+                        }
+                        parsed[seat_idx] = cards;
+                    }
+                    let mut post_pass_hands: [HashSet<Card>; 4] =
+                        array::from_fn(|idx| hands_array[idx].iter().copied().collect());
+                    for trick in &completed_tricks {
+                        for play in trick.plays() {
+                            post_pass_hands[play.position.index()].insert(play.card);
+                        }
+                    }
+                    for play in current_trick.plays() {
+                        post_pass_hands[play.position.index()].insert(play.card);
+                    }
+                    for seat in PlayerPosition::LOOP {
+                        if post_pass_hands[seat.index()].len() != 13 {
+                            return Err(EndgameLoadError::InvalidPassingState(
+                                "resolved_passes requires complete 13-card post-pass hands for all seats",
+                            ));
+                        }
+                    }
+                    for seat in PlayerPosition::LOOP {
+                        let target = passing_direction.target(seat);
+                        for card in parsed[seat.index()] {
+                            if !post_pass_hands[target.index()].contains(&card) {
+                                return Err(EndgameLoadError::InvalidPassingState(
+                                    "resolved_passes card is not in recipient's post-pass hand",
+                                ));
+                            }
+                        }
+                    }
+                    Some(parsed)
+                } else {
+                    None
+                };
+                (RoundPhase::Playing, parsed_resolved_passes)
+            }
             Some("passing") => {
+                if self.resolved_passes.is_some() {
+                    return Err(EndgameLoadError::InvalidPassingState(
+                        "passing phase cannot have resolved_passes",
+                    ));
+                }
                 if !passing_direction.requires_selection() {
                     return Err(EndgameLoadError::UnknownPassingDirection(
                         passing_direction.as_str().to_string(),
@@ -344,17 +406,23 @@ impl EndgameExport {
                             ));
                         }
                     }
-                    RoundPhase::Passing(PassingState::with_submissions(
-                        passing_direction,
-                        parsed_subs,
-                    ))
+                    (
+                        RoundPhase::Passing(PassingState::with_submissions(
+                            passing_direction,
+                            parsed_subs,
+                        )),
+                        None,
+                    )
                 } else {
                     if hands_array.iter().any(|h| h.len() != 13) {
                         return Err(EndgameLoadError::InvalidPassingState(
                             "mid-passing export missing pass_submissions",
                         ));
                     }
-                    RoundPhase::Passing(PassingState::new(passing_direction))
+                    (
+                        RoundPhase::Passing(PassingState::new(passing_direction)),
+                        None,
+                    )
                 }
             }
             Some(_) => {
@@ -364,7 +432,7 @@ impl EndgameExport {
             }
         };
 
-        let round = RoundState::from_hands_with_state(
+        let mut round = RoundState::from_hands_with_state(
             hands_array,
             starting_player,
             passing_direction,
@@ -373,6 +441,7 @@ impl EndgameExport {
             completed_tricks,
             self.hearts_broken,
         );
+        round.set_resolved_passes(parsed_resolved_passes);
 
         let mut scores = ScoreBoard::new();
         if let Some(totals) = self.scores {
@@ -381,10 +450,23 @@ impl EndgameExport {
 
         let mut tracker = UnseenTracker::new();
         GameController::replay_tracker_for_round(&mut tracker, &round, &scores);
-        if let RoundPhase::Passing(ps) = round.phase() {
-            for seat in PlayerPosition::LOOP.iter().copied() {
-                if let Some(cards) = ps.submissions()[seat.index()] {
-                    tracker.note_pass_selection(seat, passing_direction.target(seat), cards);
+        match round.phase() {
+            RoundPhase::Passing(ps) => {
+                for seat in PlayerPosition::LOOP.iter().copied() {
+                    if let Some(cards) = ps.submissions()[seat.index()] {
+                        tracker.note_pass_selection(seat, passing_direction.target(seat), cards);
+                    }
+                }
+            }
+            RoundPhase::Playing => {
+                if let Some(passes) = round.resolved_passes() {
+                    for seat in PlayerPosition::LOOP.iter().copied() {
+                        tracker.note_pass_selection(
+                            seat,
+                            passing_direction.target(seat),
+                            passes[seat.index()],
+                        );
+                    }
                 }
             }
         }
@@ -700,5 +782,66 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
         empty_top_leader.leader = String::new();
         assert!(empty_top_leader.rehydrate().is_ok());
+    }
+
+    #[test]
+    fn test_endgame_rehydrate_world_sampler_post_pass_parity() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+
+        for (dir, seed) in [
+            (PassingDirection::Left, 8801_u64),
+            (PassingDirection::Right, 8802_u64),
+            (PassingDirection::Across, 8803_u64),
+        ] {
+            let mut controller =
+                GameController::new_with_seed_and_direction(Some(seed), PlayerPosition::North, dir);
+            for seat in PlayerPosition::LOOP {
+                let pass = controller.simple_pass_for(seat).unwrap();
+                controller.submit_pass(seat, pass).unwrap();
+            }
+            controller.resolve_passes().unwrap();
+            // Play 3 full tricks + 1 play mid-trick so some passed cards are already played.
+            for _ in 0..13 {
+                let seat = controller.expected_to_play();
+                let card = controller.legal_moves(seat)[0];
+                controller.play(seat, card).unwrap();
+            }
+
+            let export = EndgameExport::capture(&controller, PlayerPosition::North, Some(seed));
+            assert!(export.resolved_passes.is_some());
+            let json = serde_json::to_string(&export).unwrap();
+            let loaded: EndgameExport = serde_json::from_str(&json).unwrap();
+            let rehydrated = loaded.rehydrate().expect("rehydrate with resolved_passes");
+
+            for observer in PlayerPosition::LOOP {
+                let live_ctx = controller.bot_context(observer);
+                let mut live_sampler = live_ctx.tracker.world_sampler(observer, live_ctx.round);
+                let mut reh_sampler = rehydrated
+                    .tracker
+                    .world_sampler(observer, &rehydrated.round);
+                for seat in PlayerPosition::LOOP {
+                    for suit in Suit::ALL {
+                        for rank in Rank::ORDERED {
+                            let card = Card::new(rank, suit);
+                            assert_eq!(
+                                live_sampler.precomputed_weight(seat, card).to_bits(),
+                                reh_sampler.precomputed_weight(seat, card).to_bits(),
+                                "WorldSampler precomputed_weight mismatch dir={dir:?} obs={observer:?} seat={seat:?} card={card}"
+                            );
+                        }
+                    }
+                }
+                let mut rng_live = SmallRng::seed_from_u64(0xCAFE_BABE ^ seed);
+                let mut rng_reh = SmallRng::seed_from_u64(0xCAFE_BABE ^ seed);
+                for sample_idx in 0..8 {
+                    assert_eq!(
+                        live_sampler.sample_masks(&mut rng_live),
+                        reh_sampler.sample_masks(&mut rng_reh),
+                        "WorldSampler sample_masks mismatch dir={dir:?} obs={observer:?} sample={sample_idx}"
+                    );
+                }
+            }
+        }
     }
 }
