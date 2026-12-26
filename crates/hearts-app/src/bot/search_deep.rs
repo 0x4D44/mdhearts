@@ -3242,12 +3242,11 @@ mod tests {
     use hearts_core::model::score::ScoreBoard;
     use hearts_core::model::suit::Suit;
     use hearts_core::model::trick::Trick;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Mutex, OnceLock};
 
     fn unit_env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        &crate::cli::ENV_LOCK
     }
 
     struct DetEnvGuard(Option<std::ffi::OsString>);
