@@ -70,9 +70,9 @@ const NN_INJECT_MAX_GAP: i32 = 9_000;
 
 /// Attenuation factor for `NormalHeuristic` score blending relative to `MDH_NN_PASS_WEIGHT`.
 /// `Normal` decides directly from the blended heuristic score (without Pass PIMC verification),
-/// so attenuating to `0.35x` (~`0.1225` at default `0.35`) captures `PassNet`'s positional
+/// so attenuating to `0.30x` (~`0.105` at default `0.35`) captures `PassNet`'s positional
 /// upgrade while preserving crisp tactical heuristics.
-const NORMAL_NN_BLEND_SCALE: f32 = 0.35;
+const NORMAL_NN_BLEND_SCALE: f32 = 0.30;
 /// Read `MDH_NN_PASS_WEIGHT` (`f32 >= 0.0`, `0.0` disables `PassNet` completely).
 pub(crate) fn nn_pass_weight() -> f32 {
     match std::env::var("MDH_NN_PASS_WEIGHT") {

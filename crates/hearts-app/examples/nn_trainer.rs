@@ -11,9 +11,9 @@
 use hearts_app::bot::nn_eval::{
     BELIEF_IN, BELIEF_LAYER_DIMS, BELIEF_OUT, BeliefNet, MODEL_KIND_BELIEF, MODEL_KIND_PASS,
     MODEL_KIND_PLAY, PASS_IN, PASS_LAYER_DIMS, PASS_OUT, PLAY_IN, PLAY_LAYER_DIMS, PLAY_OUT,
-    PassNet, PlayNet, PlayStateView, QuantizedLayer, QuantizedMlp, card_to_bit,
-    extract_belief_features, extract_pass_features, extract_play_features, hand_to_mask,
-    relative_scores, sigmoid,
+    PassNet, PlayNet, PlayStateView, QuantizedLayer, QuantizedMlp, belief_net, card_to_bit,
+    extract_belief_features, extract_pass_features, extract_play_features, hand_to_mask, pass_net,
+    play_net, relative_scores, sigmoid,
 };
 use hearts_app::bot::{BotDifficulty, PassPlanner, PlayPlannerHard};
 use hearts_app::controller::GameController;
@@ -416,10 +416,10 @@ fn simulate_round(
         let chosen_bit = card_to_bit(chosen);
 
         // Record PlayNet sample on Tricks 1..=12 (steps 0..48):
-        // Keep ~65% of multi-legal moves and ~20% of forced moves (balanced across tricks 1..12).
+        // Keep ~75% of multi-legal moves and ~20% of forced moves (balanced across tricks 1..12).
         if play_step < 48 {
             let keep_play = if legal.len() >= 2 {
-                is_val || rng.gen_ratio(65, 100)
+                is_val || rng.gen_ratio(75, 100)
             } else {
                 rng.gen_ratio(20, 100)
             };
@@ -430,12 +430,12 @@ fn simulate_round(
             }
         }
 
-        // Record BeliefNet sample on Tricks 1..=11 (steps 1..44, ~38% of plays -> ~16/round).
+        // Record BeliefNet sample on Tricks 1..=11 (steps 1..44, ~45% of train plays).
         if (1..44).contains(&play_step)
             && (if is_val {
                 rng.gen_ratio(40, 100)
             } else {
-                rng.gen_ratio(38, 100)
+                rng.gen_ratio(45, 100)
             })
         {
             let observer = seat;
@@ -2252,6 +2252,47 @@ fn main() {
         cfg.threads,
         true,
     );
+
+    // Evaluate currently embedded weights on the exact same held-out validation set
+    // for an apples-to-apples Gen-N vs Gen-(N+1) comparison.
+    if matches!(cfg.only, TrainTarget::All | TrainTarget::Pass) {
+        let m = eval_pass_val(pass_net(), &val_data.pass);
+        println!(
+            "PASSNET_BASELINE | i8_val={:.5} | rmse_self={:.3} mae_self={:.3} rmse_tgt={:.3} | moon_auc_self={:.4} moon_auc_tgt={:.4}",
+            m.val_loss, m.rmse_self, m.mae_self, m.rmse_target, m.auc_moon_self, m.auc_moon_target,
+        );
+    }
+    if matches!(cfg.only, TrainTarget::All | TrainTarget::Play) {
+        let m = eval_play_val(play_net(), &val_data.play);
+        println!(
+            "PLAYNET_BASELINE | i8_val={:.5} | rem_rmse_all={:.3} rem_rmse_self={:.3} mae_self={:.3} | moon_auc={:.4} | pol_ce={:.4} top1={:.2}% top2={:.2}%",
+            m.val_loss,
+            m.rem_pen_rmse_all,
+            m.rem_pen_rmse_self,
+            m.rem_pen_mae_self,
+            m.moon_auc_all,
+            m.policy_ce,
+            m.policy_top1,
+            m.policy_top2,
+        );
+    }
+    if matches!(cfg.only, TrainTarget::All | TrainTarget::Belief) {
+        let m = eval_belief_val(belief_net(), &val_data.belief);
+        println!(
+            "BELIEFNET_BASELINE | cards={} | uniform_ce={:.5} tracker_ce={:.5} i8_nn_ce={:.5} blended_ce={:.5} | qs_ce(trk={:.4} nn={:.4} blend={:.4}) | top1_nn={:.2}% top1_trk={:.2}%",
+            m.total_cards,
+            m.uniform_ce,
+            m.tracker_ce,
+            m.card_ce,
+            m.blended_ce,
+            m.qs_ce_trk,
+            m.qs_ce_nn,
+            m.qs_ce_blend,
+            m.top1_acc,
+            m.tracker_top1_acc,
+        );
+    }
+
     let train_data = generate_dataset(
         "TRAIN",
         cfg.rounds,
