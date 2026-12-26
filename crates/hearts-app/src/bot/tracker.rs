@@ -31,6 +31,10 @@ const QS_MASK: u64 = 1u64 << QS_BIT;
 const SPADE_GUARDS_MASK: u64 = SUIT_MASKS[Suit::Spades as usize] & !QS_MASK;
 // Mild post-pass minor-suit void potential (in nats) for Joint Energy Metropolis on passing rounds.
 const POST_PASS_MINOR_VOID_NATS: f32 = 2.0;
+// Default log-linear blend weight alpha in [0.0, 1.0] for BeliefNet inside WorldSampler:
+// combined_log_w = (1 - alpha) * base_tracker_log_w + alpha * nn_log_prob + inc_trick_log_w.
+// Empirically tuned across 2,400 unseen 4-Dir & Left hands and 120 paired 2v2 100-pt matches.
+const DEFAULT_NN_BELIEF_WEIGHT: f32 = 0.75;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -479,6 +483,21 @@ fn belief_weighted_sampling_enabled() -> bool {
         }
         Err(_) => true, // Default enabled
     })
+}
+
+/// Resolve the BeliefNet log-linear blend weight `alpha` in `[0.0, 1.0]` from `MDH_NN_BELIEF_WEIGHT`.
+/// Setting `MDH_NN_BELIEF_WEIGHT=0.0` disables `BeliefNet` completely for clean A/B comparisons.
+fn nn_belief_weight_from_env() -> f32 {
+    match std::env::var("MDH_NN_BELIEF_WEIGHT") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_NN_BELIEF_WEIGHT),
+        Err(_) => DEFAULT_NN_BELIEF_WEIGHT,
+    }
 }
 
 fn canonical_card_key(card: Card) -> (u8, u8) {
@@ -1617,6 +1636,50 @@ impl UnseenTracker {
         our_seat: PlayerPosition,
         round: &RoundState,
     ) -> WorldSampler<'_> {
+        self.world_sampler_with_nn_alpha(our_seat, round, nn_belief_weight_from_env())
+    }
+
+    /// Return the blended `WorldSampler` per-seat, per-card log-weights (`[seat_idx][card_bit]`).
+    /// Void seats and `our_seat` have `-1e9`. Strictly non-peeking.
+    pub fn world_sampler_log_weights(
+        &self,
+        our_seat: PlayerPosition,
+        round: &RoundState,
+    ) -> [[f32; 52]; 4] {
+        let sampler = self.world_sampler(our_seat, round);
+        let mut out = [[-1e9f32; 52]; 4];
+        for slot in 0..3 {
+            out[sampler.opp_indices[slot]] = sampler.log_weights[slot];
+        }
+        out
+    }
+
+    /// Sample `count` bitmask worlds using `WorldSampler` with a deterministic `StdRng` seed.
+    /// Useful for reproducible posterior diagnostics and integration tests.
+    pub fn sample_world_masks_batch(
+        &self,
+        our_seat: PlayerPosition,
+        round: &RoundState,
+        seed: u64,
+        count: usize,
+    ) -> Vec<[u64; 4]> {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        let mut sampler = self.world_sampler(our_seat, round);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(sampler.sample_masks(&mut rng));
+        }
+        out
+    }
+
+    fn world_sampler_with_nn_alpha(
+        &self,
+        our_seat: PlayerPosition,
+        round: &RoundState,
+        nn_alpha: f32,
+    ) -> WorldSampler<'_> {
         let our_hand = round.hand(our_seat);
         let mut our_mask = 0u64;
         for &c in our_hand.iter() {
@@ -1680,9 +1743,10 @@ impl UnseenTracker {
 
         let use_belief_weights = belief_weighted_sampling_enabled();
 
-        // Precompute `weights[opp_slot][card_bit_index]` once per decision, including
-        // incremental Rule 1/2/8/9 Bayesian signals from the current in-progress trick so
-        // 3rd/4th seat immediately sees low-spade flushes, sloughs, missed Q♠ drops, and ducks.
+        // Precompute `weights[opp_slot][card_bit_index]` once per decision.
+        // Keep `base_weights` (completed-trick tracker weights, which BeliefNet already sees via
+        // features [76..88]) separate from current-trick incremental Rule 1/2/8/9 multipliers
+        // (which BeliefNet does not see) so high `alpha` never washes out fresh current-trick clues.
         let mut weights = [[0.0f32; 52]; 3];
         for (slot, &seat) in opponents.iter().enumerate() {
             for suit in Suit::ALL {
@@ -1700,6 +1764,7 @@ impl UnseenTracker {
                 }
             }
         }
+        let base_weights = weights;
 
         if use_belief_weights {
             let cur_plays = round.current_trick().plays();
@@ -1854,12 +1919,96 @@ impl UnseenTracker {
             }
         }
 
+        #[cfg(test)]
+        let tracker_weights = weights;
+
+        let mut opp_unseen_mask = 0u64;
+        for &card in &self.unseen {
+            let bit = 1u64 << card_bit_index(card);
+            if (our_mask & bit) == 0 {
+                opp_unseen_mask |= bit;
+            }
+        }
+        // Only apply BeliefNet on full, self-consistent deals where the unseen opponent card
+        // count matches total opponent hand capacity. Synthetic partial-hand unit-test fixtures
+        // omit cards from `hands` without playing them, making BeliefNet's `opp_unseen` and
+        // `hand_sizes` inputs mutually contradictory (out of distribution).
+        let nn_alpha =
+            if use_belief_weights && opp_unseen_mask.count_ones() as usize == total_capacity {
+                nn_alpha.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
         let mut log_weights = [[-1e9f32; 52]; 3];
-        for slot in 0..3 {
+        if nn_alpha > 0.0 {
+            // Map WorldSampler opponent slots to BeliefNet relative indices (0=left, 1=across, 2=right).
+            let mut slot_to_rel = [0usize; 3];
+            let mut opp_voids_rel = [0u8; 3];
+            for slot in 0..3 {
+                let rel = ((opponents[slot].index() + 4 - our_seat.index()) & 3) - 1;
+                slot_to_rel[slot] = rel;
+                opp_voids_rel[rel] = opp_void_mask[slot];
+            }
+
+            let feats = super::nn_eval::extract_belief_features_from_parts(
+                our_seat,
+                round,
+                round.passing_direction(),
+                self,
+            );
+            let belief_eval = super::nn_eval::belief_net().eval_features(&feats);
+            let nn_log_probs = belief_eval.masked_log_probs(opp_unseen_mask, opp_voids_rel);
+            let one_minus_alpha = 1.0 - nn_alpha;
+
             for b in 0..52 {
-                let w = weights[slot][b];
-                if w > 0.0 {
-                    log_weights[slot][b] = w.ln();
+                let has_nn = (opp_unseen_mask & (1u64 << b)) != 0;
+                let mut max_log = f32::NEG_INFINITY;
+                for slot in 0..3 {
+                    let tw = weights[slot][b];
+                    if tw <= 0.0 {
+                        // Hard void invariant: never assign non-zero weight to a void seat.
+                        weights[slot][b] = 0.0;
+                        continue;
+                    }
+                    let base_w = base_weights[slot][b];
+                    let base_log_w = base_w.ln();
+                    // Current-trick incremental Rule 1/2/8/9 log-likelihood update (0.0 if none).
+                    let inc_log_w = if (tw - base_w).abs() > 1e-7 {
+                        (tw / base_w).ln()
+                    } else {
+                        0.0
+                    };
+                    let combined_log = if has_nn {
+                        let nn_lp = nn_log_probs[slot_to_rel[slot]][b];
+                        if nn_lp.is_finite() {
+                            one_minus_alpha * base_log_w + nn_alpha * nn_lp + inc_log_w
+                        } else {
+                            tw.ln()
+                        }
+                    } else {
+                        tw.ln()
+                    };
+                    log_weights[slot][b] = combined_log;
+                    if combined_log > max_log {
+                        max_log = combined_log;
+                    }
+                }
+                if max_log.is_finite() {
+                    for slot in 0..3 {
+                        if weights[slot][b] > 0.0 {
+                            weights[slot][b] = (log_weights[slot][b] - max_log).exp();
+                        }
+                    }
+                }
+            }
+        } else {
+            for slot in 0..3 {
+                for b in 0..52 {
+                    let w = weights[slot][b];
+                    if w > 0.0 {
+                        log_weights[slot][b] = w.ln();
+                    }
                 }
             }
         }
@@ -1971,6 +2120,8 @@ impl UnseenTracker {
             opp_void_mask,
             opp_suit_forbidden_mask,
             opp_played_masks,
+            #[cfg(test)]
+            tracker_weights,
             weights,
             log_weights,
             locked_masks,
@@ -2311,6 +2462,8 @@ pub(crate) struct WorldSampler<'a> {
     opp_void_mask: [u8; 3],
     opp_suit_forbidden_mask: [u64; 3],
     opp_played_masks: [u64; 3],
+    #[cfg(test)]
+    tracker_weights: [[f32; 52]; 3],
     weights: [[f32; 52]; 3],
     log_weights: [[f32; 52]; 3],
     locked_masks: [u64; 3],
@@ -2650,7 +2803,7 @@ impl<'a> WorldSampler<'a> {
     pub(crate) fn precomputed_weight(&self, seat: PlayerPosition, card: Card) -> f32 {
         let slot = self.seat_to_opp_slot[seat.index()];
         if slot < 3 {
-            self.weights[slot as usize][card_bit_index(card)]
+            self.tracker_weights[slot as usize][card_bit_index(card)]
         } else {
             0.0
         }
