@@ -1,5 +1,6 @@
 mod adviser;
 mod endgame;
+pub mod nn_eval;
 mod pass;
 pub(crate) mod play;
 pub mod search;
