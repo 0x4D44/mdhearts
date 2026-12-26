@@ -21,6 +21,7 @@ use super::endgame::{
     prune_equivalent_mask, public_position_seed, root_equivalence_reps, should_use_exact_endgame,
     tracker_known_voids, utility_for_seat, warm_up_met,
 };
+use super::nn_eval::{PlayEval, play_net};
 use super::{
     BotContext, BotDifficulty, DecisionLimit, PlayPlanner, PlayPlannerHard, card_sort_key,
 };
@@ -123,6 +124,262 @@ pub(crate) fn difficulty_time_cap_ms(ctx: &BotContext<'_>) -> u32 {
         BotDifficulty::SearchLookahead => 150,
         _ => 40,
     }
+}
+
+/// Runtime-tunable neural PlayNet integration config, parsed once per search move.
+#[derive(Clone, Copy, Debug)]
+struct NnPlayConfig {
+    /// Blend weight `λ ∈ [0.0, 1.0]` for `nn_leaf_utility` at SO-ISMCTS leaves
+    /// (`0.0` = pure rollout, `1.0` = pure NN leaf, `(0, 1)` = variance-reduced hybrid blend).
+    leaf_weight: f32,
+    /// Prior weight `w ∈ [0.0, 1.0]` for `PlayNet` policy priors at internal IS nodes.
+    policy_weight: f32,
+    /// Optional Stage-2 SO-ISMCTS descent budget override (`MDH_NN_PLAY_ITERS`).
+    iters_override: Option<usize>,
+}
+
+impl NnPlayConfig {
+    fn from_env() -> Self {
+        let leaf_weight = std::env::var("MDH_NN_PLAY_LEAF_WEIGHT")
+            .ok()
+            .and_then(|raw| {
+                let s = raw.trim().to_ascii_lowercase();
+                if s == "off" || s == "false" {
+                    Some(0.0)
+                } else {
+                    s.parse::<f32>().ok().filter(|v| v.is_finite())
+                }
+            })
+            .unwrap_or(0.15)
+            .clamp(0.0, 1.0);
+
+        let policy_weight = std::env::var("MDH_NN_PLAY_POLICY")
+            .ok()
+            .and_then(|raw| {
+                let s = raw.trim().to_ascii_lowercase();
+                match s.as_str() {
+                    "0" | "false" | "off" => Some(0.0),
+                    "1" | "true" | "on" => Some(1.0),
+                    _ => s.parse::<f32>().ok().filter(|v| v.is_finite()),
+                }
+            })
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+
+        let iters_override = std::env::var("MDH_NN_PLAY_ITERS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(64, 16_000));
+
+        Self {
+            leaf_weight,
+            policy_weight,
+            iters_override,
+        }
+    }
+
+    #[inline]
+    fn any_enabled(&self) -> bool {
+        self.leaf_weight > 0.0 || self.policy_weight > 0.0
+    }
+}
+
+/// Analytical Shoot-the-Moon + Match Equity utility for `root_seat` from a `PlayNet` evaluation
+/// `ev` and public round/trick/scoreboard state.
+///
+/// - Terminal states (`rem_pts == 0 && trick_len == 0`) return exact `apply_moon_scoring` + MET.
+/// - Remaining penalty predictions are normalized to conserve `rem_pts`.
+/// - Moon probabilities are strictly gated to `0.0` for any seat whose moon is mathematically
+///   dead (another seat already scored, `penalties[s] + rem_pts < 26`, or `s` already played on
+///   a dirty trick without winning it).
+/// - Round 1 (`base_scores == [0; 4]`): returns `round(-E_eff * 100.0)` centipoints.
+/// - Match rounds: smooth sub-point MET utility blended with exact moon-flip utilities.
+#[allow(clippy::too_many_arguments)]
+pub fn nn_leaf_utility_from_eval(
+    penalties: [u8; 4],
+    rem_pts: u8,
+    trick_len: u8,
+    trick_pts: u8,
+    trick_winner: u8,
+    trick_played_mask: u8,
+    root_seat: u8,
+    base_scores: [u32; 4],
+    ev: &PlayEval,
+) -> i32 {
+    let root = (root_seat & 3) as usize;
+    let is_match = (base_scores[0] | base_scores[1] | base_scores[2] | base_scores[3]) != 0;
+
+    if rem_pts == 0 && trick_len == 0 {
+        let eff = apply_moon_scoring(penalties);
+        if !is_match {
+            return -(eff[root] as i32) * 100;
+        }
+        let final_scores = [
+            base_scores[0].saturating_add(eff[0] as u32),
+            base_scores[1].saturating_add(eff[1] as u32),
+            base_scores[2].saturating_add(eff[2] as u32),
+            base_scores[3].saturating_add(eff[3] as u32),
+        ];
+        let win_bp = (match_win_prob(final_scores, root_seat) * 10_000.0).round() as i32;
+        return win_bp - (eff[root] as i32) * 2;
+    }
+
+    let rem_pts_f = rem_pts as f32;
+    let mut rem_abs = [0.0f32; 4];
+    let mut p_moon_abs = [0.0f32; 4];
+    let mut rem_sum = 0.0f32;
+
+    for rel in 0..4usize {
+        let abs = (root + rel) & 3;
+        let r = ev.rem_pen_rel[rel].clamp(0.0, rem_pts_f);
+        rem_abs[abs] = r;
+        rem_sum += r;
+        p_moon_abs[abs] = ev.moon_prob_rel[rel].clamp(0.0, 1.0);
+    }
+
+    // Enforce exact conservation of remaining penalty points across all 4 seats.
+    if rem_pts_f > 0.0 {
+        if rem_sum > 1e-4 {
+            let scale = rem_pts_f / rem_sum;
+            for r in &mut rem_abs {
+                *r *= scale;
+            }
+        } else {
+            rem_abs = [rem_pts_f * 0.25; 4];
+        }
+    } else {
+        rem_abs = [0.0; 4];
+    }
+
+    // Strictly zero out p_moon[s] whenever moon is mathematically dead for seat `s`.
+    for s in 0..4usize {
+        let other_scored = penalties.iter().enumerate().any(|(k, &p)| k != s && p > 0);
+        let cannot_reach_26 = (penalties[s] as u16) + (rem_pts as u16) < 26;
+        let lost_dirty_trick = trick_len > 0
+            && trick_pts > 0
+            && (trick_played_mask & (1u8 << s)) != 0
+            && trick_winner != s as u8;
+        if other_scored || cannot_reach_26 || lost_dirty_trick {
+            p_moon_abs[s] = 0.0;
+        }
+    }
+
+    let mut sum_p_moon: f32 = p_moon_abs.iter().sum();
+    if sum_p_moon > 1.0 {
+        let inv = 1.0 / sum_p_moon;
+        for p in &mut p_moon_abs {
+            *p *= inv;
+        }
+        sum_p_moon = 1.0;
+    }
+    if is_match {
+        sum_p_moon = 0.0;
+        for p in &mut p_moon_abs {
+            if *p <= 0.01 {
+                *p = 0.0;
+            } else {
+                sum_p_moon += *p;
+            }
+        }
+    }
+    let p_no_moon = (1.0 - sum_p_moon).max(0.0);
+
+    // Recover conditional no-moon expected raw penalties:
+    // E[raw[s]] = 26 * p_moon[s] + (1 - sum_p_moon) * E[raw[s] | no_moon].
+    let mut cond_no_moon = [0.0f32; 4];
+    for s in 0..4usize {
+        let raw_s = (penalties[s] as f32) + rem_abs[s];
+        cond_no_moon[s] = if p_no_moon > 1e-3 {
+            ((raw_s - 26.0 * p_moon_abs[s]) / p_no_moon).clamp(penalties[s] as f32, 26.0)
+        } else {
+            raw_s.clamp(penalties[s] as f32, 26.0)
+        };
+    }
+
+    if !is_match {
+        let opp_moon_sum: f32 = (0..4usize)
+            .filter(|&j| j != root)
+            .map(|j| p_moon_abs[j])
+            .sum();
+        let e_eff = (p_no_moon * cond_no_moon[root] + opp_moon_sum * 26.0).clamp(0.0, 26.0);
+        return (-e_eff * 100.0).round() as i32;
+    }
+
+    // Match rounds: smooth sub-point MET interpolation for no-moon outcome
+    let mut base_int = [0u32; 4];
+    let mut frac = [0.0f32; 4];
+    for s in 0..4usize {
+        let fl = cond_no_moon[s].floor();
+        base_int[s] = base_scores[s].saturating_add(fl as u32);
+        frac[s] = cond_no_moon[s] - fl;
+    }
+    let p0 = match_win_prob(base_int, root_seat);
+    let mut p_interp = p0;
+    for s in 0..4usize {
+        if frac[s] > 1e-4 {
+            let mut bumped = base_int;
+            bumped[s] = bumped[s].saturating_add(1);
+            let p1 = match_win_prob(bumped, root_seat);
+            p_interp += frac[s] * (p1 - p0);
+        }
+    }
+    let u_nomoon = p_interp.clamp(0.0, 1.0) * 10_000.0 - 2.0 * cond_no_moon[root];
+
+    let mut total_u = p_no_moon * u_nomoon;
+    for (j, &pj) in p_moon_abs.iter().enumerate() {
+        if pj > 0.0 {
+            let mut moon_scores = base_scores;
+            for (s, sc) in moon_scores.iter_mut().enumerate() {
+                if s != j {
+                    *sc = sc.saturating_add(26);
+                }
+            }
+            let eff_root = if j == root { 0.0f32 } else { 26.0f32 };
+            let u_moon = match_win_prob(moon_scores, root_seat) * 10_000.0 - 2.0 * eff_root;
+            total_u += pj * u_moon;
+        }
+    }
+    total_u.round() as i32
+}
+
+/// Non-peeking neural leaf utility directly from a `BitState` for `root_seat`.
+/// Terminal states (`all_hands_mask == 0` or `trick_len == 0 && rem_pts == 0`) always return
+/// exact `utility_for_seat(apply_moon_scoring(state.penalties), root_seat, mctx)`.
+#[inline]
+pub(crate) fn nn_leaf_utility(state: &BitState, root_seat: u8, mctx: &MatchEvalContext) -> i32 {
+    let rem_pts = state.remaining_penalty_points();
+    if state.all_hands_mask() == 0 || (state.trick_len == 0 && rem_pts == 0) {
+        return utility_for_seat(apply_moon_scoring(state.penalties), root_seat, mctx);
+    }
+    let ev = play_net().eval_bit_state(state, root_seat);
+    let mut trick_played_mask = 0u8;
+    for &(s, _) in state.trick_cards.iter().take(state.trick_len as usize) {
+        trick_played_mask |= 1u8 << (s & 3);
+    }
+    nn_leaf_utility_from_eval(
+        state.penalties,
+        rem_pts,
+        state.trick_len,
+        state.trick_pts,
+        state.trick_winner,
+        trick_played_mask,
+        root_seat,
+        mctx.base_scores,
+        &ev,
+    )
+}
+
+/// Public strictly non-peeking wrapper evaluating `nn_leaf_utility` from a `BotContext`.
+pub fn nn_leaf_utility_for_ctx(ctx: &BotContext<'_>) -> i32 {
+    let mctx = MatchEvalContext::from_ctx(ctx);
+    warm_up_met(&mctx);
+    let mut hands = [0u64; 4];
+    for seat in PlayerPosition::LOOP {
+        hands[seat.index()] = hand_to_mask(ctx.round.hand(seat));
+    }
+    let state =
+        BitState::from_masks_round_and_voids(hands, ctx.round, tracker_known_voids(ctx.tracker));
+    nn_leaf_utility(&state, ctx.seat.index() as u8, &mctx)
 }
 
 // ============================================================================
@@ -1171,7 +1428,9 @@ impl IsArena {
     }
 
     /// Expand an internal IS node with up to `IS_MAX_INTERNAL_BRANCH` compact, publicly
-    /// non-equivalent candidate cards, assigning a warm prior to `pol_bit`.
+    /// non-equivalent candidate cards, using `PlayNet` masked softmax policy priors when
+    /// `policy_weight > 0.0` (blended with the warm `pol_bit` prior).
+    #[allow(clippy::too_many_arguments)]
     fn expand_internal_node(
         &mut self,
         node_idx: u32,
@@ -1180,9 +1439,15 @@ impl IsArena {
         legal: u64,
         public_alive: u64,
         pol_bit: u8,
+        policy_weight: f32,
     ) -> bool {
         let pub_reps = equivalence_reps_for_alive(legal, public_alive);
         let pol_rep = pub_reps[pol_bit as usize];
+        let nn_eval = if policy_weight > 0.0 && legal.count_ones() > 1 {
+            Some(play_net().eval_bit_state(cur, root_seat))
+        } else {
+            None
+        };
 
         let mut cands = [0u8; 13];
         let mut n_cands = 0usize;
@@ -1201,8 +1466,13 @@ impl IsArena {
             }
         };
 
-        // Always put `choose_policy_card` rep first (slot 0)
+        // Always put `choose_policy_card` rep first (slot 0), then PlayNet's top legal choice.
         push_rep(pol_rep, &mut seen, &mut cands, &mut n_cands);
+        if let Some(ref ev) = nn_eval
+            && let Some(nn_top) = ev.best_legal_bit(legal)
+        {
+            push_rep(nn_top, &mut seen, &mut cands, &mut n_cands);
+        }
 
         // Add high-value tactical alternatives first so capping at `IS_MAX_INTERNAL_BRANCH`
         // keeps the most meaningful plans (duck vs overtake, high vs low exit, Q♠/heart/void slough)
@@ -1313,15 +1583,61 @@ impl IsArena {
         } else {
             let pol_prior = 0.55f32;
             let alt_prior = (1.0 - pol_prior) / ((count - 1) as f32);
-            for (i, &bit) in cands[..count].iter().enumerate() {
+            let mut priors = [0.0f32; IS_MAX_INTERNAL_BRANCH];
+            for (i, slot) in priors.iter_mut().take(count).enumerate() {
+                *slot = if i == 0 { pol_prior } else { alt_prior };
+            }
+
+            if let Some(ref ev) = nn_eval {
+                let nn_probs = ev.policy_probs(legal);
+                let mut nn_p = [0.0f32; IS_MAX_INTERNAL_BRANCH];
+                let mut m_all = legal;
+                while m_all != 0 {
+                    let b = m_all.trailing_zeros() as usize;
+                    m_all &= m_all - 1;
+                    let rep = pub_reps[b];
+                    for i in 0..count {
+                        if cands[i] == rep {
+                            nn_p[i] += nn_probs[b];
+                            break;
+                        }
+                    }
+                }
+                let mut sum_nn = 0.0f32;
+                for p in &mut nn_p[..count] {
+                    *p = p.max(0.02);
+                    sum_nn += *p;
+                }
+                if sum_nn > 0.0 {
+                    let inv = 1.0 / sum_nn;
+                    for i in 0..count {
+                        let np = nn_p[i] * inv;
+                        priors[i] = (1.0 - policy_weight) * priors[i] + policy_weight * np;
+                    }
+                }
+
+                // Place the highest-prior edge at slot 0 so PUCT's slot-0 FPU bonus matches it.
+                let mut best_i = 0usize;
+                for i in 1..count {
+                    if priors[i] > priors[best_i] {
+                        best_i = i;
+                    }
+                }
+                if best_i != 0 {
+                    cands.swap(0, best_i);
+                    priors.swap(0, best_i);
+                }
+            }
+
+            for i in 0..count {
                 self.edges.push(IsEdge {
                     value_sum: 0,
-                    prior: if i == 0 { pol_prior } else { alt_prior },
+                    prior: priors[i],
                     norm_sum: 0.0,
                     visits: 0,
                     avail_visits: 0,
                     first_child: IS_NO_IDX,
-                    card_bit: bit,
+                    card_bit: cands[i],
                     _pad: [0; 3],
                 });
             }
@@ -1490,8 +1806,9 @@ fn select_so_ismcts_edge(
 
 /// Run a single SO-ISMCTS descent starting from an already-selected root edge `root_edge_idx`
 /// on a concrete sampled world `root_state`, descending up to `max_tree_depth` (`1` = 2-trick,
-/// `2` = 3-trick) of our own decisions, rolling out the leaf via `rollout_to_round_end`, and
-/// backpropagating exact raw utility `u` and scale-normalized `u_norm` up the path.
+/// `2` = 3-trick) of our own decisions, evaluating the leaf via rollout, `nn_leaf_utility`, or
+/// their variance-reduced hybrid blend, and backpropagating exact raw utility `u` and
+/// scale-normalized `u_norm` up the path.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn so_ismcts_descend_from_root_edge(
@@ -1505,6 +1822,7 @@ fn so_ismcts_descend_from_root_edge(
     c_puct: f32,
     ref_mean: i32,
     norm_scale: f32,
+    nn_cfg: &NnPlayConfig,
     nodes_searched: &mut usize,
 ) -> i32 {
     let root_card = arena.edges[root_edge_idx as usize].card_bit;
@@ -1519,15 +1837,20 @@ fn so_ismcts_descend_from_root_edge(
 
     let mut parent_edge_idx = root_edge_idx;
     let mut depth = 1u8;
+    let mut at_root_turn = false;
+    let mut reached_terminal = false;
 
     while depth <= max_tree_depth {
         let Some(prev_winner) =
             advance_to_next_root_turn(&mut cur, root_seat, mctx, nodes_searched)
         else {
+            reached_terminal = true;
             break;
         };
+        at_root_turn = true;
         let legal = cur.legal_mask(root_seat);
         if legal == 0 {
+            reached_terminal = true;
             break;
         }
         let obs_key = compact_is_obs_key(&cur, root_seat, prev_winner, legal, mctx);
@@ -1547,6 +1870,7 @@ fn so_ismcts_descend_from_root_edge(
                 legal,
                 public_alive,
                 pol_bit,
+                nn_cfg.policy_weight,
             ) {
                 break;
             }
@@ -1572,6 +1896,7 @@ fn so_ismcts_descend_from_root_edge(
         *nodes_searched += 1;
         let (next, _) = cur.play_card(root_seat, card_bit);
         cur = next;
+        at_root_turn = false;
 
         parent_edge_idx = edge_idx;
         if needs_expand {
@@ -1580,7 +1905,22 @@ fn so_ismcts_descend_from_root_edge(
         depth += 1;
     }
 
-    let u = rollout_to_round_end(&cur, root_seat, mctx, nodes_searched);
+    let w = nn_cfg.leaf_weight;
+    let u = if reached_terminal {
+        utility_for_seat(apply_moon_scoring(cur.penalties), root_seat, mctx)
+    } else if w <= 0.0 {
+        rollout_to_round_end(&cur, root_seat, mctx, nodes_searched)
+    } else if !at_root_turn
+        && advance_to_next_root_turn(&mut cur, root_seat, mctx, nodes_searched).is_none()
+    {
+        utility_for_seat(apply_moon_scoring(cur.penalties), root_seat, mctx)
+    } else if w >= 0.999 {
+        nn_leaf_utility(&cur, root_seat, mctx)
+    } else {
+        let nn_v = nn_leaf_utility(&cur, root_seat, mctx);
+        let roll_v = rollout_to_round_end(&cur, root_seat, mctx, nodes_searched);
+        ((1.0 - w) * (roll_v as f32) + w * (nn_v as f32)).round() as i32
+    };
     let u_norm = (((u - ref_mean) as f32) / norm_scale).clamp(-2.0, 2.0);
 
     for &n_idx in &path_nodes[..path_n_nodes] {
@@ -1614,6 +1954,7 @@ fn run_so_ismcts_stage2(
     deterministic: bool,
     stage2_deadline: Option<Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    nn_cfg: &NnPlayConfig,
     sampler: &mut super::tracker::WorldSampler,
     rng: &mut SmallRng,
     nodes_searched: &mut usize,
@@ -1652,7 +1993,19 @@ fn run_so_ismcts_stage2(
     let norm_scale = (6 * bp_per_pt).max(150) as f32;
     let ref_mean = top_s1;
 
-    let max_paired_worlds: usize = if deterministic {
+    let max_paired_worlds: usize = if let Some(total_iters) = nn_cfg.iters_override {
+        (total_iters / k).max(32)
+    } else if nn_cfg.any_enabled() {
+        if deterministic {
+            (640 / k).clamp(128, 320)
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            let cap = (480 / k).clamp(96, 240);
+            #[cfg(not(target_arch = "wasm32"))]
+            let cap = (800 / k).clamp(160, 384);
+            cap
+        }
+    } else if deterministic {
         (480 / k).clamp(96, 240)
     } else {
         #[cfg(target_arch = "wasm32")]
@@ -1727,6 +2080,7 @@ fn run_so_ismcts_stage2(
                     c_puct,
                     ref_mean,
                     norm_scale,
+                    nn_cfg,
                     nodes_searched,
                 );
             }
@@ -1837,10 +2191,14 @@ pub(crate) fn run_pimc_search(
         return None;
     }
 
-    // Warm up the one-time MET OnceLock BEFORE starting the per-move wall-clock timer so table
-    // init never eats into the very first match-round move's endgame or Stage-1 think budget.
+    // Warm up the one-time MET and PlayNet OnceLocks BEFORE starting the per-move wall-clock
+    // timer so table/weight init never eats into the very first move's think budget.
     let mctx = MatchEvalContext::from_ctx(ctx);
     warm_up_met(&mctx);
+    let nn_cfg = NnPlayConfig::from_env();
+    if nn_cfg.any_enabled() {
+        let _ = play_net();
+    }
     let root_seat = ctx.seat.index() as u8;
 
     let start = Instant::now();
@@ -2253,6 +2611,7 @@ pub(crate) fn run_pimc_search(
                     deterministic,
                     stage2_deadline,
                     cancel,
+                    &nn_cfg,
                     &mut sampler,
                     &mut rng,
                     &mut nodes_searched,
@@ -4242,6 +4601,11 @@ mod tests {
             _pad: [0; 3],
         });
         let public_alive = st_root.all_hands_mask();
+        let nn_cfg = NnPlayConfig {
+            leaf_weight: 0.15,
+            policy_weight: 1.0,
+            iters_override: None,
+        };
         let mut nodes = 0usize;
         for _ in 0..16 {
             let _ = so_ismcts_descend_from_root_edge(
@@ -4255,6 +4619,7 @@ mod tests {
                 0.85,
                 -200,
                 600.0,
+                &nn_cfg,
                 &mut nodes,
             );
         }
