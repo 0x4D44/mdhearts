@@ -17,11 +17,11 @@ use super::endgame::{
     ACE_OF_SPADES_BIT, AS_MASK, BitState, EndgameSolver, HEARTS_MASK, KING_OF_SPADES_BIT, KS_MASK,
     MatchEvalContext, PENALTY_MASK, QS_MASK, QUEEN_OF_SPADES_BIT, SUIT_MASKS, TWO_OF_CLUBS_MASK,
     apply_moon_scoring, card_to_bit, cards_to_mask, equivalence_reps_for_alive, hand_to_mask,
-    highest_bit, is_deterministic_mode, lowest_bit, match_leverage_bp_per_pt,
-    prune_equivalent_mask, public_position_seed, root_equivalence_reps, should_use_exact_endgame,
-    tracker_known_voids, utility_for_seat, warm_up_met,
+    highest_bit, is_deterministic_mode, lowest_bit, match_leverage_bp_per_pt, public_position_seed,
+    root_equivalence_reps, should_use_exact_endgame, tracker_known_voids, utility_for_seat,
+    warm_up_met,
 };
-use super::nn_eval::{PlayEval, play_net};
+use super::nn_eval::{PlayEval, belief_net, play_net};
 use super::{
     BotContext, BotDifficulty, DecisionLimit, PlayPlanner, PlayPlannerHard, card_sort_key,
 };
@@ -184,7 +184,18 @@ impl NnPlayConfig {
     }
 }
 
-/// Analytical Shoot-the-Moon + Match Equity utility for `root_seat` from a `PlayNet` evaluation
+/// Undo `PlayNet`'s `2×` positive-class moon BCE training weight (`w_pos = 2.0, w_neg = 1.0`).
+///
+/// Training with `w_pos = 2, w_neg = 1` shifts optimal logits by `+ln(2)`, i.e.
+/// `odds_hat = 2 * odds_true`, so `p_hat = 2p / (1 + p)`.
+/// The exact inverse is `p_true = p_hat / (2.0 - p_hat)`.
+#[inline]
+pub fn calibrate_playnet_moon_prob(p_hat: f32) -> f32 {
+    let p = p_hat.clamp(0.0, 1.0);
+    (p / (2.0 - p).max(1e-6)).clamp(0.0, 1.0)
+}
+
+/// Analytical Shoot-the-Moon + Match Equity utility for `root_seat` from a calibrated `PlayEval`
 /// `ev` and public round/trick/scoreboard state.
 ///
 /// - Terminal states (`rem_pts == 0 && trick_len == 0`) return exact `apply_moon_scoring` + MET.
@@ -284,16 +295,35 @@ pub fn nn_leaf_utility_from_eval(
     }
     let p_no_moon = (1.0 - sum_p_moon).max(0.0);
 
-    // Recover conditional no-moon expected raw penalties:
-    // E[raw[s]] = 26 * p_moon[s] + (1 - sum_p_moon) * E[raw[s] | no_moon].
+    // Recover conditional no-moon expected remaining penalties with strict conservation
+    // (`sum(cond_rem) == rem_pts_f`, zero phantom penalty points):
+    // E[raw[s]] = 26 * p_moon[s] + (1 - sum_p_moon) * (penalties[s] + E[rem[s] | no_moon]).
+    let mut cond_rem = [0.0f32; 4];
+    if rem_pts_f > 0.0 {
+        let mut cond_rem_sum = 0.0f32;
+        for s in 0..4usize {
+            let pen_s = penalties[s] as f32;
+            let raw_s = pen_s + rem_abs[s];
+            let cr = if p_no_moon > 1e-3 {
+                ((raw_s - 26.0 * p_moon_abs[s]) / p_no_moon - pen_s).clamp(0.0, rem_pts_f)
+            } else {
+                rem_abs[s].clamp(0.0, rem_pts_f)
+            };
+            cond_rem[s] = cr;
+            cond_rem_sum += cr;
+        }
+        if cond_rem_sum > 1e-4 {
+            let scale = rem_pts_f / cond_rem_sum;
+            for cr in &mut cond_rem {
+                *cr *= scale;
+            }
+        } else {
+            cond_rem = [rem_pts_f * 0.25; 4];
+        }
+    }
     let mut cond_no_moon = [0.0f32; 4];
     for s in 0..4usize {
-        let raw_s = (penalties[s] as f32) + rem_abs[s];
-        cond_no_moon[s] = if p_no_moon > 1e-3 {
-            ((raw_s - 26.0 * p_moon_abs[s]) / p_no_moon).clamp(penalties[s] as f32, 26.0)
-        } else {
-            raw_s.clamp(penalties[s] as f32, 26.0)
-        };
+        cond_no_moon[s] = ((penalties[s] as f32) + cond_rem[s]).min(26.0);
     }
 
     if !is_match {
@@ -342,6 +372,21 @@ pub fn nn_leaf_utility_from_eval(
     total_u.round() as i32
 }
 
+/// True when `state` is on a match round where remaining penalty points can still push at least
+/// one seat across the 99 -> 100 bust discontinuity, causing Jensen bias in `MET(base + E[raw])`.
+#[inline]
+fn is_bust_cliff_leaf(state: &BitState, mctx: &MatchEvalContext) -> bool {
+    if !mctx.is_match_round() {
+        return false;
+    }
+    let rem_pts = state.remaining_penalty_points() as u32;
+    let max_cur = (0..4usize)
+        .map(|i| mctx.base_scores[i].saturating_add(state.penalties[i] as u32))
+        .max()
+        .unwrap_or(0);
+    max_cur.saturating_add(rem_pts) >= 100
+}
+
 /// Non-peeking neural leaf utility directly from a `BitState` for `root_seat`.
 /// Terminal states (`all_hands_mask == 0` or `trick_len == 0 && rem_pts == 0`) always return
 /// exact `utility_for_seat(apply_moon_scoring(state.penalties), root_seat, mctx)`.
@@ -351,7 +396,10 @@ pub(crate) fn nn_leaf_utility(state: &BitState, root_seat: u8, mctx: &MatchEvalC
     if state.all_hands_mask() == 0 || (state.trick_len == 0 && rem_pts == 0) {
         return utility_for_seat(apply_moon_scoring(state.penalties), root_seat, mctx);
     }
-    let ev = play_net().eval_bit_state(state, root_seat);
+    let mut ev = play_net().eval_bit_state(state, root_seat);
+    for p in &mut ev.moon_prob_rel {
+        *p = calibrate_playnet_moon_prob(*p);
+    }
     let mut trick_played_mask = 0u8;
     for &(s, _) in state.trick_cards.iter().take(state.trick_len as usize) {
         trick_played_mask |= 1u8 << (s & 3);
@@ -1654,7 +1702,7 @@ thread_local! {
     static SO_ISMCTS_ARENA: RefCell<IsArena> = RefCell::new(IsArena::new());
 }
 
-/// Compact 12-bit public observation key for Trick-2 / Trick-3 Information-Set nodes.
+/// Compact 18-bit public observation key for Trick-2 / Trick-3 Information-Set nodes.
 /// Never reads hidden opponent card identities!
 #[inline]
 fn compact_is_obs_key(
@@ -1679,9 +1727,14 @@ fn compact_is_obs_key(
         0u64
     };
     let hearts_broken = u64::from(cur.hearts_broken);
-    let can_duck = if cur.trick_len > 0 && (legal & SUIT_MASKS[cur.trick_lead_suit as usize]) != 0 {
+    let follow_mask = if cur.trick_len > 0 {
+        legal & SUIT_MASKS[cur.trick_lead_suit as usize]
+    } else {
+        0u64
+    };
+    let can_duck = if follow_mask != 0 {
         let win_bit = cur.trick_lead_suit * 13 + cur.trick_win_rank;
-        u64::from((legal & ((1u64 << win_bit) - 1)) != 0)
+        u64::from((follow_mask & ((1u64 << win_bit) - 1)) != 0)
     } else {
         0u64
     };
@@ -1700,6 +1753,22 @@ fn compact_is_obs_key(
                 || mctx.moon_threat_opponent == Some(sole_taker)))
             || (takers == 0 && mctx.moon_threat_opponent.is_some_and(|t| t != root_seat)),
     );
+    let cur_winner_rel = if cur.trick_len > 0 {
+        ((cur.trick_winner + 4 - root_seat) & 3) as u64
+    } else {
+        0u64
+    };
+    let win_rank_bucket = if cur.trick_len == 0 || cur.trick_win_rank <= 5 {
+        0u64 // leading or 2..=7
+    } else if cur.trick_win_rank <= 8 {
+        1u64 // 8..=10
+    } else if cur.trick_win_rank <= 10 {
+        2u64 // J..=Q
+    } else {
+        3u64 // K..=A
+    };
+    let qs_still_alive = u64::from((cur.all_hands_mask() & QS_MASK) != 0);
+    let is_void_follow = u64::from(cur.trick_len > 0 && follow_mask == 0);
     winner_rel
         | (next_trick_len << 2)
         | (next_lead_suit << 4)
@@ -1707,6 +1776,88 @@ fn compact_is_obs_key(
         | (hearts_broken << 9)
         | (can_duck << 10)
         | (opp_moon << 11)
+        | (cur_winner_rel << 12)
+        | (win_rank_bucket << 14)
+        | (qs_still_alive << 16)
+        | (is_void_follow << 17)
+}
+
+#[inline]
+fn card_from_bit(bit: u8) -> Card {
+    let suit = Suit::from_index((bit / 13) as usize).unwrap_or(Suit::Clubs);
+    let rank = Rank::from_value((bit % 13) + 2).unwrap_or(Rank::Two);
+    Card::new(rank, suit)
+}
+
+/// Public strictly non-peeking wrapper returning the 18-bit SO-ISMCTS observation key for `ctx`.
+pub fn compact_is_obs_key_for_ctx(ctx: &BotContext<'_>, prev_trick_winner: PlayerPosition) -> u64 {
+    let mctx = MatchEvalContext::from_ctx(ctx);
+    let mut hands = [0u64; 4];
+    for seat in PlayerPosition::LOOP {
+        hands[seat.index()] = hand_to_mask(ctx.round.hand(seat));
+    }
+    let state =
+        BitState::from_masks_round_and_voids(hands, ctx.round, tracker_known_voids(ctx.tracker));
+    let root_seat = ctx.seat.index() as u8;
+    let legal = state.legal_mask(root_seat);
+    compact_is_obs_key(
+        &state,
+        root_seat,
+        prev_trick_winner.index() as u8,
+        legal,
+        &mctx,
+    )
+}
+
+/// Expand a fresh internal SO-ISMCTS node for `ctx` (using `root_public_alive` from an earlier
+/// trick and `pol_card` as slot-0 policy card) and return `(expanded_edge_cards, selectable_cards)`
+/// under `so_ismcts_avail_mask`.
+pub fn so_ismcts_expand_and_selectable_cards(
+    ctx: &BotContext<'_>,
+    root_public_alive: &[Card],
+    pol_card: Card,
+    policy_weight: f32,
+) -> (Vec<Card>, Vec<Card>) {
+    let mut hands = [0u64; 4];
+    for seat in PlayerPosition::LOOP {
+        hands[seat.index()] = hand_to_mask(ctx.round.hand(seat));
+    }
+    let state =
+        BitState::from_masks_round_and_voids(hands, ctx.round, tracker_known_voids(ctx.tracker));
+    let root_seat = ctx.seat.index() as u8;
+    let legal = state.legal_mask(root_seat);
+    let public_alive = cards_to_mask(root_public_alive);
+
+    let mut arena = IsArena::new();
+    let Some(node_idx) = arena.alloc_node(0, IS_NO_IDX) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !arena.expand_internal_node(
+        node_idx,
+        &state,
+        root_seat,
+        legal,
+        public_alive,
+        card_to_bit(pol_card),
+        policy_weight,
+    ) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let avail_mask = so_ismcts_avail_mask(&arena, node_idx, legal, &state);
+    let node = arena.nodes[node_idx as usize];
+    let start = node.first_edge as usize;
+    let end = start + (node.edge_count as usize);
+    let mut expanded = Vec::with_capacity(node.edge_count as usize);
+    let mut selectable = Vec::with_capacity(node.edge_count as usize);
+    for e in &arena.edges[start..end] {
+        let c = card_from_bit(e.card_bit);
+        expanded.push(c);
+        if (avail_mask & (1u64 << e.card_bit)) != 0 {
+            selectable.push(c);
+        }
+    }
+    (expanded, selectable)
 }
 
 /// Advance `cur` from right after `root_seat` played a card until `root_seat`'s next turn
@@ -1759,6 +1910,42 @@ fn advance_to_next_root_turn(
     }
 
     Some(prev_winner)
+}
+
+/// Build the legal, equivalence-deduplicated availability bitmask for `select_so_ismcts_edge`.
+///
+/// Iterates the node's `<= 5` edges in index order (preserving slot 0 `pol_bit` / `PlayNet` top)
+/// and keeps at most one legal edge per *current* equivalence class in `cur` via
+/// `root_equivalence_reps(legal, cur)`.
+///
+/// Prevents both:
+/// 1. Silently banning a tactical node edge (e.g. `9♣` at slot 0 when `8♣` died on Trick 1)
+///    whose current equivalence class has a lower canonical rank (`7♣`).
+/// 2. Splitting visits across two node edges that became equivalent in `cur`.
+#[inline]
+fn so_ismcts_avail_mask(arena: &IsArena, node_idx: u32, legal: u64, cur: &BitState) -> u64 {
+    let node = arena.nodes[node_idx as usize];
+    if node.edge_count == 0 || node.first_edge == IS_NO_IDX || legal == 0 {
+        return 0;
+    }
+    let start = node.first_edge as usize;
+    let end = start + (node.edge_count as usize);
+    let reps = root_equivalence_reps(legal, cur);
+    let mut seen_classes = 0u64;
+    let mut avail_mask = 0u64;
+    for e in &arena.edges[start..end] {
+        let bit = e.card_bit;
+        let bit_mask = 1u64 << bit;
+        if (legal & bit_mask) == 0 {
+            continue;
+        }
+        let class_mask = 1u64 << reps[bit as usize];
+        if (seen_classes & class_mask) == 0 {
+            seen_classes |= class_mask;
+            avail_mask |= bit_mask;
+        }
+    }
+    avail_mask
 }
 
 /// Select an edge at an expanded `IsNode` via Cowling-Powley-Whitehouse SO-ISMCTS PUCT,
@@ -1876,16 +2063,16 @@ fn so_ismcts_descend_from_root_edge(
             }
         }
 
-        let pruned_w = prune_equivalent_mask(legal, &cur);
+        let avail_mask = so_ismcts_avail_mask(arena, child_node_idx, legal, &cur);
         let parent_e = arena.edges[parent_edge_idx as usize];
         let parent_q = if parent_e.visits > 0 {
             parent_e.norm_sum / (parent_e.visits as f32)
         } else {
             0.0
         };
-        let chosen_edge = select_so_ismcts_edge(arena, child_node_idx, pruned_w, c_puct, parent_q)
-            .or_else(|| select_so_ismcts_edge(arena, child_node_idx, legal, c_puct, parent_q));
-        let Some(edge_idx) = chosen_edge else {
+        let Some(edge_idx) =
+            select_so_ismcts_edge(arena, child_node_idx, avail_mask, c_puct, parent_q)
+        else {
             break;
         };
 
@@ -1914,12 +2101,23 @@ fn so_ismcts_descend_from_root_edge(
         && advance_to_next_root_turn(&mut cur, root_seat, mctx, nodes_searched).is_none()
     {
         utility_for_seat(apply_moon_scoring(cur.penalties), root_seat, mctx)
-    } else if w >= 0.999 {
-        nn_leaf_utility(&cur, root_seat, mctx)
     } else {
-        let nn_v = nn_leaf_utility(&cur, root_seat, mctx);
-        let roll_v = rollout_to_round_end(&cur, root_seat, mctx, nodes_searched);
-        ((1.0 - w) * (roll_v as f32) + w * (nn_v as f32)).round() as i32
+        // Bust-cliff Jensen guard: on match rounds where remaining points can cross 99 -> 100,
+        // `MET(base + E[raw])` flattens the match-ending cliff; use pure rollout instead.
+        let eff_w = if w < 0.999 && is_bust_cliff_leaf(&cur, mctx) {
+            0.0
+        } else {
+            w
+        };
+        if eff_w <= 0.0 {
+            rollout_to_round_end(&cur, root_seat, mctx, nodes_searched)
+        } else if eff_w >= 0.999 {
+            nn_leaf_utility(&cur, root_seat, mctx)
+        } else {
+            let nn_v = nn_leaf_utility(&cur, root_seat, mctx);
+            let roll_v = rollout_to_round_end(&cur, root_seat, mctx, nodes_searched);
+            ((1.0 - eff_w) * (roll_v as f32) + eff_w * (nn_v as f32)).round() as i32
+        }
     };
     let u_norm = (((u - ref_mean) as f32) / norm_scale).clamp(-2.0, 2.0);
 
@@ -1969,24 +2167,6 @@ fn run_so_ismcts_stage2(
         .map(|&idx| stage1_scores[idx])
         .max()
         .unwrap_or(0);
-    let temp = (2 * bp_per_pt).max(120) as f32;
-    let mut root_priors = [0.0f32; 8];
-    let mut p_sum = 0.0f32;
-    for (pos, &idx) in shortlist_reps.iter().enumerate() {
-        let w = (((stage1_scores[idx] - top_s1) as f32) / temp).exp();
-        root_priors[pos] = w;
-        p_sum += w;
-    }
-    if p_sum > 0.0 {
-        for p in &mut root_priors[..k] {
-            *p /= p_sum;
-        }
-    } else {
-        let u = 1.0 / (k as f32);
-        for p in &mut root_priors[..k] {
-            *p = u;
-        }
-    }
 
     let max_tree_depth: u8 = 2;
     let c_puct: f32 = 0.65;
@@ -2040,10 +2220,10 @@ fn run_so_ismcts_stage2(
         let _ = arena.alloc_node(0, IS_NO_IDX);
         arena.nodes[0].first_edge = 0;
         arena.nodes[0].edge_count = k as u16;
-        for (pos, &idx) in shortlist_reps.iter().enumerate() {
+        for &idx in shortlist_reps {
             arena.edges.push(IsEdge {
                 value_sum: 0,
-                prior: root_priors[pos],
+                prior: 0.0,
                 norm_sum: 0.0,
                 visits: 0,
                 avail_visits: 0,
@@ -2191,10 +2371,11 @@ pub(crate) fn run_pimc_search(
         return None;
     }
 
-    // Warm up the one-time MET and PlayNet OnceLocks BEFORE starting the per-move wall-clock
-    // timer so table/weight init never eats into the very first move's think budget.
+    // Warm up the one-time MET, BeliefNet, and PlayNet OnceLocks BEFORE starting the per-move
+    // wall-clock timer so table/weight init never eats into the very first move's think budget.
     let mctx = MatchEvalContext::from_ctx(ctx);
     warm_up_met(&mctx);
+    let _ = belief_net();
     let nn_cfg = NnPlayConfig::from_env();
     if nn_cfg.any_enabled() {
         let _ = play_net();
@@ -2266,17 +2447,16 @@ pub(crate) fn run_pimc_search(
     let bp_per_pt = match_leverage_bp_per_pt(&mctx, root_seat);
 
     // 2. Whole-Trick Bitmask PIMC Search
-    // Compute Stage-1's deadline from `Instant::now()` AFTER any endgame attempt, with a
-    // guaranteed minimum fallback budget (>= 15ms and >= 16 rollout worlds unless external
-    // `limit` expires/cancels) so Stage 1 NEVER runs 0 worlds!
+    // Compute deadlines from `Instant::now()` AFTER any endgame attempt:
+    // - Guarantee at least `min(world_count, 16)` Stage-1 rollout worlds (unless cancelled or
+    //   external `limit` expires) for both Hard and Search.
+    // - In LIVE `SearchLookahead` (`!deterministic && !tried_endgame`), cap Stage 1 at 45% of
+    //   effective move budget so Stage-2 SO-ISMCTS is never starved to 0ms.
     let now = Instant::now();
     let world_count = pimc_world_count(ctx);
-    let min_fallback_worlds = if tried_endgame {
-        world_count.min(16)
-    } else {
-        1
-    };
-    let stage1_ms = if tried_endgame {
+    let is_search_diff = matches!(ctx.difficulty, BotDifficulty::SearchLookahead);
+    let min_fallback_worlds = world_count.min(16);
+    let total_rem_ms = if tried_endgame {
         let elapsed_so_far = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
         cap_ms.saturating_sub(elapsed_so_far).max(15)
     } else {
@@ -2285,7 +2465,25 @@ pub(crate) fn run_pimc_search(
     let cap_deadline = if deterministic {
         None
     } else {
-        Some(now + std::time::Duration::from_millis(stage1_ms as u64))
+        Some(now + std::time::Duration::from_millis(total_rem_ms as u64))
+    };
+    let stage1_deadline = if deterministic {
+        None
+    } else if !tried_endgame && is_search_diff {
+        let eff_ms = match ext_deadline {
+            Some(ext) => {
+                let ext_rem = ext
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32;
+                ext_rem.min(total_rem_ms)
+            }
+            None => total_rem_ms,
+        };
+        let s1_ms = ((eff_ms as u64) * 45 / 100).max(5);
+        Some(now + std::time::Duration::from_millis(s1_ms))
+    } else {
+        cap_deadline
     };
 
     let stage1_should_stop = |done_worlds: usize| -> bool {
@@ -2300,8 +2498,8 @@ pub(crate) fn run_pimc_search(
             return true;
         }
         if done_worlds >= min_fallback_worlds
-            && let Some(cap_dl) = cap_deadline
-            && Instant::now() >= cap_dl
+            && let Some(s1_dl) = stage1_deadline
+            && Instant::now() >= s1_dl
         {
             return true;
         }
@@ -3184,14 +3382,33 @@ pub fn choose_pass_pimc_scored(
     #[cfg(not(target_arch = "wasm32"))]
     let pass_pimc_cap_ms: u64 = if is_search { 120 } else { 60 };
 
+    let pass_start = Instant::now();
+    let ext_deadline = limit.and_then(|l| l.deadline);
     let deadline = if deterministic {
-        limit.and_then(|l| l.deadline)
+        ext_deadline
     } else {
-        let cap_dl = Instant::now() + std::time::Duration::from_millis(pass_pimc_cap_ms);
-        match limit.and_then(|l| l.deadline) {
+        let cap_dl = pass_start + std::time::Duration::from_millis(pass_pimc_cap_ms);
+        match ext_deadline {
             Some(ext) => Some(ext.min(cap_dl)),
             None => Some(cap_dl),
         }
+    };
+    // Reserve Stage 1 to <= 50% of LIVE pass budget (once min-worlds guard is met) so Stage 2
+    // (top-4) and Stage 3 (top-2) always retain budget to refine close pass candidates.
+    let stage1_deadline = if deterministic {
+        None
+    } else {
+        let eff_pass_ms = match ext_deadline {
+            Some(ext) => {
+                let ext_rem = ext
+                    .saturating_duration_since(pass_start)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+                ext_rem.min(pass_pimc_cap_ms)
+            }
+            None => pass_pimc_cap_ms,
+        };
+        Some(pass_start + std::time::Duration::from_millis((eff_pass_ms / 2).max(5)))
     };
     let cancel = limit.and_then(|l| l.cancel);
 
@@ -3289,6 +3506,7 @@ pub fn choose_pass_pimc_scored(
     };
 
     // Stage 1: evaluate all <= 16 candidates on the exact same CRN deals
+    let min_s1_worlds = stage1_worlds.min(16);
     let mut s1_done = 0usize;
     for _ in 0..stage1_worlds {
         if let Some(c) = cancel
@@ -3298,6 +3516,12 @@ pub fn choose_pass_pimc_scored(
         }
         if let Some(dl) = deadline
             && Instant::now() >= dl
+        {
+            break;
+        }
+        if s1_done >= min_s1_worlds
+            && let Some(s1_dl) = stage1_deadline
+            && Instant::now() >= s1_dl
         {
             break;
         }
@@ -3312,7 +3536,7 @@ pub fn choose_pass_pimc_scored(
     }
 
     // Min-world guard: never decide from fewer than `min(stage1_worlds, 16)` worlds
-    if s1_done < stage1_worlds.min(16) {
+    if s1_done < min_s1_worlds {
         return None;
     }
 
@@ -6216,5 +6440,237 @@ mod tests {
             card_to_bit(Card::new(Rank::Ace, Suit::Hearts)),
             "at sole_pts == 4 && my_cnt <= 11, rollout policy must not feed A♥ to sole taker"
         );
+    }
+
+    #[test]
+    fn r9_so_ismcts_avail_mask_preserves_slot0_and_dedups_classes() {
+        // Counterexample: North holds {2♣, 5♣, 7♣, 9♣, K♣, A♣}.
+        // At root (`public_alive`), 8♣ was alive, so 7♣ and 9♣ had distinct public reps.
+        // On Trick 1, 8♣ was played (so 8♣ is NOT in `cur.all_hands_mask()`).
+        // On Trick 2, East leads 10♣ -> pol_bit = 9♣ (slot 0!).
+        let north_clubs = cards_to_mask(&[
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Five, Suit::Clubs),
+            Card::new(Rank::Seven, Suit::Clubs),
+            Card::new(Rank::Nine, Suit::Clubs),
+            Card::new(Rank::King, Suit::Clubs),
+            Card::new(Rank::Ace, Suit::Clubs),
+        ]);
+        let st_trick2 = BitState {
+            hands: [
+                north_clubs,
+                cards_to_mask(&[
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Jack, Suit::Clubs),
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Four, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Clubs),
+                    Card::new(Rank::Queen, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                    Card::new(Rank::Seven, Suit::Diamonds),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Eight, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Diamonds),
+                    Card::new(Rank::Ten, Suit::Diamonds),
+                    Card::new(Rank::Jack, Suit::Diamonds),
+                    Card::new(Rank::Queen, Suit::Diamonds),
+                    Card::new(Rank::King, Suit::Diamonds),
+                ]),
+            ],
+            trick_cards: [
+                (1, card_to_bit(Card::new(Rank::Ten, Suit::Clubs))),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+            trick_len: 1,
+            trick_leader: 1,
+            trick_lead_suit: 0,
+            trick_winner: 1,
+            trick_win_rank: 8, // 10♣
+            trick_pts: 0,
+            hearts_broken: false,
+            is_first_trick: false,
+            penalties: [0; 4],
+            known_voids: [0; 4],
+        };
+        let eight_c = card_to_bit(Card::new(Rank::Eight, Suit::Clubs));
+        let nine_c = card_to_bit(Card::new(Rank::Nine, Suit::Clubs));
+        let seven_c = card_to_bit(Card::new(Rank::Seven, Suit::Clubs));
+        let king_c = card_to_bit(Card::new(Rank::King, Suit::Clubs));
+        let ace_c = card_to_bit(Card::new(Rank::Ace, Suit::Clubs));
+
+        // 8♣ was alive at Trick 1 root, plus all current alive cards + 10♣ on trick.
+        let public_alive = st_trick2.all_hands_mask()
+            | (1u64 << card_to_bit(Card::new(Rank::Ten, Suit::Clubs)))
+            | (1u64 << eight_c);
+        assert_eq!(
+            st_trick2.all_hands_mask() & (1u64 << eight_c),
+            0,
+            "8♣ must already be played on Trick 1"
+        );
+
+        let legal = st_trick2.legal_mask(0);
+        let mut arena = IsArena::new();
+        let node_idx = arena.alloc_node(0, IS_NO_IDX).expect("alloc");
+        assert!(arena.expand_internal_node(
+            node_idx,
+            &st_trick2,
+            0,
+            legal,
+            public_alive,
+            nine_c,
+            0.0
+        ));
+        let node = arena.nodes[node_idx as usize];
+        let start = node.first_edge as usize;
+        assert_eq!(arena.edges[start].card_bit, nine_c, "9♣ must occupy slot 0");
+
+        let avail = so_ismcts_avail_mask(&arena, node_idx, legal, &st_trick2);
+        assert_ne!(
+            avail & (1u64 << nine_c),
+            0,
+            "9♣ (slot 0) must remain selectable after 8♣ died on Trick 1"
+        );
+        assert_eq!(
+            avail & (1u64 << seven_c),
+            0,
+            "7♣ (equivalent to 9♣ in cur) must not split visits with slot-0 9♣"
+        );
+        assert!(
+            ((avail & (1u64 << king_c)) == 0) || ((avail & (1u64 << ace_c)) == 0),
+            "equivalent K♣ and A♣ must not both be active in avail_mask"
+        );
+
+        let picked = select_so_ismcts_edge(&mut arena, node_idx, avail, 0.65, 0.0)
+            .expect("select_so_ismcts_edge must pick an edge");
+        assert_eq!(
+            arena.edges[picked as usize].card_bit, nine_c,
+            "first PUCT selection must pick slot-0 9♣"
+        );
+    }
+
+    #[test]
+    fn r9_compact_is_obs_key_18bit_tactical_separation_and_bust_cliff_guard() {
+        let mctx_r1 = MatchEvalContext {
+            base_scores: [0; 4],
+            min_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+            root_seat: 0,
+            qs_known_holder: None,
+        };
+        let mctx_match_safe = MatchEvalContext {
+            base_scores: [40, 50, 55, 60],
+            ..mctx_r1
+        };
+        let mctx_match_cliff = MatchEvalContext {
+            base_scores: [60, 80, 75, 70],
+            bust_relevant: true,
+            ..mctx_r1
+        };
+
+        // 10♠ vs K♠ lead while holding Q♠ (both cannot duck Q♠, same lead suit/len/dirty!)
+        let base_spade = BitState {
+            hands: [
+                cards_to_mask(&[
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                ]),
+                cards_to_mask(&[Card::new(Rank::Three, Suit::Hearts)]),
+                cards_to_mask(&[
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                ]),
+                cards_to_mask(&[
+                    Card::new(Rank::Six, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                ]),
+            ],
+            trick_cards: [
+                (1, card_to_bit(Card::new(Rank::Ten, Suit::Spades))),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+            trick_len: 1,
+            trick_leader: 1,
+            trick_lead_suit: 2,
+            trick_winner: 1,
+            trick_win_rank: 8, // 10♠
+            trick_pts: 0,
+            hearts_broken: false,
+            is_first_trick: false,
+            penalties: [0, 0, 0, 0],
+            known_voids: [0; 4],
+        };
+        let mut ks_lead = base_spade;
+        ks_lead.trick_cards[0] = (1, card_to_bit(Card::new(Rank::King, Suit::Spades)));
+        ks_lead.trick_win_rank = 11; // K♠
+        assert_ne!(
+            compact_is_obs_key(&base_spade, 0, 1, base_spade.legal_mask(0), &mctx_r1),
+            compact_is_obs_key(&ks_lead, 0, 1, ks_lead.legal_mask(0), &mctx_r1),
+            "10♠ lead vs K♠ lead must produce distinct 18-bit obs_keys"
+        );
+
+        // cur_winner_rel: shooter (seat 1) vs fellow defender (seat 2) winning Trick 2
+        let mut st_w1 = base_spade;
+        st_w1.trick_len = 2;
+        st_w1.trick_winner = 1;
+        let mut st_w2 = st_w1;
+        st_w2.trick_winner = 2;
+        assert_ne!(
+            compact_is_obs_key(&st_w1, 0, 1, st_w1.legal_mask(0), &mctx_r1),
+            compact_is_obs_key(&st_w2, 0, 1, st_w2.legal_mask(0), &mctx_r1),
+            "distinct current trick winners must produce distinct obs_keys"
+        );
+
+        // qs_still_alive bit
+        let mut st_no_qs = base_spade;
+        st_no_qs.hands[0] = cards_to_mask(&[
+            Card::new(Rank::Jack, Suit::Spades),
+            Card::new(Rank::Two, Suit::Hearts),
+        ]);
+        assert_ne!(
+            compact_is_obs_key(&base_spade, 0, 1, base_spade.legal_mask(0), &mctx_r1),
+            compact_is_obs_key(&st_no_qs, 0, 1, st_no_qs.legal_mask(0), &mctx_r1),
+            "qs_still_alive must separate Q♠-alive from Q♠-already-played"
+        );
+
+        // is_void_follow bit: forced-win follow (A♠ over 10♠) vs void slough (no spades)
+        let mut st_forced_win = st_no_qs;
+        st_forced_win.hands[0] = cards_to_mask(&[
+            Card::new(Rank::Ace, Suit::Spades),
+            Card::new(Rank::Two, Suit::Hearts),
+        ]);
+        let mut st_void = st_no_qs;
+        st_void.hands[0] = cards_to_mask(&[
+            Card::new(Rank::Two, Suit::Diamonds),
+            Card::new(Rank::Two, Suit::Hearts),
+        ]);
+        assert_ne!(
+            compact_is_obs_key(&st_forced_win, 0, 1, st_forced_win.legal_mask(0), &mctx_r1),
+            compact_is_obs_key(&st_void, 0, 1, st_void.legal_mask(0), &mctx_r1),
+            "is_void_follow must separate forced-win follow from void off-suit slough"
+        );
+
+        // Bust-cliff leaf guard
+        // base_spade has Q♠ (13) + 6 hearts (6) = 19 rem_pts.
+        // Round 1 -> false; [40,50,55,60] + 19 = 79 < 100 -> false; [60,80,75,70] + 19 = 99 < 100 -> false;
+        // add 1 penalty to seat 1 (80 + 1 + 19 = 100) -> true!
+        assert!(!is_bust_cliff_leaf(&base_spade, &mctx_r1));
+        assert!(!is_bust_cliff_leaf(&base_spade, &mctx_match_safe));
+        assert!(!is_bust_cliff_leaf(&base_spade, &mctx_match_cliff));
+        let mut st_cliff = base_spade;
+        st_cliff.penalties[1] = 1;
+        assert!(is_bust_cliff_leaf(&st_cliff, &mctx_match_cliff));
     }
 }
