@@ -454,15 +454,17 @@ fn r9_compact_is_obs_key_18bit_no_tactical_collisions_and_non_peeking() {
 
 #[test]
 fn r9_playnet_moon_calibration_and_cond_rem_conservation() {
-    // Fix 3(a): Exact inverse of 2x positive BCE odds shift (`p_hat = 2p / (1 + p)`).
+    // PlayNet v2 is trained with unweighted moon BCE (`w_pos = 1.0, w_neg = 1.0`), so
+    // `calibrate_playnet_moon_prob` is identity clamped to `[0.0, 1.0]`.
     for &p_true in &[0.0f32, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 0.8, 1.0] {
-        let p_hat = (2.0 * p_true) / (1.0 + p_true);
-        let recovered = calibrate_playnet_moon_prob(p_hat);
+        let recovered = calibrate_playnet_moon_prob(p_true);
         assert!(
-            (recovered - p_true).abs() < 1e-5,
-            "calibration failed for p_true={p_true}: p_hat={p_hat} -> recovered={recovered}"
+            (recovered - p_true).abs() < 1e-6,
+            "v2 identity calibration failed for p_true={p_true}: recovered={recovered}"
         );
     }
+    assert_eq!(calibrate_playnet_moon_prob(-0.2), 0.0);
+    assert_eq!(calibrate_playnet_moon_prob(1.5), 1.0);
 
     // Verify `nn_leaf_utility_for_ctx` applies `calibrate_playnet_moon_prob` to PlayNet's raw output.
     let deck = Deck::shuffled_with_seed(19_050);

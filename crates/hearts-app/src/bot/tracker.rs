@@ -1692,7 +1692,7 @@ impl UnseenTracker {
         out
     }
 
-    fn world_sampler_with_nn_alpha(
+    pub(crate) fn world_sampler_with_nn_alpha(
         &self,
         our_seat: PlayerPosition,
         round: &RoundState,

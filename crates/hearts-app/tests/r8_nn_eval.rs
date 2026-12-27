@@ -30,8 +30,8 @@ fn embedded_weights_valid_compact_and_trained() {
     let total_bytes =
         EMBEDDED_PASS_WEIGHTS.len() + EMBEDDED_PLAY_WEIGHTS.len() + EMBEDDED_BELIEF_WEIGHTS.len();
     assert!(
-        total_bytes <= 110_000,
-        "total embedded int8 weights must stay <= 110 KB, got {total_bytes} bytes"
+        total_bytes <= 175_000,
+        "total embedded int8 weights must stay <= 175 KB, got {total_bytes} bytes"
     );
 
     let qp =

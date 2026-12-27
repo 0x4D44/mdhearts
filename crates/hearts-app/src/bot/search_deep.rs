@@ -184,15 +184,13 @@ impl NnPlayConfig {
     }
 }
 
-/// Undo `PlayNet`'s `2×` positive-class moon BCE training weight (`w_pos = 2.0, w_neg = 1.0`).
+/// Calibrate `PlayNet` moon probability output.
 ///
-/// Training with `w_pos = 2, w_neg = 1` shifts optimal logits by `+ln(2)`, i.e.
-/// `odds_hat = 2 * odds_true`, so `p_hat = 2p / (1 + p)`.
-/// The exact inverse is `p_true = p_hat / (2.0 - p_hat)`.
+/// `PlayNet` v2 is trained with unweighted moon BCE (`w_pos = 1.0, w_neg = 1.0`), so its
+/// sigmoid outputs are directly calibrated probabilities (identity clamped to `[0.0, 1.0]`).
 #[inline]
 pub fn calibrate_playnet_moon_prob(p_hat: f32) -> f32 {
-    let p = p_hat.clamp(0.0, 1.0);
-    (p / (2.0 - p).max(1e-6)).clamp(0.0, 1.0)
+    p_hat.clamp(0.0, 1.0)
 }
 
 /// Analytical Shoot-the-Moon + Match Equity utility for `root_seat` from a calibrated `PlayEval`
@@ -396,7 +394,7 @@ pub(crate) fn nn_leaf_utility(state: &BitState, root_seat: u8, mctx: &MatchEvalC
     if state.all_hands_mask() == 0 || (state.trick_len == 0 && rem_pts == 0) {
         return utility_for_seat(apply_moon_scoring(state.penalties), root_seat, mctx);
     }
-    let mut ev = play_net().eval_bit_state(state, root_seat);
+    let mut ev = play_net().eval_bit_state(state, root_seat, mctx);
     for p in &mut ev.moon_prob_rel {
         *p = calibrate_playnet_moon_prob(*p);
     }
@@ -1359,15 +1357,14 @@ fn choose_policy_card(state: &BitState, seat: u8, legal: u64, mctx: &MatchEvalCo
 // ============================================================================
 
 /// Play out the remainder of the round completely (to trick 13, or until no penalties remain)
-/// using the sharp non-peeking bitmask Hearts policy for all 4 seats, then return exact
-/// terminal Shoot-the-Moon + match-aware utility for `root_seat`.
+/// using the sharp non-peeking bitmask Hearts policy for all 4 seats, returning final raw
+/// penalties `[u8; 4]`.
 #[inline]
-pub(crate) fn rollout_to_round_end(
+pub(crate) fn rollout_raw_penalties(
     state: &BitState,
-    root_seat: u8,
     mctx: &MatchEvalContext,
     nodes: &mut usize,
-) -> i32 {
+) -> [u8; 4] {
     let mut cur = *state;
 
     loop {
@@ -1388,8 +1385,246 @@ pub(crate) fn rollout_to_round_end(
         cur = next;
     }
 
-    let eff = apply_moon_scoring(cur.penalties);
+    cur.penalties
+}
+
+/// Play out the remainder of the round completely (to trick 13, or until no penalties remain)
+/// using the sharp non-peeking bitmask Hearts policy for all 4 seats, then return exact
+/// terminal Shoot-the-Moon + match-aware utility for `root_seat`.
+#[inline]
+pub(crate) fn rollout_to_round_end(
+    state: &BitState,
+    root_seat: u8,
+    mctx: &MatchEvalContext,
+    nodes: &mut usize,
+) -> i32 {
+    let raw = rollout_raw_penalties(state, mctx, nodes);
+    let eff = apply_moon_scoring(raw);
     utility_for_seat(eff, root_seat, mctx)
+}
+
+/// Offline trainer helper: bootstrap variance-reduced expected remaining raw penalties and moon
+/// frequencies from `ctx` across `extra_worlds` belief-sampled worlds (plus the true world with
+/// exact `EndgameSolver` Max^n when `use_exact_endgame` is true).
+///
+/// Returns `(sum_rem_pen_rel, sum_moon_rel, worlds_counted)`.
+/// - When `use_exact_endgame == true` (`<= 5` cards): includes `true_bs` + up to `extra_worlds`
+///   sampled consistent worlds solved via exact Max^n (with rollout fallback on node cap).
+/// - When `use_exact_endgame == false` (`> 5` cards): runs fast bitmask rollouts on up to
+///   `extra_worlds` sampled consistent worlds (caller adds the actual round outcome for `K = extra_worlds + 1`).
+pub fn trainer_bootstrap_play_worlds(
+    ctx: &BotContext<'_>,
+    extra_worlds: usize,
+    use_exact_endgame: bool,
+    seed: u64,
+) -> ([f32; 4], [f32; 4], u32) {
+    let mctx = MatchEvalContext::from_ctx(ctx);
+    let seat = ctx.seat.index() as u8;
+    let known_voids = tracker_known_voids(ctx.tracker);
+    let pen_before = ctx.round.penalty_totals();
+    let mut sampler = ctx
+        .tracker
+        .world_sampler_with_nn_alpha(ctx.seat, ctx.round, 0.0);
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut nodes = 0usize;
+
+    let mut sum_rem = [0.0f32; 4];
+    let mut sum_moon = [0.0f32; 4];
+    let mut count = 0u32;
+
+    if use_exact_endgame {
+        let mut true_hands = [0u64; 4];
+        for s in PlayerPosition::LOOP {
+            true_hands[s.index()] = hand_to_mask(ctx.round.hand(s));
+        }
+        let mut worlds = Vec::with_capacity(1 + extra_worlds);
+        worlds.push(BitState::from_masks_round_and_voids(
+            true_hands,
+            ctx.round,
+            known_voids,
+        ));
+        for _ in 0..extra_worlds {
+            let hands = sampler.sample_masks(&mut rng);
+            worlds.push(BitState::from_masks_round_and_voids(
+                hands,
+                ctx.round,
+                known_voids,
+            ));
+        }
+        let solved = super::endgame::solve_worlds_raw(&worlds, &mctx, 12_000);
+        for (w, res) in worlds.iter().zip(solved) {
+            let final_raw = res.unwrap_or_else(|| rollout_raw_penalties(w, &mctx, &mut nodes));
+            for rel in 0..4 {
+                let abs = ((seat as usize) + rel) & 3;
+                sum_rem[rel] += final_raw[abs].saturating_sub(pen_before[abs]) as f32;
+                if final_raw[abs] == 26 {
+                    sum_moon[rel] += 1.0;
+                }
+            }
+            count += 1;
+        }
+    } else {
+        for _ in 0..extra_worlds {
+            let hands = sampler.sample_masks(&mut rng);
+            let bs = BitState::from_masks_round_and_voids(hands, ctx.round, known_voids);
+            let final_raw = rollout_raw_penalties(&bs, &mctx, &mut nodes);
+            for rel in 0..4 {
+                let abs = ((seat as usize) + rel) & 3;
+                sum_rem[rel] += final_raw[abs].saturating_sub(pen_before[abs]) as f32;
+                if final_raw[abs] == 26 {
+                    sum_moon[rel] += 1.0;
+                }
+            }
+            count += 1;
+        }
+    }
+
+    (sum_rem, sum_moon, count)
+}
+
+/// Offline trainer helper: bootstrap variance-reduced post-pass outcomes across `extra_worlds`
+/// randomly dealt opponent worlds (using `fast_bitmask_pass` + `rollout_raw_penalties`).
+///
+/// Returns `(sum_eff_self, sum_eff_target, sum_moon_self, sum_moon_target, worlds_counted)`.
+pub fn trainer_bootstrap_pass_worlds(
+    rem10_mask: u64,
+    pass3_mask: u64,
+    seat: PlayerPosition,
+    dir: PassingDirection,
+    scores: hearts_core::model::score::ScoreBoard,
+    extra_worlds: usize,
+    seed: u64,
+) -> (f32, f32, f32, f32, u32) {
+    if !dir.requires_selection() || extra_worlds == 0 {
+        return (0.0, 0.0, 0.0, 0.0, 0);
+    }
+    let full_mask = (rem10_mask | pass3_mask) & ((1u64 << 52) - 1);
+    let our_seat = seat.index();
+    let our_seat_u8 = our_seat as u8;
+    let pass_target = dir.target(seat).index();
+
+    let mut opp_seats = [0usize; 3];
+    let mut opp_targets = [0usize; 3];
+    let mut oi = 0usize;
+    for pos in PlayerPosition::LOOP {
+        if pos != seat {
+            opp_seats[oi] = pos.index();
+            opp_targets[oi] = dir.target(pos).index();
+            oi += 1;
+        }
+    }
+
+    let mut unseen = [0u8; 39];
+    let mut ulen = 0usize;
+    for bit in 0..52u8 {
+        if (full_mask & (1u64 << bit)) == 0 && ulen < 39 {
+            unseen[ulen] = bit;
+            ulen += 1;
+        }
+    }
+    if ulen != 39 {
+        return (0.0, 0.0, 0.0, 0.0, 0);
+    }
+
+    let snap = super::snapshot_scores(scores);
+    let base_scores = [
+        scores.score(PlayerPosition::North),
+        scores.score(PlayerPosition::East),
+        scores.score(PlayerPosition::South),
+        scores.score(PlayerPosition::West),
+    ];
+    let base_mctx = MatchEvalContext {
+        base_scores,
+        min_player: snap.min_player.index() as u8,
+        has_strict_leader: snap.has_strict_leader,
+        bust_relevant: snap.max_score.saturating_add(26) >= 100,
+        moon_threat_opponent: None,
+        self_moon_seat: None,
+        root_seat: our_seat_u8,
+        qs_known_holder: if (pass3_mask & QS_MASK) != 0 {
+            Some(pass_target as u8)
+        } else {
+            None
+        },
+    };
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut nodes = 0usize;
+    let mut sum_eff_self = 0.0f32;
+    let mut sum_eff_tgt = 0.0f32;
+    let mut sum_moon_self = 0.0f32;
+    let mut sum_moon_tgt = 0.0f32;
+
+    for _ in 0..extra_worlds {
+        for i in (1..39).rev() {
+            let j = rng.gen_range(0..=i);
+            unseen.swap(i, j);
+        }
+
+        let mut hands = [0u64; 4];
+        hands[our_seat] = full_mask;
+        for k in 0..3 {
+            let mut h = 0u64;
+            for &b in &unseen[k * 13..(k + 1) * 13] {
+                h |= 1u64 << b;
+            }
+            hands[opp_seats[k]] = h;
+        }
+
+        let mut opp_passes = [0u64; 3];
+        for k in 0..3 {
+            opp_passes[k] = fast_bitmask_pass(hands[opp_seats[k]], dir);
+        }
+        hands[our_seat] &= !pass3_mask;
+        for k in 0..3 {
+            hands[opp_seats[k]] &= !opp_passes[k];
+        }
+        hands[pass_target] |= pass3_mask;
+        for k in 0..3 {
+            hands[opp_targets[k]] |= opp_passes[k];
+        }
+
+        let leader = (0..4u8)
+            .find(|&s| (hands[s as usize] & TWO_OF_CLUBS_MASK) != 0)
+            .unwrap_or(0);
+
+        let state = BitState {
+            hands,
+            trick_cards: [(0, 0); 4],
+            trick_len: 0,
+            trick_leader: leader,
+            trick_lead_suit: 0,
+            trick_winner: leader,
+            trick_win_rank: 0,
+            trick_pts: 0,
+            hearts_broken: false,
+            is_first_trick: true,
+            penalties: [0; 4],
+            known_voids: [0; 4],
+        };
+
+        let mut mctx = base_mctx;
+        mctx.self_moon_seat = post_pass_hand_supports_moon(hands[our_seat], &mctx, our_seat_u8)
+            .then_some(our_seat_u8);
+        let raw = rollout_raw_penalties(&state, &mctx, &mut nodes);
+        let eff = apply_moon_scoring(raw);
+        sum_eff_self += eff[our_seat] as f32;
+        sum_eff_tgt += eff[pass_target] as f32;
+        if raw[our_seat] == 26 {
+            sum_moon_self += 1.0;
+        }
+        if raw[pass_target] == 26 {
+            sum_moon_tgt += 1.0;
+        }
+    }
+
+    (
+        sum_eff_self,
+        sum_eff_tgt,
+        sum_moon_self,
+        sum_moon_tgt,
+        extra_worlds as u32,
+    )
 }
 
 // ============================================================================
@@ -1488,11 +1723,12 @@ impl IsArena {
         public_alive: u64,
         pol_bit: u8,
         policy_weight: f32,
+        mctx: &MatchEvalContext,
     ) -> bool {
         let pub_reps = equivalence_reps_for_alive(legal, public_alive);
         let pol_rep = pub_reps[pol_bit as usize];
         let nn_eval = if policy_weight > 0.0 && legal.count_ones() > 1 {
-            Some(play_net().eval_bit_state(cur, root_seat))
+            Some(play_net().eval_bit_state(cur, root_seat, mctx))
         } else {
             None
         };
@@ -1828,6 +2064,7 @@ pub fn so_ismcts_expand_and_selectable_cards(
     let legal = state.legal_mask(root_seat);
     let public_alive = cards_to_mask(root_public_alive);
 
+    let mctx = MatchEvalContext::from_ctx(ctx);
     let mut arena = IsArena::new();
     let Some(node_idx) = arena.alloc_node(0, IS_NO_IDX) else {
         return (Vec::new(), Vec::new());
@@ -1840,6 +2077,7 @@ pub fn so_ismcts_expand_and_selectable_cards(
         public_alive,
         card_to_bit(pol_card),
         policy_weight,
+        &mctx,
     ) {
         return (Vec::new(), Vec::new());
     }
@@ -2058,6 +2296,7 @@ fn so_ismcts_descend_from_root_edge(
                 public_alive,
                 pol_bit,
                 nn_cfg.policy_weight,
+                mctx,
             ) {
                 break;
             }
@@ -6511,6 +6750,16 @@ mod tests {
         );
 
         let legal = st_trick2.legal_mask(0);
+        let mctx_zero = MatchEvalContext {
+            base_scores: [0; 4],
+            min_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+            root_seat: 0,
+            qs_known_holder: None,
+        };
         let mut arena = IsArena::new();
         let node_idx = arena.alloc_node(0, IS_NO_IDX).expect("alloc");
         assert!(arena.expand_internal_node(
@@ -6520,7 +6769,8 @@ mod tests {
             legal,
             public_alive,
             nine_c,
-            0.0
+            0.0,
+            &mctx_zero,
         ));
         let node = arena.nodes[node_idx as usize];
         let start = node.first_edge as usize;

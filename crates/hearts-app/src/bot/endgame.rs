@@ -2603,6 +2603,42 @@ fn live_world_node_cap(
 
 pub struct EndgameSolver;
 
+/// Solve a batch of perfect-information `BitState` worlds sharing the same `mctx` to exact Max^n
+/// equilibrium final raw penalties `[u8; 4]` (bounded by `node_cap` per world), reusing the
+/// thread-local `EndgameTT` across worlds. Used by the offline `nn_trainer` for exact endgame
+/// bootstrapping at `<= 5` cards.
+pub(crate) fn solve_worlds_raw(
+    worlds: &[BitState],
+    mctx: &MatchEvalContext,
+    node_cap: usize,
+) -> Vec<Option<[u8; 4]>> {
+    if worlds.is_empty() {
+        return Vec::new();
+    }
+    warm_up_met(mctx);
+    let rem_pts = worlds[0].remaining_penalty_points();
+    let lin_met = LinearMet::try_build(mctx, worlds[0].penalties, rem_pts);
+    let mut out = Vec::with_capacity(worlds.len());
+    ENDGAME_TT.with(|cell| {
+        let mut tt = cell.borrow_mut();
+        tt.begin_search();
+        for w in worlds {
+            let mut sctx = WorldSolverCtx {
+                mctx: *mctx,
+                lin_met,
+                deadline: None,
+                cancel: None,
+                nodes: 0,
+                node_cap,
+                tt_hits: 0,
+                killers: [[NO_MOVE; 4]; 40],
+            };
+            out.push(solve_maxn(w, &mut sctx, &mut tt, 0));
+        }
+    });
+    out
+}
+
 impl EndgameSolver {
     /// Solve the endgame via fair PIMC across `K` sampled worlds (Common Random Numbers).
     /// Returns `None` if not in endgame, disabled, timed out before solving any world, or empty legal.
