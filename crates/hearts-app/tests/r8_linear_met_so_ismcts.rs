@@ -10,13 +10,45 @@ use hearts_core::model::round::{RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
 use hearts_core::model::trick::Trick;
+use std::ffi::OsString;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, OnceLock};
 use web_time::{Duration, Instant};
 
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::remove_var(key);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 }
 
 #[test]
@@ -55,11 +87,8 @@ fn r8_met_opp_min_74_sum_to_one_and_monotonicity() {
 
 #[test]
 fn r8_so_ismcts_search_non_cheating_determinism_and_cancel() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let prev_det = std::env::var_os("MDH_HARD_DETERMINISTIC");
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
 
     // Play 3 tricks forward on a real deal so North has 10 cards (midgame SO-ISMCTS territory).
     let deck = Deck::shuffled_with_seed(19_050);
@@ -149,25 +178,12 @@ fn r8_so_ismcts_search_non_cheating_determinism_and_cancel() {
         cancel: Some(&cancel),
     };
     assert!(PlayPlannerHard::choose_with_limit(&legal, &ctx_a, Some(&limit)).is_none());
-
-    if let Some(prev) = prev_det {
-        unsafe {
-            std::env::set_var("MDH_HARD_DETERMINISTIC", prev);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        }
-    }
 }
 
 #[test]
 fn r8_pass_pimc_moon_gift_hazard_avoids_handing_three_high_hearts() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let prev_det = std::env::var_os("MDH_HARD_DETERMINISTIC");
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
 
     // North holds A♥, K♥, Q♥ + 3 low hearts + K♣, Q♣, 4♣ + K♦, 5♦, 2♠, 3♠.
     // Compare passing the moon-gift triple {A♥, K♥, Q♥} vs the safer mixed triple {A♥, K♣, K♦}
@@ -234,16 +250,6 @@ fn r8_pass_pimc_moon_gift_hazard_avoids_handing_three_high_hearts() {
     let picked =
         choose_pass_pimc_scored(&ctx, &[(moon_gift, 0), (safer_pass, 0)], None).expect("pass pimc");
 
-    if let Some(prev) = prev_det {
-        unsafe {
-            std::env::set_var("MDH_HARD_DETERMINISTIC", prev);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        }
-    }
-
     assert_eq!(
         picked, safer_pass,
         "Pass PIMC moon-gift hazard must avoid handing A♥+K♥+Q♥ to one opponent"
@@ -252,11 +258,8 @@ fn r8_pass_pimc_moon_gift_hazard_avoids_handing_three_high_hearts() {
 
 #[test]
 fn r8_linearized_match_endgame_solves_within_live_cap() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let prev_det = std::env::var_os("MDH_HARD_DETERMINISTIC");
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _det = EnvVarGuard::remove("MDH_HARD_DETERMINISTIC");
 
     // Play 8 tricks forward on a real deal -> 5-card endgame on a non-bust match round.
     let deck = Deck::shuffled_with_seed(20_002);
@@ -294,16 +297,6 @@ fn r8_linearized_match_endgame_solves_within_live_cap() {
         cancel: None,
     };
     let chosen = PlayPlannerHard::choose_with_limit(&legal, &ctx, Some(&limit));
-
-    if let Some(prev) = prev_det {
-        unsafe {
-            std::env::set_var("MDH_HARD_DETERMINISTIC", prev);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        }
-    }
 
     assert!(
         chosen.is_some_and(|c| legal.contains(&c)),

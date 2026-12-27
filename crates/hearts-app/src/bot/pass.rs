@@ -73,13 +73,18 @@ const NN_INJECT_MAX_GAP: i32 = 9_000;
 /// so attenuating to `0.30x` (~`0.105` at default `0.35`) captures `PassNet`'s positional
 /// upgrade while preserving crisp tactical heuristics.
 const NORMAL_NN_BLEND_SCALE: f32 = 0.30;
-/// Read `MDH_NN_PASS_WEIGHT` (`f32 >= 0.0`, `0.0` disables `PassNet` completely).
+#[inline]
+fn parse_nn_pass_weight(raw: &str) -> f32 {
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => v.clamp(0.0, 10.0),
+        _ => DEFAULT_NN_PASS_WEIGHT,
+    }
+}
+
+/// Read `MDH_NN_PASS_WEIGHT` (`f32` in `0.0..=10.0`, `0.0` disables `PassNet` completely).
 pub(crate) fn nn_pass_weight() -> f32 {
     match std::env::var("MDH_NN_PASS_WEIGHT") {
-        Ok(raw) => match raw.trim().parse::<f32>() {
-            Ok(v) if v.is_finite() && v >= 0.0 => v,
-            _ => DEFAULT_NN_PASS_WEIGHT,
-        },
+        Ok(raw) => parse_nn_pass_weight(&raw),
         Err(_) => DEFAULT_NN_PASS_WEIGHT,
     }
 }
@@ -1993,5 +1998,20 @@ mod tests {
             s1 > s2,
             "in-window #1 cross-mode triple ({s1}) must strictly outscore out-of-window #2 ({s2})"
         );
+    }
+
+    #[test]
+    fn r9_nn_pass_weight_clamps_extreme_and_rejects_invalid() {
+        assert_eq!(parse_nn_pass_weight("1e30"), 10.0);
+        assert_eq!(parse_nn_pass_weight("12.5"), 10.0);
+        assert_eq!(parse_nn_pass_weight("10.0"), 10.0);
+        assert_eq!(parse_nn_pass_weight("2.25"), 2.25);
+        assert_eq!(parse_nn_pass_weight(" 0.0 "), 0.0);
+        assert_eq!(parse_nn_pass_weight("-1.0"), DEFAULT_NN_PASS_WEIGHT);
+        assert_eq!(parse_nn_pass_weight("NaN"), DEFAULT_NN_PASS_WEIGHT);
+        assert_eq!(parse_nn_pass_weight("inf"), DEFAULT_NN_PASS_WEIGHT);
+        assert_eq!(parse_nn_pass_weight("-inf"), DEFAULT_NN_PASS_WEIGHT);
+        assert_eq!(parse_nn_pass_weight("1e40"), DEFAULT_NN_PASS_WEIGHT);
+        assert_eq!(parse_nn_pass_weight(""), DEFAULT_NN_PASS_WEIGHT);
     }
 }

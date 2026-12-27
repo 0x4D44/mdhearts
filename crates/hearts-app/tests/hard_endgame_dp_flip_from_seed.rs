@@ -1,6 +1,56 @@
 use hearts_app::bot::{BotDifficulty, PlayPlannerHard};
 use hearts_app::controller::GameController;
 use hearts_core::model::player::PlayerPosition;
+use std::ffi::OsString;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::remove_var(key);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+fn endgame_boost_guards() -> [EnvVarGuard; 7] {
+    [
+        EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1"),
+        EnvVarGuard::set("MDH_HARD_TEST_STEPS", "120"),
+        EnvVarGuard::set("MDH_HARD_CONT_FEED_PERPEN", "0"),
+        EnvVarGuard::set("MDH_HARD_CONT_CAP", "1200"),
+        EnvVarGuard::set("MDH_HARD_NEXT2_FEED_PERPEN", "400"),
+        EnvVarGuard::set("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60"),
+        EnvVarGuard::set("MDH_HARD_CTRL_HANDOFF_PEN", "150"),
+    ]
+}
 
 fn autoplay_to_small_endgame(controller: &mut GameController, seat: PlayerPosition) {
     // Resolve passes if any
@@ -41,11 +91,10 @@ fn autoplay_to_small_endgame(controller: &mut GameController, seat: PlayerPositi
 #[test]
 #[ignore]
 fn hard_endgame_dp_flip_from_seed_1983_west() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Deterministic caps for stability
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "120");
     let seat = PlayerPosition::West;
     let mut controller = GameController::new_with_seed(Some(1983), PlayerPosition::North);
     controller.set_bot_difficulty(BotDifficulty::FutureHard);
@@ -54,51 +103,33 @@ fn hard_endgame_dp_flip_from_seed_1983_west() {
     assert!(!legal.is_empty());
     let ctx = controller.bot_context(seat);
     // Apply endgame-only env boosts to surface DP effect deterministically
-    unsafe {
-        std::env::set_var("MDH_HARD_CONT_FEED_PERPEN", "0");
-        std::env::set_var("MDH_HARD_CONT_CAP", "1200");
-        std::env::set_var("MDH_HARD_NEXT2_FEED_PERPEN", "400");
-        std::env::set_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60");
-        std::env::set_var("MDH_HARD_CTRL_HANDOFF_PEN", "150");
-    }
+    let _boosts = [
+        EnvVarGuard::set("MDH_HARD_CONT_FEED_PERPEN", "0"),
+        EnvVarGuard::set("MDH_HARD_CONT_CAP", "1200"),
+        EnvVarGuard::set("MDH_HARD_NEXT2_FEED_PERPEN", "400"),
+        EnvVarGuard::set("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60"),
+        EnvVarGuard::set("MDH_HARD_CTRL_HANDOFF_PEN", "150"),
+    ];
     // Toggle DP OFF
-    unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-    }
-    let off = PlayPlannerHard::choose(&legal, &ctx);
+    let off = {
+        let _dp = EnvVarGuard::remove("MDH_HARD_ENDGAME_DP_ENABLE");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
     // Toggle DP ON
-    unsafe {
-        std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
-    }
-    let on = PlayPlannerHard::choose(&legal, &ctx);
+    let on = {
+        let _dp = EnvVarGuard::set("MDH_HARD_ENDGAME_DP_ENABLE", "1");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
     // Require difference; if this proves flaky across toolchains, we will gate with small endgame-only boosts.
     assert_ne!(off, on, "expected DP to flip top choice for seed 1983 west");
-    // Cleanup env
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-        std::env::remove_var("MDH_HARD_CONT_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_CONT_CAP");
-        std::env::remove_var("MDH_HARD_NEXT2_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN");
-        std::env::remove_var("MDH_HARD_CTRL_HANDOFF_PEN");
-    }
 }
 
 #[test]
 #[ignore]
 fn hard_endgame_dp_flip_from_seed_2120_west() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Deterministic caps and endgame-only boosts to surface DP effect
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_CONT_FEED_PERPEN", "0");
-        std::env::set_var("MDH_HARD_CONT_CAP", "1200");
-        std::env::set_var("MDH_HARD_NEXT2_FEED_PERPEN", "400");
-        std::env::set_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60");
-        std::env::set_var("MDH_HARD_CTRL_HANDOFF_PEN", "150");
-    }
+    let _env = endgame_boost_guards();
     let seat = PlayerPosition::West;
     let mut controller = GameController::new_with_seed(Some(2120), PlayerPosition::North);
     controller.set_bot_difficulty(BotDifficulty::FutureHard);
@@ -107,40 +138,22 @@ fn hard_endgame_dp_flip_from_seed_2120_west() {
     assert!(!legal.is_empty());
     let ctx = controller.bot_context(seat);
     // Toggle DP OFF
-    unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-    }
-    let off = PlayPlannerHard::choose(&legal, &ctx);
+    let off = {
+        let _dp = EnvVarGuard::remove("MDH_HARD_ENDGAME_DP_ENABLE");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
     // Toggle DP ON
-    unsafe {
-        std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
-    }
-    let on = PlayPlannerHard::choose(&legal, &ctx);
+    let on = {
+        let _dp = EnvVarGuard::set("MDH_HARD_ENDGAME_DP_ENABLE", "1");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
     assert_ne!(off, on, "expected DP to flip top choice for seed 2120 west");
-    // Cleanup env
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-        std::env::remove_var("MDH_HARD_CONT_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_CONT_CAP");
-        std::env::remove_var("MDH_HARD_NEXT2_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN");
-        std::env::remove_var("MDH_HARD_CTRL_HANDOFF_PEN");
-    }
 }
 
 #[test]
 fn hard_endgame_dp_flip_from_seed_2269_east() {
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_CONT_FEED_PERPEN", "0");
-        std::env::set_var("MDH_HARD_CONT_CAP", "1200");
-        std::env::set_var("MDH_HARD_NEXT2_FEED_PERPEN", "400");
-        std::env::set_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60");
-        std::env::set_var("MDH_HARD_CTRL_HANDOFF_PEN", "150");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = endgame_boost_guards();
     let seat = PlayerPosition::East;
     let mut controller = GameController::new_with_seed(Some(2269), PlayerPosition::North);
     controller.set_bot_difficulty(BotDifficulty::FutureHard);
@@ -148,14 +161,14 @@ fn hard_endgame_dp_flip_from_seed_2269_east() {
     let legal = controller.legal_moves(seat);
     assert!(!legal.is_empty());
     let ctx = controller.bot_context(seat);
-    unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-    }
-    let off = PlayPlannerHard::choose(&legal, &ctx);
-    unsafe {
-        std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
-    }
-    let on = PlayPlannerHard::choose(&legal, &ctx);
+    let off = {
+        let _dp = EnvVarGuard::remove("MDH_HARD_ENDGAME_DP_ENABLE");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
+    let on = {
+        let _dp = EnvVarGuard::set("MDH_HARD_ENDGAME_DP_ENABLE", "1");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
 
     // NOTE: Test updated after fixing endgame solver bugs (penalty tracking, minimax perspective,
     // memoization, timeout, belief sampling, moon detection).
@@ -174,30 +187,13 @@ fn hard_endgame_dp_flip_from_seed_2269_east() {
     } else {
         eprintln!("DP converged to same choice (correct solver): {:?}", off);
     }
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-        std::env::remove_var("MDH_HARD_CONT_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_CONT_CAP");
-        std::env::remove_var("MDH_HARD_NEXT2_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN");
-        std::env::remove_var("MDH_HARD_CTRL_HANDOFF_PEN");
-    }
 }
 
 #[test]
 #[ignore]
 fn hard_endgame_dp_flip_from_seed_1052_south() {
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_CONT_FEED_PERPEN", "0");
-        std::env::set_var("MDH_HARD_CONT_CAP", "1200");
-        std::env::set_var("MDH_HARD_NEXT2_FEED_PERPEN", "400");
-        std::env::set_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60");
-        std::env::set_var("MDH_HARD_CTRL_HANDOFF_PEN", "150");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = endgame_boost_guards();
     let seat = PlayerPosition::South;
     let mut controller = GameController::new_with_seed(Some(1052), PlayerPosition::North);
     controller.set_bot_difficulty(BotDifficulty::FutureHard);
@@ -205,42 +201,25 @@ fn hard_endgame_dp_flip_from_seed_1052_south() {
     let legal = controller.legal_moves(seat);
     assert!(!legal.is_empty());
     let ctx = controller.bot_context(seat);
-    unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-    }
-    let off = PlayPlannerHard::choose(&legal, &ctx);
-    unsafe {
-        std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
-    }
-    let on = PlayPlannerHard::choose(&legal, &ctx);
+    let off = {
+        let _dp = EnvVarGuard::remove("MDH_HARD_ENDGAME_DP_ENABLE");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
+    let on = {
+        let _dp = EnvVarGuard::set("MDH_HARD_ENDGAME_DP_ENABLE", "1");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
     assert_ne!(
         off, on,
         "expected DP to flip top choice for seed 1052 south"
     );
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-        std::env::remove_var("MDH_HARD_CONT_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_CONT_CAP");
-        std::env::remove_var("MDH_HARD_NEXT2_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN");
-        std::env::remove_var("MDH_HARD_CTRL_HANDOFF_PEN");
-    }
 }
 
 #[test]
 #[ignore]
 fn search_west_dp_flip_new() {
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_CONT_FEED_PERPEN", "0");
-        std::env::set_var("MDH_HARD_CONT_CAP", "1200");
-        std::env::set_var("MDH_HARD_NEXT2_FEED_PERPEN", "400");
-        std::env::set_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN", "60");
-        std::env::set_var("MDH_HARD_CTRL_HANDOFF_PEN", "150");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = endgame_boost_guards();
     for seed in 0..10000 {
         let seat = PlayerPosition::West;
         let mut controller = GameController::new_with_seed(Some(seed), PlayerPosition::North);
@@ -251,27 +230,17 @@ fn search_west_dp_flip_new() {
             continue;
         }
         let ctx = controller.bot_context(seat);
-        unsafe {
-            std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-        }
-        let off = PlayPlannerHard::choose(&legal, &ctx);
-        unsafe {
-            std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
-        }
-        let on = PlayPlannerHard::choose(&legal, &ctx);
+        let off = {
+            let _dp = EnvVarGuard::remove("MDH_HARD_ENDGAME_DP_ENABLE");
+            PlayPlannerHard::choose(&legal, &ctx)
+        };
+        let on = {
+            let _dp = EnvVarGuard::set("MDH_HARD_ENDGAME_DP_ENABLE", "1");
+            PlayPlannerHard::choose(&legal, &ctx)
+        };
         if off != on {
             println!("west seed {seed} flips: off={off:?} on={on:?}");
             break;
         }
-    }
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-        std::env::remove_var("MDH_HARD_CONT_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_CONT_CAP");
-        std::env::remove_var("MDH_HARD_NEXT2_FEED_PERPEN");
-        std::env::remove_var("MDH_HARD_NEXT2_SELF_CAPTURE_PERPEN");
-        std::env::remove_var("MDH_HARD_CTRL_HANDOFF_PEN");
     }
 }

@@ -8,9 +8,36 @@ use hearts_core::model::rank::Rank;
 use hearts_core::model::round::{RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
-use std::sync::{Mutex, OnceLock};
+use std::ffi::OsString;
+use std::sync::Mutex;
 
-static TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 fn build_round_with_scores(scores: [u32; 4]) -> (RoundState, ScoreBoard) {
     let leader = PlayerPosition::North;
@@ -129,33 +156,19 @@ fn build_round_with_flat_scores_and_round_leader() -> (RoundState, ScoreBoard) {
     (round, scoreboard)
 }
 
-fn set_stage1_env() {
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "160");
-        std::env::set_var("MDH_HARD_PLANNER_LEADER_FEED_NUDGE", "40");
-        std::env::set_var("MDH_HARD_PLANNER_MAX_BASE_FOR_NUDGE", "320");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_NEAR100", "95");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "4");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
+fn stage1_env_guards() -> [EnvVarGuard; 9] {
+    [
+        EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1"),
+        EnvVarGuard::set("MDH_HARD_TEST_STEPS", "160"),
+        EnvVarGuard::set("MDH_HARD_PLANNER_LEADER_FEED_NUDGE", "40"),
+        EnvVarGuard::set("MDH_HARD_PLANNER_MAX_BASE_FOR_NUDGE", "320"),
+        EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_NEAR100", "95"),
+        EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "4"),
+        EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_TRACE", "1"),
         // Disable endgame solver and deep search to test original Hard search behavior
-        std::env::set_var("MDH_ENDGAME_SOLVER_ENABLED", "0");
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0");
-    }
-}
-
-fn clear_stage1_env() {
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_PLANNER_LEADER_FEED_NUDGE");
-        std::env::remove_var("MDH_HARD_PLANNER_MAX_BASE_FOR_NUDGE");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_NEAR100");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_TRACE");
-        std::env::remove_var("MDH_ENDGAME_SOLVER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-    }
+        EnvVarGuard::set("MDH_ENDGAME_SOLVER_ENABLED", "0"),
+        EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "0"),
+    ]
 }
 
 // TODO: Test needs recalibration after CRIT-3 fix (test weight 500→600).
@@ -164,8 +177,8 @@ fn clear_stage1_env() {
 #[test]
 #[ignore]
 fn hard_nudge_prefers_feeding_unique_leader() {
-    let _guard = TEST_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap();
-    set_stage1_env();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = stage1_env_guards();
     let (round, scores) = build_round_with_scores([48, 92, 63, 55]);
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
@@ -188,7 +201,6 @@ fn hard_nudge_prefers_feeding_unique_leader() {
         })
         .collect::<Vec<_>>();
     let choice = PlayPlannerHard::choose(&legal, &ctx).expect("hard choice");
-    clear_stage1_env();
     assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
     let stats = last_stats().expect("stats present after hard choose");
     assert!(stats.planner_nudge_hits >= 1, "expected nudge to fire");
@@ -199,8 +211,8 @@ fn hard_nudge_prefers_feeding_unique_leader() {
 #[test]
 #[ignore]
 fn hard_nudge_uses_round_leader_when_scores_flat() {
-    let _guard = TEST_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap();
-    set_stage1_env();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = stage1_env_guards();
     let (round, scores) = build_round_with_flat_scores_and_round_leader();
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
@@ -223,7 +235,6 @@ fn hard_nudge_uses_round_leader_when_scores_flat() {
         })
         .collect::<Vec<_>>();
     let choice = PlayPlannerHard::choose(&legal, &ctx).expect("hard choice");
-    clear_stage1_env();
     assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
     let stats = last_stats().expect("stats present after hard choose");
 
@@ -248,8 +259,8 @@ fn hard_nudge_uses_round_leader_when_scores_flat() {
 #[test]
 #[ignore]
 fn hard_nudge_skips_when_leader_ambiguous() {
-    let _guard = TEST_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap();
-    set_stage1_env();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = stage1_env_guards();
     let (round, scores) = build_round_with_scores([48, 92, 63, 92]);
     let mut tracker = UnseenTracker::new();
     tracker.reset_for_round(&round);
@@ -272,7 +283,6 @@ fn hard_nudge_skips_when_leader_ambiguous() {
         })
         .collect::<Vec<_>>();
     let _ = PlayPlannerHard::choose(&legal, &ctx);
-    clear_stage1_env();
     let stats = last_stats().expect("stats present after hard choose");
     assert_eq!(
         stats.planner_nudge_hits, 0,

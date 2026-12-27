@@ -1,13 +1,43 @@
 use hearts_app::controller::GameController;
 use hearts_core::model::player::PlayerPosition;
+use std::ffi::OsString;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 // Updated after P1a heuristics/pass/tracker overhaul: Normal no longer plays buggy Trick-1
 // cards on these seeds. Verify deterministic, legal plays for both Normal and Hard.
 fn assert_deterministic_legal(seed: u64, seat: PlayerPosition) {
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "80");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "80");
+
     let eval = |diff| {
         let mut ctrl = GameController::new_with_seed(Some(seed), PlayerPosition::North);
         ctrl.set_bot_difficulty(diff);
@@ -40,11 +70,6 @@ fn assert_deterministic_legal(seed: u64, seat: PlayerPosition) {
     let h2 = eval(hearts_app::bot::BotDifficulty::FutureHard);
     assert_eq!(n1, n2);
     assert_eq!(h1, h2);
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-    }
 }
 
 #[test]

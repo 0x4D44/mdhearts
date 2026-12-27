@@ -2843,7 +2843,7 @@ fn format_thinking_hint(seat: &str, elapsed_secs: u64, max_duration: Option<Dura
         Some(limit) if !limit.is_zero() && limit < Duration::from_secs(1) => {
             format!(
                 "{seat} is thinking... {elapsed_secs}s so far. Maximum {}ms.",
-                limit.as_millis()
+                limit.as_millis().max(1)
             )
         }
         Some(limit) if !limit.is_zero() => {
@@ -2861,7 +2861,7 @@ fn think_limit_menu_item(max_duration: Duration) -> u32 {
         ID_OPTIONS_THINK_LIMIT_NONE
     } else if max_duration <= Duration::from_secs(5) {
         ID_OPTIONS_THINK_LIMIT_5
-    } else if max_duration.as_secs() == 15 {
+    } else if max_duration >= Duration::from_secs(15) {
         ID_OPTIONS_THINK_LIMIT_15
     } else {
         ID_OPTIONS_THINK_LIMIT_10
@@ -6345,7 +6345,19 @@ mod worker_tests {
             think_limit_menu_item(Duration::from_secs(15)),
             ID_OPTIONS_THINK_LIMIT_15
         );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_secs(20)),
+            ID_OPTIONS_THINK_LIMIT_15
+        );
+        assert_eq!(
+            think_limit_menu_item(Duration::from_secs(30)),
+            ID_OPTIONS_THINK_LIMIT_15
+        );
 
+        assert_eq!(
+            format_thinking_hint("North", 0, Some(Duration::from_nanos(500))),
+            "North is thinking... 0s so far. Maximum 1ms."
+        );
         assert_eq!(
             format_thinking_hint("North", 0, Some(Duration::from_millis(250))),
             "North is thinking... 0s so far. Maximum 250ms."

@@ -354,7 +354,7 @@ impl QuantizedMlp {
         let mut pos = 8usize;
         let mut layers = Vec::with_capacity(num_layers);
         for (layer_idx, &(exp_in, exp_out)) in expected_dims.iter().enumerate() {
-            if pos + 4 > bytes.len() {
+            if bytes.len().saturating_sub(pos) < 4 {
                 return Err(NnFormatError::TruncatedData);
             }
             let in_dim = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
@@ -368,8 +368,16 @@ impl QuantizedMlp {
                 });
             }
 
-            let need = out_dim * 4 + out_dim * 4 + out_dim * in_dim;
-            if pos + need > bytes.len() {
+            let scales_bytes = out_dim.checked_mul(4).ok_or(NnFormatError::TruncatedData)?;
+            let biases_bytes = out_dim.checked_mul(4).ok_or(NnFormatError::TruncatedData)?;
+            let weight_count = out_dim
+                .checked_mul(in_dim)
+                .ok_or(NnFormatError::TruncatedData)?;
+            let need = scales_bytes
+                .checked_add(biases_bytes)
+                .and_then(|n| n.checked_add(weight_count))
+                .ok_or(NnFormatError::TruncatedData)?;
+            if bytes.len().saturating_sub(pos) < need {
                 return Err(NnFormatError::TruncatedData);
             }
 
@@ -381,7 +389,9 @@ impl QuantizedMlp {
                     bytes[pos + 2],
                     bytes[pos + 3],
                 ]);
-                if !val.is_finite() {
+                // Reject extreme finite scales whose int8 dequantization overflows to ±Inf
+                // (e.g. 1e38 * 127 -> Inf -> 0.0 * Inf = NaN in the forward pass).
+                if !val.is_finite() || !(val * 128.0).is_finite() {
                     return Err(NnFormatError::NonFiniteFloat);
                 }
                 scales.push(val);
@@ -403,7 +413,6 @@ impl QuantizedMlp {
                 pos += 4;
             }
 
-            let weight_count = out_dim * in_dim;
             let mut weights = Vec::with_capacity(weight_count);
             for &b in &bytes[pos..pos + weight_count] {
                 weights.push(b as i8);
@@ -425,6 +434,59 @@ impl QuantizedMlp {
 
         Ok(Self { kind, layers })
     }
+}
+
+fn validate_quantized_mlp(
+    q: &QuantizedMlp,
+    expected_kind: u8,
+    expected_dims: &[(usize, usize)],
+) -> Result<(), NnFormatError> {
+    if q.kind != expected_kind {
+        return Err(NnFormatError::UnexpectedKind {
+            expected: expected_kind,
+            got: q.kind,
+        });
+    }
+    if q.layers.len() != expected_dims.len() {
+        return Err(NnFormatError::LayerCountMismatch {
+            expected: expected_dims.len(),
+            got: q.layers.len(),
+        });
+    }
+    for (idx, (layer, &exp)) in q.layers.iter().zip(expected_dims.iter()).enumerate() {
+        if (layer.in_dim, layer.out_dim) != exp {
+            return Err(NnFormatError::DimMismatch {
+                layer: idx,
+                expected: exp,
+                got: (layer.in_dim, layer.out_dim),
+            });
+        }
+        let expected_weights = layer
+            .in_dim
+            .checked_mul(layer.out_dim)
+            .ok_or(NnFormatError::TruncatedData)?;
+        if layer.scales.len() < layer.out_dim
+            || layer.biases.len() < layer.out_dim
+            || layer.weights.len() < expected_weights
+        {
+            return Err(NnFormatError::TruncatedData);
+        }
+        if layer.scales.len() > layer.out_dim
+            || layer.biases.len() > layer.out_dim
+            || layer.weights.len() > expected_weights
+        {
+            return Err(NnFormatError::TrailingData);
+        }
+        if layer
+            .scales
+            .iter()
+            .any(|&s| !s.is_finite() || !(s * 128.0).is_finite())
+            || layer.biases.iter().any(|&b| !b.is_finite())
+        {
+            return Err(NnFormatError::NonFiniteFloat);
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -632,27 +694,7 @@ impl PassNet {
     }
 
     pub fn from_quantized(q: &QuantizedMlp) -> Result<Self, NnFormatError> {
-        if q.kind != MODEL_KIND_PASS {
-            return Err(NnFormatError::UnexpectedKind {
-                expected: MODEL_KIND_PASS,
-                got: q.kind,
-            });
-        }
-        if q.layers.len() != PASS_LAYER_DIMS.len() {
-            return Err(NnFormatError::LayerCountMismatch {
-                expected: PASS_LAYER_DIMS.len(),
-                got: q.layers.len(),
-            });
-        }
-        for (idx, (layer, &exp)) in q.layers.iter().zip(PASS_LAYER_DIMS.iter()).enumerate() {
-            if (layer.in_dim, layer.out_dim) != exp {
-                return Err(NnFormatError::DimMismatch {
-                    layer: idx,
-                    expected: exp,
-                    got: (layer.in_dim, layer.out_dim),
-                });
-            }
-        }
+        validate_quantized_mlp(q, MODEL_KIND_PASS, &PASS_LAYER_DIMS)?;
         Ok(Self {
             mlp: CompiledMlp::from_quantized(q),
         })
@@ -809,6 +851,11 @@ impl PlayStateView {
             state.hands[2].count_ones() as u8,
             state.hands[3].count_ones() as u8,
         ];
+        let (trick_lead_suit, trick_win_rank) = if state.trick_len == 0 {
+            (0, 0)
+        } else {
+            (state.trick_lead_suit, state.trick_win_rank)
+        };
         Self {
             seat,
             my_hand: state.hands[seat as usize],
@@ -817,9 +864,9 @@ impl PlayStateView {
             known_voids: state.known_voids,
             penalties: state.penalties,
             trick_len: state.trick_len,
-            trick_lead_suit: state.trick_lead_suit,
+            trick_lead_suit,
             trick_winner: state.trick_winner,
-            trick_win_rank: state.trick_win_rank,
+            trick_win_rank,
             trick_pts: state.trick_pts,
             hearts_broken: state.hearts_broken,
             is_first_trick: state.is_first_trick,
@@ -1113,27 +1160,7 @@ impl PlayNet {
     }
 
     pub fn from_quantized(q: &QuantizedMlp) -> Result<Self, NnFormatError> {
-        if q.kind != MODEL_KIND_PLAY {
-            return Err(NnFormatError::UnexpectedKind {
-                expected: MODEL_KIND_PLAY,
-                got: q.kind,
-            });
-        }
-        if q.layers.len() != PLAY_LAYER_DIMS.len() {
-            return Err(NnFormatError::LayerCountMismatch {
-                expected: PLAY_LAYER_DIMS.len(),
-                got: q.layers.len(),
-            });
-        }
-        for (idx, (layer, &exp)) in q.layers.iter().zip(PLAY_LAYER_DIMS.iter()).enumerate() {
-            if (layer.in_dim, layer.out_dim) != exp {
-                return Err(NnFormatError::DimMismatch {
-                    layer: idx,
-                    expected: exp,
-                    got: (layer.in_dim, layer.out_dim),
-                });
-            }
-        }
+        validate_quantized_mlp(q, MODEL_KIND_PLAY, &PLAY_LAYER_DIMS)?;
         Ok(Self {
             mlp: CompiledMlp::from_quantized(q),
         })
@@ -1543,27 +1570,7 @@ impl BeliefNet {
     }
 
     pub fn from_quantized(q: &QuantizedMlp) -> Result<Self, NnFormatError> {
-        if q.kind != MODEL_KIND_BELIEF {
-            return Err(NnFormatError::UnexpectedKind {
-                expected: MODEL_KIND_BELIEF,
-                got: q.kind,
-            });
-        }
-        if q.layers.len() != BELIEF_LAYER_DIMS.len() {
-            return Err(NnFormatError::LayerCountMismatch {
-                expected: BELIEF_LAYER_DIMS.len(),
-                got: q.layers.len(),
-            });
-        }
-        for (idx, (layer, &exp)) in q.layers.iter().zip(BELIEF_LAYER_DIMS.iter()).enumerate() {
-            if (layer.in_dim, layer.out_dim) != exp {
-                return Err(NnFormatError::DimMismatch {
-                    layer: idx,
-                    expected: exp,
-                    got: (layer.in_dim, layer.out_dim),
-                });
-            }
-        }
+        validate_quantized_mlp(q, MODEL_KIND_BELIEF, &BELIEF_LAYER_DIMS)?;
         Ok(Self {
             mlp: CompiledMlp::from_quantized(q),
         })
@@ -1706,6 +1713,83 @@ mod tests {
         let f_ctx = extract_play_features(&view_ctx);
         let f_bs = extract_play_features(&view_bs);
         assert_eq!(f_ctx, f_bs);
+    }
+
+    #[test]
+    fn play_state_view_from_bit_state_zeros_stale_trick_fields_when_trick_len_zero() {
+        let deck = Deck::shuffled_with_seed(98765);
+        let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+
+        let mut hands = [0u64; 4];
+        for s in PlayerPosition::LOOP {
+            hands[s.index()] = hand_to_mask(round.hand(s));
+        }
+        let mut bit_state =
+            BitState::from_masks_round_and_voids(hands, &round, tracker_known_voids(&tracker));
+
+        // Play 4 cards to complete Trick 1 so `trick_len` wraps back to 0 while
+        // `BitState` retains the previous trick's `trick_lead_suit`/`trick_win_rank`.
+        for _ in 0..4 {
+            let trick = round.current_trick();
+            let seat =
+                PlayerPosition::from_index((trick.leader().index() + trick.plays().len()) & 3)
+                    .unwrap();
+            let legal = round.legal_cards(seat);
+            let card = legal[0];
+            let was_broken = round.hearts_broken();
+            let pre_plays: Vec<(PlayerPosition, Card)> = round
+                .current_trick()
+                .plays()
+                .iter()
+                .map(|p| (p.position, p.card))
+                .collect();
+            let out = round.play_card(seat, card).unwrap();
+            let (next_bs, _) = bit_state.play_card(seat.index() as u8, card_to_bit(card));
+            bit_state = next_bs;
+            tracker.note_card_played(seat, card);
+            if let Some(lead_suit) = pre_plays.first().map(|p| p.1.suit)
+                && card.suit != lead_suit
+            {
+                tracker.note_void(seat, lead_suit);
+            }
+            if let hearts_core::model::round::PlayOutcome::TrickCompleted { winner, penalties } =
+                out
+            {
+                let mut plays = pre_plays;
+                plays.push((seat, card));
+                tracker.note_trick_completion_with_pre_broken(
+                    &plays,
+                    winner,
+                    penalties,
+                    round.hearts_broken(),
+                    was_broken,
+                );
+            }
+        }
+
+        // Also inject explicit non-zero stale values to guarantee non-Clubs lead is exercised.
+        bit_state.trick_lead_suit = 2;
+        bit_state.trick_win_rank = 11;
+        assert_eq!(bit_state.trick_len, 0);
+
+        let leader = round.current_trick().leader();
+        let ctx = BotContext::new(
+            leader,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::FutureHard,
+        );
+        let view_ctx = PlayStateView::from_ctx(&ctx);
+        let view_bs = PlayStateView::from_bit_state(&bit_state, leader.index() as u8);
+
+        assert_eq!(view_bs.trick_len, 0);
+        assert_eq!(view_bs.trick_lead_suit, 0);
+        assert_eq!(view_bs.trick_win_rank, 0);
+        assert_eq!(view_ctx, view_bs);
     }
 
     #[test]

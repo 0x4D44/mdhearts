@@ -12,9 +12,36 @@ use hearts_core::model::rank::Rank;
 use hearts_core::model::round::{RoundPhase, RoundState};
 use hearts_core::model::score::ScoreBoard;
 use hearts_core::model::suit::Suit;
-use std::sync::{Mutex, OnceLock};
+use std::ffi::OsString;
+use std::sync::Mutex;
 
-static TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 fn empty_round(starting: PlayerPosition) -> RoundState {
     RoundState::from_hands_with_state(
@@ -34,21 +61,16 @@ fn hard_guard_round_leader_saturated_blocks_feed() {
         return;
     }
     // Acquire mutex to prevent parallel test interference with env vars and global stats
-    let _guard = TEST_MUTEX
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Deterministic env + small round cap to force saturation on projected trick outcome.
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_ROUND_CAP", "2");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "1"); // gap guard lenient
-        // Enable Stage 1 logic under feature flags for this test.
-        std::env::set_var("MDH_FEATURE_HARD_STAGE1", "1");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "120");
+    let _trace = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
+    let _cap = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_ROUND_CAP", "2");
+    let _gap = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "1"); // gap guard lenient
+    // Enable Stage 1 logic under feature flags for this test.
+    let _stage1 = EnvVarGuard::set("MDH_FEATURE_HARD_STAGE1", "1");
 
     // Previous trick: hearts, winner = East, collects 4 penalties (H2,H3,H4,HA) -> round leader = East.
     let mut prev = hearts_core::model::trick::Trick::new(PlayerPosition::West);
@@ -121,16 +143,6 @@ fn hard_guard_round_leader_saturated_blocks_feed() {
     );
     let stats = hearts_app::bot::search::last_stats().expect("stats recorded");
     assert!(stats.scanned >= 1, "expected stats.scanned >= 1");
-
-    // Cleanup env
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_TRACE");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_ROUND_CAP");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN");
-        std::env::remove_var("MDH_FEATURE_HARD_STAGE1");
-    }
 }
 
 #[test]
@@ -139,20 +151,15 @@ fn hard_flat_scores_uses_round_leader_penalties_gt0() {
         return;
     }
     // Acquire mutex to prevent parallel test interference with env vars and global stats
-    let _guard = TEST_MUTEX
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Flat match scores; unique round leader with penalties>0 -> effective leader = round leader.
     // Expect: planner nudge can apply (planner_nudge_hits >= 1) when we feed that leader.
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "160");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "1");
-        std::env::set_var("MDH_FEATURE_HARD_STAGE1", "1");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "160");
+    let _trace = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
+    let _gap = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "1");
+    let _stage1 = EnvVarGuard::set("MDH_FEATURE_HARD_STAGE1", "1");
 
     // Build a hearts trick similar to existing nudge tests, with an existing round leader.
     // Previous trick: hearts collected by North (makes North round leader by penalties).
@@ -214,30 +221,20 @@ fn hard_flat_scores_uses_round_leader_penalties_gt0() {
     assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
     let stats = hearts_app::bot::search::last_stats().expect("stats recorded");
     assert!(stats.scanned >= 1, "expected stats.scanned >= 1");
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_TRACE");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN");
-        std::env::remove_var("MDH_FEATURE_HARD_STAGE1");
-    }
 }
 
 #[test]
 #[ignore]
 fn hard_flat_scores_nudge_suppressed_below_min_gap() {
     // Acquire mutex to prevent parallel test interference with env vars and global stats
-    let _guard = TEST_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Flat scores, unique round leader gap=1; with GAP_MIN=4, flat adjustment -> effective min=2; expect gap_below_min.
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "4");
-        std::env::set_var("MDH_FEATURE_HARD_STAGE1", "1");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "120");
+    let _trace = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
+    let _gap = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "4");
+    let _stage1 = EnvVarGuard::set("MDH_FEATURE_HARD_STAGE1", "1");
 
     // Previous trick: Clubs led, East wins; South sloughs exactly one heart -> round leader East with 1 point.
     let mut prev = hearts_core::model::trick::Trick::new(PlayerPosition::West);
@@ -306,30 +303,20 @@ fn hard_flat_scores_nudge_suppressed_below_min_gap() {
         trace.iter().any(|(r, _)| r == "gap_below_min"),
         "trace={trace:?}"
     );
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_TRACE");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN");
-        std::env::remove_var("MDH_FEATURE_HARD_STAGE1");
-    }
 }
 
 #[test]
 #[ignore] // TODO: Stats not being populated - needs investigation (stats present panic)
 fn hard_flat_scores_uses_round_leader_penalties_eq0() {
     // Acquire mutex to prevent parallel test interference with env vars and global stats
-    let _guard = TEST_MUTEX.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Flat scores and zero penalties on the current trick -> nudge suppressed with reason "no_penalties".
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "120");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
-        std::env::set_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "1");
-        std::env::set_var("MDH_FEATURE_HARD_STAGE1", "1");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "120");
+    let _trace = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_TRACE", "1");
+    let _gap = EnvVarGuard::set("MDH_HARD_PLANNER_NUDGE_GAP_MIN", "1");
+    let _stage1 = EnvVarGuard::set("MDH_FEATURE_HARD_STAGE1", "1");
 
     // Current trick: clubs led and followed; South can follow with a low club (no penalties, won't capture).
     let mut current = hearts_core::model::trick::Trick::new(PlayerPosition::North);
@@ -389,26 +376,17 @@ fn hard_flat_scores_uses_round_leader_penalties_eq0() {
         trace.iter().any(|(r, _)| r == "no_penalties"),
         "trace={trace:?}"
     );
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_TRACE");
-        std::env::remove_var("MDH_HARD_PLANNER_NUDGE_GAP_MIN");
-        std::env::remove_var("MDH_FEATURE_HARD_STAGE1");
-    }
 }
 
 #[test]
 fn stage2_avoid_clean_capture_when_over_cap() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Configure a hearts trick where South can either capture (A♥) or lose (2♥).
     // With a small round cap and South already ahead in round totals, capturing should be penalized.
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "80");
-        std::env::set_var("MDH_STAGE2_ROUND_GAP_CAP", "2");
-        std::env::set_var("MDH_FEATURE_HARD_STAGE2", "1");
-    }
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "80");
+    let _cap = EnvVarGuard::set("MDH_STAGE2_ROUND_GAP_CAP", "2");
+    let _stage2 = EnvVarGuard::set("MDH_FEATURE_HARD_STAGE2", "1");
 
     // Previous trick: South already took 1 heart (gap=1 vs others 0).
     let mut prev = hearts_core::model::trick::Trick::new(PlayerPosition::West);
@@ -479,11 +457,4 @@ fn stage2_avoid_clean_capture_when_over_cap() {
     let choice = PlayPlannerHard::choose(&legal, &ctx).expect("hard choice");
     // Expect the non-capturing low heart to avoid exceeding round gap cap.
     assert_eq!(choice, Card::new(Rank::Two, Suit::Hearts));
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-        std::env::remove_var("MDH_STAGE2_ROUND_GAP_CAP");
-        std::env::remove_var("MDH_FEATURE_HARD_STAGE2");
-    }
 }

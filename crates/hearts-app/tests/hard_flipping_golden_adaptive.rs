@@ -1,18 +1,47 @@
 use hearts_app::controller::GameController;
 use hearts_core::model::player::PlayerPosition;
+use std::ffi::OsString;
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 // Updated after P1a heuristics/pass/tracker overhaul: old Trick-1 goldens (10♠/3♠) reflected
 // buggy Round-1 passing and follow-suit scoring. Verify legality and determinism under
 // adaptive + third-branch + sampling toggles.
 fn check_seed_adaptive(seed: u64, seat: PlayerPosition) {
-    unsafe {
-        std::env::set_var("MDH_HARD_ADAPTIVE", "1");
-        std::env::set_var("MDH_HARD_THIRD_BRANCH", "1");
-        std::env::set_var("MDH_HARD_SAMPLE", "1");
-        std::env::set_var("MDH_HARD_SAMPLE_N", "2");
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "80");
-    }
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _adaptive = EnvVarGuard::set("MDH_HARD_ADAPTIVE", "1");
+    let _third = EnvVarGuard::set("MDH_HARD_THIRD_BRANCH", "1");
+    let _sample = EnvVarGuard::set("MDH_HARD_SAMPLE", "1");
+    let _sample_n = EnvVarGuard::set("MDH_HARD_SAMPLE_N", "2");
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "80");
 
     for diff in [
         hearts_app::bot::BotDifficulty::NormalHeuristic,
@@ -44,15 +73,6 @@ fn check_seed_adaptive(seed: u64, seat: PlayerPosition) {
             "seed {seed} {:?} top must be legal",
             diff
         );
-    }
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_ADAPTIVE");
-        std::env::remove_var("MDH_HARD_THIRD_BRANCH");
-        std::env::remove_var("MDH_HARD_SAMPLE");
-        std::env::remove_var("MDH_HARD_SAMPLE_N");
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
     }
 }
 

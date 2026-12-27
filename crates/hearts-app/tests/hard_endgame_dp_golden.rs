@@ -2,13 +2,45 @@ use hearts_app::bot::{BotDifficulty, PlayPlannerHard};
 use hearts_app::controller::GameController;
 use hearts_core::model::card::Card;
 use hearts_core::model::player::PlayerPosition;
-use std::sync::{Mutex, OnceLock};
+use std::ffi::OsString;
+use std::sync::Mutex;
 
 type FlipResult = (usize, Option<Card>, Option<Card>);
 
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::remove_var(key);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 }
 
 fn compute_flip(seed: u64, seat: PlayerPosition) -> FlipResult {
@@ -48,26 +80,21 @@ fn compute_flip(seed: u64, seat: PlayerPosition) -> FlipResult {
     }
     let ctx = controller.bot_context(seat);
 
-    unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-    }
-    let off = PlayPlannerHard::choose(&legal, &ctx);
-    unsafe {
-        std::env::set_var("MDH_HARD_ENDGAME_DP_ENABLE", "1");
-    }
-    let on = PlayPlannerHard::choose(&legal, &ctx);
-    unsafe {
-        std::env::remove_var("MDH_HARD_ENDGAME_DP_ENABLE");
-    }
+    let off = {
+        let _dp = EnvVarGuard::remove("MDH_HARD_ENDGAME_DP_ENABLE");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
+    let on = {
+        let _dp = EnvVarGuard::set("MDH_HARD_ENDGAME_DP_ENABLE", "1");
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
     (legal.len(), off, on)
 }
 
 fn run_flip_assert(seed: u64, seat: PlayerPosition) {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "160");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "160");
     let (count, off, on) = compute_flip(seed, seat);
     assert!(count > 0, "expected legal moves");
 
@@ -101,11 +128,6 @@ fn run_flip_assert(seed: u64, seat: PlayerPosition) {
             seed, seat, off
         );
     }
-
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
-    }
 }
 
 #[test]
@@ -125,11 +147,9 @@ fn hard_endgame_dp_flip_e1383_default_weights() {
 #[test]
 #[ignore]
 fn search_dp_flips_default() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_HARD_DETERMINISTIC", "1");
-        std::env::set_var("MDH_HARD_TEST_STEPS", "160");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _det = EnvVarGuard::set("MDH_HARD_DETERMINISTIC", "1");
+    let _steps = EnvVarGuard::set("MDH_HARD_TEST_STEPS", "160");
     for seat in [
         PlayerPosition::West,
         PlayerPosition::South,
@@ -143,9 +163,5 @@ fn search_dp_flips_default() {
                 break;
             }
         }
-    }
-    unsafe {
-        std::env::remove_var("MDH_HARD_DETERMINISTIC");
-        std::env::remove_var("MDH_HARD_TEST_STEPS");
     }
 }

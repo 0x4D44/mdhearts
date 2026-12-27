@@ -5,11 +5,35 @@
 use hearts_app::bot::{BotDifficulty, PlayPlannerHard};
 use hearts_app::controller::{AutoplayOutcome, GameController};
 use hearts_core::model::player::PlayerPosition;
-use std::sync::{Mutex, OnceLock};
+use std::ffi::OsString;
+use std::sync::Mutex;
 
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -18,12 +42,10 @@ fn env_lock() -> &'static Mutex<()> {
 
 #[test]
 fn search_deep_produces_valid_move() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "3"); // Fast search
-        std::env::set_var("MDH_SEARCH_TIME_MS", "100"); // Quick timeout
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "3"); // Fast search
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "100"); // Quick timeout
 
     let seed: u64 = 1000;
     let seat = PlayerPosition::North;
@@ -53,12 +75,6 @@ fn search_deep_produces_valid_move() {
 
     let choice = PlayPlannerHard::choose(&legal, &ctx);
 
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-    }
-
     assert!(choice.is_some(), "Deep search should produce a valid move");
     assert!(
         legal.contains(&choice.unwrap()),
@@ -68,11 +84,9 @@ fn search_deep_produces_valid_move() {
 
 #[test]
 fn search_deep_disabled_falls_back_to_shallow() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "0"); // Disabled
-        std::env::set_var("MDH_ENDGAME_SOLVER_ENABLED", "0"); // Also disable endgame
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "0"); // Disabled
+    let _eg = EnvVarGuard::set("MDH_ENDGAME_SOLVER_ENABLED", "0"); // Also disable endgame
 
     let seed: u64 = 1000;
     let seat = PlayerPosition::North;
@@ -98,11 +112,6 @@ fn search_deep_disabled_falls_back_to_shallow() {
 
     let choice = PlayPlannerHard::choose(&legal, &ctx);
 
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_ENDGAME_SOLVER_ENABLED");
-    }
-
     assert!(
         choice.is_some(),
         "Should fall back to shallow search when deep search disabled"
@@ -111,69 +120,62 @@ fn search_deep_disabled_falls_back_to_shallow() {
 
 #[test]
 fn search_deep_respects_max_depth() {
-    let _guard = env_lock().lock().unwrap();
-
-    // Test with depth 2 (shallow)
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "2");
-        std::env::set_var("MDH_SEARCH_TIME_MS", "50");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "50");
 
     let seed: u64 = 1001;
     let seat = PlayerPosition::South;
-    let mut controller = GameController::new_with_seed(Some(seed), seat);
-    controller.set_bot_difficulty(BotDifficulty::SearchLookahead);
 
-    if controller.in_passing_phase() {
-        if let Some(cards) = controller.simple_pass_for(seat) {
-            let _ = controller.submit_pass(seat, cards);
+    // Test with depth 2 (shallow)
+    let choice_depth2 = {
+        let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "2");
+        let mut controller = GameController::new_with_seed(Some(seed), seat);
+        controller.set_bot_difficulty(BotDifficulty::SearchLookahead);
+
+        if controller.in_passing_phase() {
+            if let Some(cards) = controller.simple_pass_for(seat) {
+                let _ = controller.submit_pass(seat, cards);
+            }
+            let _ = controller.submit_auto_passes_for_others(seat);
+            let _ = controller.resolve_passes();
         }
-        let _ = controller.submit_auto_passes_for_others(seat);
-        let _ = controller.resolve_passes();
-    }
 
-    while controller.expected_to_play() != seat {
-        if controller.autoplay_one(seat).is_none() {
-            break;
+        while controller.expected_to_play() != seat {
+            if controller.autoplay_one(seat).is_none() {
+                break;
+            }
         }
-    }
 
-    let legal = controller.legal_moves(seat);
-    let ctx = controller.bot_context(seat);
-    let choice_depth2 = PlayPlannerHard::choose(&legal, &ctx);
+        let legal = controller.legal_moves(seat);
+        let ctx = controller.bot_context(seat);
+        PlayPlannerHard::choose(&legal, &ctx)
+    };
 
     // Test with depth 4 (deeper)
-    unsafe {
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "4");
-    }
+    let choice_depth4 = {
+        let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "4");
+        let mut controller2 = GameController::new_with_seed(Some(seed), seat);
+        controller2.set_bot_difficulty(BotDifficulty::SearchLookahead);
 
-    let mut controller2 = GameController::new_with_seed(Some(seed), seat);
-    controller2.set_bot_difficulty(BotDifficulty::SearchLookahead);
-
-    if controller2.in_passing_phase() {
-        if let Some(cards) = controller2.simple_pass_for(seat) {
-            let _ = controller2.submit_pass(seat, cards);
+        if controller2.in_passing_phase() {
+            if let Some(cards) = controller2.simple_pass_for(seat) {
+                let _ = controller2.submit_pass(seat, cards);
+            }
+            let _ = controller2.submit_auto_passes_for_others(seat);
+            let _ = controller2.resolve_passes();
         }
-        let _ = controller2.submit_auto_passes_for_others(seat);
-        let _ = controller2.resolve_passes();
-    }
 
-    while controller2.expected_to_play() != seat {
-        if controller2.autoplay_one(seat).is_none() {
-            break;
+        while controller2.expected_to_play() != seat {
+            if controller2.autoplay_one(seat).is_none() {
+                break;
+            }
         }
-    }
 
-    let legal2 = controller2.legal_moves(seat);
-    let ctx2 = controller2.bot_context(seat);
-    let choice_depth4 = PlayPlannerHard::choose(&legal2, &ctx2);
-
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-    }
+        let legal2 = controller2.legal_moves(seat);
+        let ctx2 = controller2.bot_context(seat);
+        PlayPlannerHard::choose(&legal2, &ctx2)
+    };
 
     assert!(choice_depth2.is_some(), "Depth 2 should produce valid move");
     assert!(choice_depth4.is_some(), "Depth 4 should produce valid move");
@@ -186,12 +188,10 @@ fn search_deep_respects_max_depth() {
 
 #[test]
 fn search_deep_respects_time_limit() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "10"); // Very deep
-        std::env::set_var("MDH_SEARCH_TIME_MS", "50"); // Very short time limit
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "10"); // Very deep
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "50"); // Very short time limit
 
     let seed: u64 = 1002;
     let seat = PlayerPosition::East;
@@ -219,12 +219,6 @@ fn search_deep_respects_time_limit() {
     let choice = PlayPlannerHard::choose(&legal, &ctx);
     let elapsed = start.elapsed();
 
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-    }
-
     assert!(choice.is_some(), "Should produce move within time limit");
     // Allow 5x the time limit for overhead (50ms limit -> 250ms max)
     assert!(
@@ -240,12 +234,10 @@ fn search_deep_respects_time_limit() {
 
 #[test]
 fn search_deep_deterministic_with_same_position() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "3");
-        std::env::set_var("MDH_SEARCH_TIME_MS", "200");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "3");
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "200");
 
     let seed: u64 = 1003;
     let seat = PlayerPosition::West;
@@ -294,12 +286,6 @@ fn search_deep_deterministic_with_same_position() {
     let ctx2 = controller2.bot_context(seat);
     let choice2 = PlayPlannerHard::choose(&legal2, &ctx2);
 
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-    }
-
     assert_eq!(
         choice1, choice2,
         "Deep search should be deterministic for same position"
@@ -312,11 +298,9 @@ fn search_deep_deterministic_with_same_position() {
 
 #[test]
 fn search_deep_for_search_difficulty() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        // SearchLookahead difficulty should use max depth automatically
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SearchLookahead difficulty should use max depth automatically
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
 
     let seed: u64 = 1004;
     let seat = PlayerPosition::North;
@@ -342,20 +326,14 @@ fn search_deep_for_search_difficulty() {
 
     let choice = PlayPlannerHard::choose(&legal, &ctx);
 
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-    }
-
     assert!(choice.is_some(), "SearchLookahead should use deep search");
 }
 
 #[test]
 fn search_deep_not_for_normal_difficulty() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        // Deep search is only for SearchLookahead difficulty by default
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Deep search is only for SearchLookahead difficulty by default
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
 
     let seed: u64 = 1005;
     let seat = PlayerPosition::South;
@@ -382,10 +360,6 @@ fn search_deep_not_for_normal_difficulty() {
         !legal.is_empty(),
         "Normal difficulty should still produce moves (without deep search)"
     );
-
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-    }
 }
 
 // ============================================================================
@@ -394,13 +368,11 @@ fn search_deep_not_for_normal_difficulty() {
 
 #[test]
 fn search_deep_handles_belief_states() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "3");
-        std::env::set_var("MDH_SEARCH_TIME_MS", "200");
-        std::env::set_var("MDH_SEARCH_BELIEF_SAMPLES", "10"); // Use belief sampling
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "3");
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "200");
+    let _samples = EnvVarGuard::set("MDH_SEARCH_BELIEF_SAMPLES", "10"); // Use belief sampling
 
     let seed: u64 = 1006;
     let seat = PlayerPosition::East;
@@ -436,13 +408,6 @@ fn search_deep_handles_belief_states() {
             "Belief-sampled choice should be legal"
         );
     }
-
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-        std::env::remove_var("MDH_SEARCH_BELIEF_SAMPLES");
-    }
 }
 
 // ============================================================================
@@ -451,13 +416,11 @@ fn search_deep_handles_belief_states() {
 
 #[test]
 fn search_deep_with_transposition_table() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "4");
-        std::env::set_var("MDH_SEARCH_TT_SIZE", "10000"); // Large TT
-        std::env::set_var("MDH_SEARCH_TIME_MS", "300");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "4");
+    let _tt = EnvVarGuard::set("MDH_SEARCH_TT_SIZE", "10000"); // Large TT
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "300");
 
     let seed: u64 = 1007;
     let seat = PlayerPosition::West;
@@ -483,13 +446,6 @@ fn search_deep_with_transposition_table() {
 
     let choice = PlayPlannerHard::choose(&legal, &ctx);
 
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TT_SIZE");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-    }
-
     assert!(
         choice.is_some(),
         "Deep search with transposition table should produce valid move"
@@ -498,13 +454,11 @@ fn search_deep_with_transposition_table() {
 
 #[test]
 fn search_deep_with_small_transposition_table() {
-    let _guard = env_lock().lock().unwrap();
-    unsafe {
-        std::env::set_var("MDH_SEARCH_DEEPER_ENABLED", "1");
-        std::env::set_var("MDH_SEARCH_MAX_DEPTH", "3");
-        std::env::set_var("MDH_SEARCH_TT_SIZE", "10"); // Very small TT
-        std::env::set_var("MDH_SEARCH_TIME_MS", "200");
-    }
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _deep = EnvVarGuard::set("MDH_SEARCH_DEEPER_ENABLED", "1");
+    let _depth = EnvVarGuard::set("MDH_SEARCH_MAX_DEPTH", "3");
+    let _tt = EnvVarGuard::set("MDH_SEARCH_TT_SIZE", "10"); // Very small TT
+    let _time = EnvVarGuard::set("MDH_SEARCH_TIME_MS", "200");
 
     let seed: u64 = 1008;
     let seat = PlayerPosition::North;
@@ -529,13 +483,6 @@ fn search_deep_with_small_transposition_table() {
     let ctx = controller.bot_context(seat);
 
     let choice = PlayPlannerHard::choose(&legal, &ctx);
-
-    unsafe {
-        std::env::remove_var("MDH_SEARCH_DEEPER_ENABLED");
-        std::env::remove_var("MDH_SEARCH_MAX_DEPTH");
-        std::env::remove_var("MDH_SEARCH_TT_SIZE");
-        std::env::remove_var("MDH_SEARCH_TIME_MS");
-    }
 
     assert!(
         choice.is_some(),
