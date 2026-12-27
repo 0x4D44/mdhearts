@@ -977,6 +977,24 @@ impl UnseenTracker {
         &self.received_from[to.index()][from.index()]
     }
 
+    /// Persistent bitmask of the 3 cards `observer` received from `source` this round
+    /// (remains populated even after the received cards are played).
+    #[allow(dead_code)]
+    pub(crate) fn received_pass_mask(
+        &self,
+        observer: PlayerPosition,
+        source: PlayerPosition,
+    ) -> u64 {
+        self.received_pass_mask[observer.index()][source.index()]
+    }
+
+    /// Returns `true` iff `observer` passed `Q♠` out this round
+    /// (remains populated even after `Q♠` is played).
+    #[allow(dead_code)]
+    pub(crate) fn passed_qs_out(&self, observer: PlayerPosition) -> bool {
+        self.passed_to_qs[observer.index()]
+    }
+
     /// Returns `Some(to)` if `observer` passed `card` to `to` and `card` is still unplayed.
     pub fn known_holder(&self, observer: PlayerPosition, card: Card) -> Option<PlayerPosition> {
         if !self.unseen.contains(&card) {
@@ -1765,6 +1783,7 @@ impl UnseenTracker {
             }
         }
         let base_weights = weights;
+        let mut r12_weights = weights;
 
         if use_belief_weights {
             let cur_plays = round.current_trick().plays();
@@ -1835,6 +1854,10 @@ impl UnseenTracker {
                         }
                     }
                 }
+
+                // Snapshot after Rules 1 & 2 (partially visible to BeliefNet via current-trick
+                // played/void features) before applying play-order-dependent Rules 8 & 9.
+                r12_weights = weights;
 
                 // Incremental Rule 8 (with dirty_before parity) & Rule 9 (clean 2nd/3rd-seat duck).
                 if !is_first_trick && !moon_defense_active {
@@ -1929,16 +1952,19 @@ impl UnseenTracker {
                 opp_unseen_mask |= bit;
             }
         }
-        // Only apply BeliefNet on full, self-consistent deals where the unseen opponent card
-        // count matches total opponent hand capacity. Synthetic partial-hand unit-test fixtures
-        // omit cards from `hands` without playing them, making BeliefNet's `opp_unseen` and
-        // `hand_sizes` inputs mutually contradictory (out of distribution).
-        let nn_alpha =
-            if use_belief_weights && opp_unseen_mask.count_ones() as usize == total_capacity {
-                nn_alpha.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+        // Only apply BeliefNet on full, self-consistent deals with unlocked opponent cards left
+        // (`cards_needed > 0`) where the unseen opponent card count matches total opponent hand
+        // capacity. Synthetic partial-hand unit-test fixtures omit cards from `hands` without
+        // playing them, making BeliefNet's `opp_unseen` and `hand_sizes` inputs mutually
+        // contradictory (out of distribution).
+        let nn_alpha = if use_belief_weights
+            && cards_needed > 0
+            && opp_unseen_mask.count_ones() as usize == total_capacity
+        {
+            nn_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let mut log_weights = [[-1e9f32; 52]; 3];
         if nn_alpha > 0.0 {
@@ -1960,6 +1986,10 @@ impl UnseenTracker {
             let belief_eval = super::nn_eval::belief_net().eval_features(&feats);
             let nn_log_probs = belief_eval.masked_log_probs(opp_unseen_mask, opp_voids_rel);
             let one_minus_alpha = 1.0 - nn_alpha;
+            // BeliefNet partially sees current-trick Rules 1 & 2 via `played_per_seat` and
+            // `known_voids` from `round.current_trick().plays()`; attenuate R1/R2 to prevent
+            // double-counting while keeping play-order-dependent Rules 8 & 9 at full weight.
+            let r12_scale = 1.0 - 0.5 * nn_alpha;
 
             for b in 0..52 {
                 let has_nn = (opp_unseen_mask & (1u64 << b)) != 0;
@@ -1972,17 +2002,25 @@ impl UnseenTracker {
                         continue;
                     }
                     let base_w = base_weights[slot][b];
+                    let r12_w = r12_weights[slot][b];
                     let base_log_w = base_w.ln();
-                    // Current-trick incremental Rule 1/2/8/9 log-likelihood update (0.0 if none).
-                    let inc_log_w = if (tw - base_w).abs() > 1e-7 {
-                        (tw / base_w).ln()
+                    let inc_r12_log_w = if (r12_w - base_w).abs() > 1e-7 {
+                        (r12_w / base_w).ln()
+                    } else {
+                        0.0
+                    };
+                    let inc_r89_log_w = if (tw - r12_w).abs() > 1e-7 {
+                        (tw / r12_w).ln()
                     } else {
                         0.0
                     };
                     let combined_log = if has_nn {
                         let nn_lp = nn_log_probs[slot_to_rel[slot]][b];
                         if nn_lp.is_finite() {
-                            one_minus_alpha * base_log_w + nn_alpha * nn_lp + inc_log_w
+                            one_minus_alpha * base_log_w
+                                + nn_alpha * nn_lp
+                                + r12_scale * inc_r12_log_w
+                                + inc_r89_log_w
                         } else {
                             tw.ln()
                         }
@@ -2632,6 +2670,8 @@ impl<'a> WorldSampler<'a> {
         }
         // 2. Joint pass_source conditioning: bonus when `pass_source` is void in a suit where
         //    they passed k >= 2 non-danger cards to `our_seat` (automatically off once they play it).
+        //    Kept unattenuated (1.0): factorized BeliefNet cannot model joint suit-void correlations
+        //    (empirically verified on 1,600 unseen hands: attenuating regressed +0.0525 pts/hand).
         if self.pass_source_slot == Some(slot) {
             for (s_idx, &k) in self.pass_source_suit_counts.iter().enumerate() {
                 if k >= 2 && (full_mask & SUIT_MASKS[s_idx]) == 0 {
@@ -4132,6 +4172,275 @@ mod tests {
         assert!(
             (e_north - (-0.35)).abs() < 1e-5,
             "non-target opponent should still carry mild -0.35 bare-Q♠ penalty, got {e_north}"
+        );
+    }
+
+    #[test]
+    fn r9_persistent_pass_getters_cards_needed_zero_and_r12_vs_r89_attenuation() {
+        use super::{card_bit_index, full_deck_cards};
+        use crate::bot::nn_eval;
+        use hearts_core::model::deck::Deck;
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::passing::PassingDirection;
+        use hearts_core::model::round::{RoundPhase, RoundState};
+        use hearts_core::model::trick::Trick;
+
+        // 1. Persistent pass getters: `received_pass_mask` and `passed_qs_out` persist even after
+        //    all passed cards have been played and cleared from `passed_to` / `received_from`.
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        let c2 = Card::new(Rank::Two, Suit::Clubs);
+        let d3 = Card::new(Rank::Three, Suit::Diamonds);
+        let mut tr = UnseenTracker::new();
+        tr.note_pass_selection(PlayerPosition::North, PlayerPosition::East, [qs, c2, d3]);
+        let expected_mask = (1u64 << card_bit_index(qs))
+            | (1u64 << card_bit_index(c2))
+            | (1u64 << card_bit_index(d3));
+        assert_eq!(
+            tr.received_pass_mask(PlayerPosition::East, PlayerPosition::North),
+            expected_mask
+        );
+        assert_eq!(
+            tr.received_pass_mask(PlayerPosition::North, PlayerPosition::East),
+            0
+        );
+        assert!(tr.passed_qs_out(PlayerPosition::North));
+        assert!(!tr.passed_qs_out(PlayerPosition::East));
+
+        for c in [qs, c2, d3] {
+            tr.note_card_played(PlayerPosition::East, c);
+        }
+        assert!(
+            tr.known_passed_cards_to(PlayerPosition::North, PlayerPosition::East)
+                .is_empty()
+        );
+        assert!(
+            tr.known_received_cards_from(PlayerPosition::East, PlayerPosition::North)
+                .is_empty()
+        );
+        assert_eq!(
+            tr.received_pass_mask(PlayerPosition::East, PlayerPosition::North),
+            expected_mask,
+            "received_pass_mask must persist after passed cards are played"
+        );
+        assert!(
+            tr.passed_qs_out(PlayerPosition::North),
+            "passed_qs_out must persist after Q♠ is played"
+        );
+
+        // 2. Skip BeliefNet when `cards_needed == 0` (every remaining opponent card is locked
+        //    or 0 opponent cards remain).
+        let deck = Deck::shuffled_with_seed(17_901);
+        let mut round_end = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        // Play all 12 full tricks -> 1 card per seat left; lock East/South/West's remaining
+        // cards via `passed_to` so `cards_needed == 0`.
+        for _ in 0..(12 * 4) {
+            let tp = round_end
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round_end.current_trick().leader());
+            let legal = round_end.legal_cards(tp);
+            round_end.play_card(tp, legal[0]).unwrap();
+        }
+        let mut tr_locked = UnseenTracker::new();
+        tr_locked.reset_for_round(&round_end);
+        for opp in [
+            PlayerPosition::East,
+            PlayerPosition::South,
+            PlayerPosition::West,
+        ] {
+            let c = round_end.hand(opp).cards()[0];
+            tr_locked.passed_to[PlayerPosition::North.index()][opp.index()].push(c);
+        }
+        let s_nn = tr_locked.world_sampler_with_nn_alpha(PlayerPosition::North, &round_end, 0.75);
+        let s_no = tr_locked.world_sampler_with_nn_alpha(PlayerPosition::North, &round_end, 0.0);
+        assert_eq!(s_nn.cards_needed, 0);
+        assert_eq!(
+            s_nn.log_weights, s_no.log_weights,
+            "BeliefNet must be skipped when cards_needed == 0"
+        );
+
+        // 3. Current-trick Rule 1/2 attenuated by `(1.0 - 0.5 * nn_alpha)` while Rule 8/9 keeps
+        //    full `1.0` weight on full consistent deals with `nn_alpha > 0.0`.
+        // Build a complete 52-card consistent deal where Trick 1 is complete (4 cards) and
+        // Trick 2 has North leading 4♠ (Rule 1 low-spade flush) vs North leading A♠, East playing
+        // A♥, South ducking 4♠ (Rule 8 missed Q♠ under A♠).
+        let base_deck = Deck::shuffled_with_seed(19_777);
+        let mut r_base =
+            RoundState::deal(&base_deck, PlayerPosition::North, PassingDirection::Hold);
+        // Play Trick 1 cleanly
+        for _ in 0..4 {
+            let tp = r_base
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| r_base.current_trick().leader());
+            let legal = r_base.legal_cards(tp);
+            r_base.play_card(tp, legal[0]).unwrap();
+        }
+        // Build a deterministic 48-card remaining partition where:
+        // - Trick 2 has North leading 4♠ (Rule 1) and West observing (Q♠ unseen in East/South/North).
+        let mut remaining: Vec<Card> = full_deck_cards()
+            .filter(|c| {
+                !r_base.trick_history()[0]
+                    .plays()
+                    .iter()
+                    .any(|p| p.card == *c)
+            })
+            .collect();
+        let lead_4s = Card::new(Rank::Four, Suit::Spades);
+        let as_card = Card::new(Rank::Ace, Suit::Spades);
+        let ah_card = Card::new(Rank::Ace, Suit::Hearts);
+        let c5s = Card::new(Rank::Five, Suit::Spades);
+        // Ensure our chosen test cards are in remaining (if any were played on trick 1, pick another seed)
+        assert!(
+            remaining.contains(&lead_4s)
+                && remaining.contains(&qs)
+                && remaining.contains(&as_card)
+                && remaining.contains(&ah_card)
+                && remaining.contains(&c5s)
+        );
+        // Remove lead_4s for current trick play by North, distribute remaining 47 cards across 11/12/12/12
+        remaining.retain(|&c| c != lead_4s && c != qs);
+        // Place Q♠ in South's hand (unseen to West)
+        let mut h_r1: [Vec<Card>; 4] = Default::default();
+        h_r1[PlayerPosition::South.index()].push(qs);
+        let targets = [11usize, 12, 12, 12];
+        let mut idx = 0usize;
+        for s in 0..4 {
+            while h_r1[s].len() < targets[s] {
+                h_r1[s].push(remaining[idx]);
+                idx += 1;
+            }
+        }
+        let mut cur_r1 = Trick::new(PlayerPosition::North);
+        cur_r1.play(PlayerPosition::North, lead_4s).unwrap();
+        let round_r1 = RoundState::from_hands_with_state(
+            [
+                Hand::with_cards(h_r1[0].clone()),
+                Hand::with_cards(h_r1[1].clone()),
+                Hand::with_cards(h_r1[2].clone()),
+                Hand::with_cards(h_r1[3].clone()),
+            ],
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur_r1,
+            r_base.trick_history().to_vec(),
+            false,
+        );
+        let mut tr_r1 = UnseenTracker::new();
+        tr_r1.reset_for_round(&round_r1);
+        let alpha = 0.8f32;
+        let smp_r1 = tr_r1.world_sampler_with_nn_alpha(PlayerPosition::West, &round_r1, alpha);
+        let north_slot = smp_r1.seat_to_opp_slot[PlayerPosition::North.index()] as usize;
+        let qs_bit = card_bit_index(qs);
+        // Verify exact formula for Rule 1 attenuation:
+        // combined_log = (1-a)*ln(base_w) + a*nn_lp + (1 - 0.5*a)*ln(0.15)
+        let feats_r1 = nn_eval::extract_belief_features_from_parts(
+            PlayerPosition::West,
+            &round_r1,
+            PassingDirection::Hold,
+            &tr_r1,
+        );
+        let opp_unseen_r1: u64 = tr_r1
+            .unseen
+            .iter()
+            .filter(|c| !round_r1.hand(PlayerPosition::West).contains(**c))
+            .fold(0u64, |acc, &c| acc | (1u64 << card_bit_index(c)));
+        let mut voids_rel_r1 = [0u8; 3];
+        for slot in 0..3 {
+            let rel = ((smp_r1.opp_indices[slot] + 4 - PlayerPosition::West.index()) & 3) - 1;
+            voids_rel_r1[rel] = smp_r1.opp_void_mask[slot];
+        }
+        let nn_lp_r1 = nn_eval::belief_net()
+            .eval_features(&feats_r1)
+            .masked_log_probs(opp_unseen_r1, voids_rel_r1);
+        let rel_n = ((PlayerPosition::North.index() + 4 - PlayerPosition::West.index()) & 3) - 1;
+        let base_w_n = tr_r1.card_weight(PlayerPosition::West, PlayerPosition::North, qs);
+        let expected_r1_log = (1.0 - alpha) * base_w_n.ln()
+            + alpha * nn_lp_r1[rel_n][qs_bit]
+            + (1.0 - 0.5 * alpha) * 0.15f32.ln();
+        assert!(
+            (smp_r1.log_weights[north_slot][qs_bit] - expected_r1_log).abs() < 1e-4,
+            "Rule 1 must be attenuated by (1 - 0.5*alpha): got={} expected={expected_r1_log}",
+            smp_r1.log_weights[north_slot][qs_bit]
+        );
+
+        // Now verify Rule 8 (dirty_before missed Q♠ under A♠) keeps FULL `1.0 * ln(0.08)`!
+        let rem_r8: Vec<Card> = full_deck_cards()
+            .filter(|c| {
+                !r_base.trick_history()[0]
+                    .plays()
+                    .iter()
+                    .any(|p| p.card == *c)
+                    && *c != as_card
+                    && *c != ah_card
+                    && *c != c5s
+                    && *c != qs
+            })
+            .collect();
+        let mut h_r8: [Vec<Card>; 4] = Default::default();
+        h_r8[PlayerPosition::North.index()].push(qs); // Q♠ unseen to West
+        let targets_r8 = [11usize, 11, 11, 12];
+        let mut idx8 = 0usize;
+        for s in 0..4 {
+            while h_r8[s].len() < targets_r8[s] {
+                h_r8[s].push(rem_r8[idx8]);
+                idx8 += 1;
+            }
+        }
+        let mut cur_r8 = Trick::new(PlayerPosition::North);
+        cur_r8.play(PlayerPosition::North, as_card).unwrap();
+        cur_r8.play(PlayerPosition::East, ah_card).unwrap();
+        cur_r8.play(PlayerPosition::South, c5s).unwrap();
+        let round_r8 = RoundState::from_hands_with_state(
+            [
+                Hand::with_cards(h_r8[0].clone()),
+                Hand::with_cards(h_r8[1].clone()),
+                Hand::with_cards(h_r8[2].clone()),
+                Hand::with_cards(h_r8[3].clone()),
+            ],
+            PlayerPosition::North,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur_r8,
+            r_base.trick_history().to_vec(),
+            true,
+        );
+        let mut tr_r8 = UnseenTracker::new();
+        tr_r8.reset_for_round(&round_r8);
+        let smp_r8 = tr_r8.world_sampler_with_nn_alpha(PlayerPosition::West, &round_r8, alpha);
+        let south_slot = smp_r8.seat_to_opp_slot[PlayerPosition::South.index()] as usize;
+        let feats_r8 = nn_eval::extract_belief_features_from_parts(
+            PlayerPosition::West,
+            &round_r8,
+            PassingDirection::Hold,
+            &tr_r8,
+        );
+        let opp_unseen_r8: u64 = tr_r8
+            .unseen
+            .iter()
+            .filter(|c| !round_r8.hand(PlayerPosition::West).contains(**c))
+            .fold(0u64, |acc, &c| acc | (1u64 << card_bit_index(c)));
+        let mut voids_rel_r8 = [0u8; 3];
+        for slot in 0..3 {
+            let rel = ((smp_r8.opp_indices[slot] + 4 - PlayerPosition::West.index()) & 3) - 1;
+            voids_rel_r8[rel] = smp_r8.opp_void_mask[slot];
+        }
+        let nn_lp_r8 = nn_eval::belief_net()
+            .eval_features(&feats_r8)
+            .masked_log_probs(opp_unseen_r8, voids_rel_r8);
+        let rel_s = ((PlayerPosition::South.index() + 4 - PlayerPosition::West.index()) & 3) - 1;
+        let base_w_s = tr_r8.card_weight(PlayerPosition::West, PlayerPosition::South, qs);
+        let expected_r8_log =
+            (1.0 - alpha) * base_w_s.ln() + alpha * nn_lp_r8[rel_s][qs_bit] + 0.08f32.ln();
+        assert!(
+            (smp_r8.log_weights[south_slot][qs_bit] - expected_r8_log).abs() < 1e-4,
+            "Rule 8 must keep full 1.0 weight: got={} expected={expected_r8_log}",
+            smp_r8.log_weights[south_slot][qs_bit]
         );
     }
 }

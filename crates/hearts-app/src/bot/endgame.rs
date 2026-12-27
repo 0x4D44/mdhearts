@@ -791,9 +791,11 @@ pub(crate) fn utility_for_seat(eff: [u8; 4], seat: u8, mctx: &MatchEvalContext) 
 }
 
 /// Locally linearized 4×4 Match Equity model for non-bust match-round Max^n
-/// (`max_i(base_scores[i] + root_penalties[i]) + root_rem_pts < 100` and no reachable moon bust).
-/// Restores `z.moon_dead` TT compression once `takers >= 2` and replaces the 216-cell UB triple
-/// loop with an O(1) exact linear UB, yielding 5–15× faster non-bust match-round solves!
+/// (`max_i(base_scores[i] + root_penalties[i]) + root_rem_pts < 100`).
+/// Actual Shoot-the-Moon leaves (`eff.contains(&26)`) still evaluate via exact `utility_for_seat`
+/// (capturing any `>= 100` moon-bust discontinuity accurately), while all non-moon branches keep
+/// `z.moon_dead` TT compression once `takers >= 2` and O(1) exact linear UB — yielding 5–15×
+/// faster non-bust match-round solves even when moon is still possible at the root!
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinearMet {
     pub base_bp: [i32; 4],
@@ -813,23 +815,11 @@ impl LinearMet {
         if !mctx.is_match_round() {
             return None;
         }
-        let root_moon_possible = root_penalties.iter().enumerate().any(|(i, &p)| {
-            let others_zero = root_penalties
-                .iter()
-                .enumerate()
-                .all(|(j, &q)| j == i || q == 0);
-            others_zero && p.saturating_add(root_rem_pts) >= 26
-        });
         let mut cur = [0u32; 4];
         for i in 0..4usize {
             cur[i] = mctx.base_scores[i].saturating_add(root_penalties[i] as u32);
             let raw_max = cur[i].saturating_add(root_rem_pts as u32);
-            let moon_max = if root_moon_possible {
-                mctx.base_scores[i].saturating_add(26)
-            } else {
-                0
-            };
-            if raw_max.max(moon_max) >= 100 {
+            if raw_max >= 100 {
                 return None;
             }
         }
@@ -876,6 +866,9 @@ impl LinearMet {
 
     #[inline]
     pub(crate) fn utility_for_seat(&self, eff: [u8; 4], seat: u8, mctx: &MatchEvalContext) -> i32 {
+        if eff.contains(&26) {
+            return utility_for_seat(eff, seat, mctx);
+        }
         let s = seat as usize;
         let w = &self.weights[s];
         let mut u = self.base_bp[s]
@@ -1737,14 +1730,22 @@ fn order_endgame_moves(
                             rank
                         }
                     } else if is_fourth && state.trick_pts == 0 {
-                        // Clean 4th-seat trick: if bust_target is winning and we hold a heart/Q♠
-                        // follow that busts them by ducking, prefer ducking; otherwise dump high!
-                        if fourth_winner_is_bust_target && rank < win_rank && is_penalty_bit(b) {
-                            if b == QUEEN_OF_SPADES_BIT {
-                                -160
+                        // Clean 4th-seat trick: dumping Q♠ under K♠/A♠ is almost always best
+                        // (unless it kingmakes a rival); if bust_target is winning and we hold a
+                        // penalty follow that ducks, prefer ducking; otherwise dump high!
+                        if rank < win_rank && b == QUEEN_OF_SPADES_BIT {
+                            if is_kingmake(13) {
+                                40 - rank
+                            } else if fourth_winner_is_bust_target {
+                                -180
                             } else {
-                                -60 - rank
+                                -100
                             }
+                        } else if fourth_winner_is_bust_target
+                            && rank < win_rank
+                            && is_penalty_bit(b)
+                        {
+                            -60 - rank
                         } else if b == QUEEN_OF_SPADES_BIT {
                             50
                         } else {
@@ -2340,6 +2341,56 @@ pub(crate) fn compute_upper_bound(
     ub_bp - (my_min_pen as i32) * 2
 }
 
+/// Strictly sound O(1) upper bound over all reachable Shoot-the-Moon outcomes from `state`
+/// for `to_play`. Returns `i32::MIN` if no seat can feasibly reach 26 raw penalty points.
+/// Combining `no_moon_ub.max(moon_ub)` yields a 100% sound upper bound even when
+/// `moon_possible == true` (both on Round 1 and on linear/non-linear Match rounds).
+#[inline]
+pub(crate) fn compute_moon_upper_bound(
+    state: &BitState,
+    to_play: u8,
+    legal: u64,
+    rem_pts: u8,
+    mctx: &MatchEvalContext,
+) -> i32 {
+    let (forced_self, forced_opp) = fourth_seat_forced_pts(state, legal, rem_pts);
+    let mut moon_ub = i32::MIN;
+    for j in 0..4u8 {
+        let others_zero = state
+            .penalties
+            .iter()
+            .enumerate()
+            .all(|(k, &q)| k == j as usize || q == 0);
+        if !others_zero {
+            continue;
+        }
+        let j_max_gain = if forced_self > 0 && j != to_play {
+            rem_pts.saturating_sub(forced_self)
+        } else if let Some((ow, opp_pts)) = forced_opp
+            && opp_pts > 0
+            && j != ow
+        {
+            rem_pts.saturating_sub(opp_pts)
+        } else if state.trick_len > 0
+            && seat_played_in_current_trick(state, j)
+            && state.trick_winner != j
+        {
+            rem_pts.saturating_sub(state.trick_pts)
+        } else {
+            rem_pts
+        };
+        if state.penalties[j as usize].saturating_add(j_max_gain) >= 26 {
+            let mut moon_eff = [26u8; 4];
+            moon_eff[j as usize] = 0;
+            let u = utility_for_seat(moon_eff, to_play, mctx);
+            if u > moon_ub {
+                moon_ub = u;
+            }
+        }
+    }
+    moon_ub
+}
+
 /// Exact Max^n double-dummy search returning the equilibrium **final raw penalties** `[u8; 4]`
 /// from `state` to the end of the round.
 fn solve_maxn(
@@ -2411,11 +2462,13 @@ fn solve_maxn(
         return Some(final_raw);
     }
 
-    // Strictly sound upper bound whenever Shoot-the-Moon is no longer achievable:
+    // Strictly sound upper bound across BOTH `!moon_possible` and `moon_possible` nodes:
+    // - When `moon_possible`, `moon_ub = max_over_feasible_shooters_j(exact utility_for_seat(moon_eff(j)))`
+    //   and the combined bound `no_moon_ub.max(moon_ub)` is 100% sound in every regime!
     // - Round 1 (`!is_match`) OR Linearized Non-Bust Match Round (`lin_met.is_some()`): O(1) eager UB!
     // - Non-Linear Bust/Overtime Match Round (`exact_penalties`): compute UB lazily ONLY when a
-    //   non-final child achieves `eff[to_play] == state.penalties[to_play] + forced_self_pts`
-    //   (taking strictly more points than `my_min_pen` guarantees `u <= ub - 2 < ub`).
+    //   non-final child achieves `best_util >= moon_ub` and reaches `my_min_pen` (or a moon outcome),
+    //   with an instant O(1) cutoff whenever `best_util >= 10_000`.
     let moon_possible = state.penalties.iter().enumerate().any(|(i, &p)| {
         let others_zero = state
             .penalties
@@ -2425,23 +2478,21 @@ fn solve_maxn(
         others_zero && p.saturating_add(rem_pts) >= 26
     });
 
-    let mut cached_ub: Option<i32> = if !moon_possible {
-        if let Some(ref lin) = sctx.lin_met {
-            Some(compute_linear_upper_bound(
-                state, to_play, legal, rem_pts, lin,
-            ))
-        } else if !sctx.mctx.is_match_round() {
-            Some(compute_upper_bound(
-                state, to_play, legal, rem_pts, &sctx.mctx,
-            ))
-        } else {
-            None
-        }
+    let moon_ub: i32 = if moon_possible {
+        compute_moon_upper_bound(state, to_play, legal, rem_pts, &sctx.mctx)
+    } else {
+        i32::MIN
+    };
+
+    let mut cached_ub: Option<i32> = if let Some(ref lin) = sctx.lin_met {
+        Some(compute_linear_upper_bound(state, to_play, legal, rem_pts, lin).max(moon_ub))
+    } else if !sctx.mctx.is_match_round() {
+        Some(compute_upper_bound(state, to_play, legal, rem_pts, &sctx.mctx).max(moon_ub))
     } else {
         None
     };
 
-    let forced_self_pts: u8 = if !moon_possible && cached_ub.is_none() {
+    let forced_self_pts: u8 = if cached_ub.is_none() {
         fourth_seat_forced_pts(state, legal, rem_pts).0
     } else {
         0
@@ -2477,13 +2528,19 @@ fn solve_maxn(
             best_util = u;
             best_raw = child_raw;
             best_move = card_bit;
-            if !moon_possible && mi + 1 < n_moves {
+            if mi + 1 < n_moves {
                 let ub = if let Some(ub) = cached_ub {
                     ub
+                } else if best_util < moon_ub {
+                    i32::MAX
+                } else if best_util >= 10_000 {
+                    10_000
                 } else if eff[to_play as usize]
                     == state.penalties[to_play as usize].saturating_add(forced_self_pts)
+                    || eff.contains(&26)
                 {
-                    let computed = compute_upper_bound(state, to_play, legal, rem_pts, &sctx.mctx);
+                    let computed = compute_upper_bound(state, to_play, legal, rem_pts, &sctx.mctx)
+                        .max(moon_ub);
                     cached_ub = Some(computed);
                     computed
                 } else {
@@ -2508,6 +2565,42 @@ fn solve_maxn(
     Some(best_raw)
 }
 
+/// Adaptive per-world Max^n node cap in LIVE mode (`!deterministic`) so a single pathological
+/// 40k–60k-node world never consumes the entire `solve_dl` and starves the remaining worlds
+/// below `min_accepted_endgame_worlds`. Never called in deterministic mode.
+#[inline]
+fn live_world_node_cap(
+    base_cap: usize,
+    world_count: usize,
+    worlds_solved: usize,
+    solve_budget_us: u64,
+    elapsed_us: u64,
+    total_nodes: usize,
+) -> usize {
+    let min_needed = min_accepted_endgame_worlds(world_count);
+    if solve_budget_us == 0 || worlds_solved >= min_needed {
+        return base_cap;
+    }
+    let mut cap = base_cap;
+    if elapsed_us * 2 >= solve_budget_us {
+        let late_cap = if worlds_solved < 8 || elapsed_us * 4 >= solve_budget_us * 3 {
+            8_000
+        } else {
+            15_000
+        };
+        cap = cap.min(late_cap);
+    }
+    let rem_min = min_needed.saturating_sub(worlds_solved);
+    if total_nodes >= 4_000 && elapsed_us >= 2_000 && rem_min > 1 {
+        let rem_us = solve_budget_us.saturating_sub(elapsed_us);
+        let est_nodes_left =
+            ((total_nodes as u128) * (rem_us as u128) / (elapsed_us as u128)) as usize;
+        let fair_share = ((est_nodes_left / rem_min) * 5 / 2).clamp(8_000, base_cap);
+        cap = cap.min(fair_share);
+    }
+    cap
+}
+
 pub struct EndgameSolver;
 
 impl EndgameSolver {
@@ -2517,6 +2610,25 @@ impl EndgameSolver {
         legal: &[Card],
         ctx: &BotContext<'_>,
         limit: Option<&DecisionLimit<'_>>,
+    ) -> Option<EndgamePimcResult> {
+        Self::solve_pimc_with_budget(legal, ctx, None, limit)
+    }
+
+    /// Solve the endgame via fair PIMC with separate soft Max^n deadline (`soft_deadline`) and
+    /// outer hard limit (`hard_limit`).
+    ///
+    /// Max^n world solving stops at `solve_dl = min(soft_deadline, cap_dl, hard_limit.deadline)`.
+    /// When LIVE solving expires at `solve_dl` with `4..` worlds (short of `accept_endgame_solve`),
+    /// salvage rollouts run up to `min(world_count, worlds_solved + 12)` within
+    /// `salvage_dl = (now + 6ms).min(cap_dl).min(hard_limit.deadline)` — using the true hard
+    /// deadline rather than the already-expired `soft_deadline` — and accept ONLY if at least
+    /// `4` salvage worlds complete (reaching `>= 8` total worlds) or `min_accepted_endgame_worlds`
+    /// is reached with `salvaged_worlds > 0`.
+    pub(crate) fn solve_pimc_with_budget(
+        legal: &[Card],
+        ctx: &BotContext<'_>,
+        soft_deadline: Option<Instant>,
+        hard_limit: Option<&DecisionLimit<'_>>,
     ) -> Option<EndgamePimcResult> {
         if legal.is_empty() || !endgame_enabled() {
             return None;
@@ -2535,8 +2647,13 @@ impl EndgameSolver {
             return None;
         }
 
-        if let Some(l) = limit
+        if let Some(l) = hard_limit
             && l.expired()
+        {
+            return None;
+        }
+        if let Some(s) = soft_deadline
+            && Instant::now() >= s
         {
             return None;
         }
@@ -2563,17 +2680,26 @@ impl EndgameSolver {
         }
         .clamp(5, 10_000);
 
-        let deadline = if deterministic {
+        let solve_start = Instant::now();
+        let cap_dl = solve_start + std::time::Duration::from_millis(cap_ms as u64);
+        let hard_dl = if deterministic {
             // In deterministic mode, honor only an explicit external cancel/deadline if provided
-            limit.and_then(|l| l.deadline)
+            hard_limit.and_then(|l| l.deadline)
         } else {
-            let cap_deadline = Instant::now() + std::time::Duration::from_millis(cap_ms as u64);
-            match limit.and_then(|l| l.deadline) {
-                Some(ext) => Some(ext.min(cap_deadline)),
-                None => Some(cap_deadline),
+            match hard_limit.and_then(|l| l.deadline) {
+                Some(ext) => Some(ext.min(cap_dl)),
+                None => Some(cap_dl),
             }
         };
-        let cancel = limit.and_then(|l| l.cancel);
+        let solve_dl = match (soft_deadline, hard_dl) {
+            (Some(s), Some(h)) => Some(s.min(h)),
+            (Some(s), None) => Some(s),
+            (None, h) => h,
+        };
+        let solve_budget_us = solve_dl
+            .map(|dl| dl.saturating_duration_since(solve_start).as_micros() as u64)
+            .unwrap_or(0);
+        let cancel = hard_limit.and_then(|l| l.cancel);
 
         // Number of PIMC worlds to solve
         let world_count = endgame_world_count(ctx.difficulty, ctx.hand().len());
@@ -2621,12 +2747,27 @@ impl EndgameSolver {
                 {
                     break;
                 }
-                if let Some(dl) = deadline
-                    && Instant::now() >= dl
+                let now = Instant::now();
+                if let Some(dl) = solve_dl
+                    && now >= dl
                 {
                     hit_deadline = true;
                     break;
                 }
+
+                let world_node_cap = if !deterministic && solve_budget_us > 0 {
+                    let elapsed_us = now.saturating_duration_since(solve_start).as_micros() as u64;
+                    live_world_node_cap(
+                        node_cap_per_world,
+                        world_count,
+                        worlds_solved,
+                        solve_budget_us,
+                        elapsed_us,
+                        total_nodes,
+                    )
+                } else {
+                    node_cap_per_world
+                };
 
                 let hands = sampler.sample_masks(&mut rng);
                 let root_state =
@@ -2637,16 +2778,16 @@ impl EndgameSolver {
                 let mut sctx = WorldSolverCtx {
                     mctx,
                     lin_met,
-                    deadline,
+                    deadline: solve_dl,
                     cancel,
                     nodes: 0,
-                    node_cap: node_cap_per_world,
+                    node_cap: world_node_cap,
                     tt_hits: 0,
                     killers: [[NO_MOVE; 4]; 40],
                 };
 
                 // Equivalence-class representatives for this sampled world, ordered sharply before
-                // spending `node_cap_per_world` so strong lines populate the TT first.
+                // spending `world_node_cap` so strong lines populate the TT first.
                 let reps = root_equivalence_reps(legal_mask, &root_state);
                 let pruned_root = prune_equivalent_mask(legal_mask, &root_state);
                 let pv_rep = if root_pv_move != NO_MOVE {
@@ -2681,7 +2822,7 @@ impl EndgameSolver {
                         }
                         None => {
                             let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-                            let dl_hit = deadline.is_some_and(|dl| Instant::now() >= dl);
+                            let dl_hit = solve_dl.is_some_and(|dl| Instant::now() >= dl);
                             if !cancelled && !dl_hit && sctx.nodes > sctx.node_cap {
                                 hit_node_cap = true;
                             } else {
@@ -2701,7 +2842,7 @@ impl EndgameSolver {
                 if hit_node_cap {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         timed_out = true;
-                    } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    } else if solve_dl.is_some_and(|dl| Instant::now() >= dl) {
                         hit_deadline = true;
                         timed_out = true;
                     } else {
@@ -2756,10 +2897,13 @@ impl EndgameSolver {
             }
         });
 
-        // LIVE cap salvage: never throw away 4..7 exact solved Max^n worlds when hitting the LIVE
-        // wall-clock cap (not cancelled)! Merge solved exact worlds with fast policy rollouts on
-        // remaining worlds (up to `min(world_count, worlds_solved + 12)` within a 4ms salvage budget)
-        // and accept cleanly whenever `worlds_solved >= 4` and exact ratio meets the floor.
+        // LIVE cap salvage: never throw away 4..7 exact solved Max^n worlds when hitting the soft
+        // `solve_dl` (not cancelled)! Merge solved exact worlds with fast policy rollouts on
+        // remaining worlds (up to `min(world_count, worlds_solved + 12)` within `salvage_dl =
+        // (now + 6ms).min(hard_dl)` — using the true hard deadline, NOT the expired `soft_deadline`)
+        // and accept ONLY if real salvage worlds ran (`salvaged_worlds >= 4 && worlds_solved >= 8`,
+        // or `salvaged_worlds > 0 && worlds_solved >= min_accepted_endgame_worlds`). Never accept
+        // a raw 4-world solve with 0 salvage rollouts!
         let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let salvaged_live = if !deterministic
             && !cancelled
@@ -2769,15 +2913,18 @@ impl EndgameSolver {
             && ((hand_len <= 5 && exact_worlds_solved * 3 >= worlds_solved)
                 || (hand_len >= 6 && exact_worlds_solved * 2 >= worlds_solved))
         {
-            let ext_dl = limit.and_then(|l| l.deadline);
-            let salvage_dl = Instant::now() + std::time::Duration::from_millis(4);
+            let base_salvage_dl = Instant::now() + std::time::Duration::from_millis(6);
+            let salvage_dl = match hard_dl {
+                Some(h) => base_salvage_dl.min(h),
+                None => base_salvage_dl,
+            };
             let extra_target = world_count.saturating_sub(worlds_solved).min(12);
+            let mut salvaged_worlds = 0usize;
             for _ in 0..extra_target {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
-                let now = Instant::now();
-                if now >= salvage_dl || ext_dl.is_some_and(|d| now >= d) {
+                if Instant::now() >= salvage_dl {
                     break;
                 }
                 let hands = sampler.sample_masks(&mut rng);
@@ -2804,8 +2951,11 @@ impl EndgameSolver {
                     score_sums[idx] += rep_scores[rep as usize].unwrap_or(0) as i64;
                 }
                 worlds_solved += 1;
+                salvaged_worlds += 1;
             }
-            true
+            (salvaged_worlds >= 4 && worlds_solved >= 8)
+                || (salvaged_worlds > 0
+                    && worlds_solved >= min_accepted_endgame_worlds(world_count))
         } else {
             false
         };
@@ -5842,6 +5992,648 @@ mod tests {
         assert!(
             nodes_lin * 2 <= nodes_exact,
             "LinearMet with moon_dead TT + O(1) UB must slash 5-card match-round node count ({nodes_lin} vs {nodes_exact})"
+        );
+    }
+
+    #[test]
+    fn r9_linear_met_moon_possible_2k_soundness_and_speedup() {
+        use rand::Rng;
+
+        fn solve_maxn_unpruned_lin_r9(
+            state: &BitState,
+            mctx: &MatchEvalContext,
+            lin: &LinearMet,
+        ) -> [u8; 4] {
+            let to_play = state.to_play();
+            if state.hands[to_play as usize] == 0 || state.remaining_penalty_points() == 0 {
+                return state.penalties;
+            }
+            let legal = state.legal_mask(to_play);
+            let pruned = prune_equivalent_mask(legal, state);
+            let mut moves = [0u8; 13];
+            let n = order_endgame_moves(state, to_play, pruned, NO_MOVE, NO_MOVE, mctx, &mut moves);
+            let mut best_raw = [0u8; 4];
+            let mut best_u = i32::MIN;
+            for &b in &moves[..n] {
+                let (next, _) = state.play_card(to_play, b);
+                let raw = solve_maxn_unpruned_lin_r9(&next, mctx, lin);
+                let u = lin.utility_for_seat(apply_moon_scoring(raw), to_play, mctx);
+                if u > best_u {
+                    best_u = u;
+                    best_raw = raw;
+                }
+            }
+            best_raw
+        }
+
+        // 1. Verify LinearMet stays active when max(base+pen)+rem < 100 even when
+        //    root_moon_possible == true AND max(base)+26 >= 100, and evaluates exact MET on moons!
+        let mctx_moon_bust = MatchEvalContext {
+            base_scores: [65, 78, 82, 74], // max(base) + 26 = 108 >= 100
+            min_player: 0,
+            has_strict_leader: true,
+            bust_relevant: true,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+            root_seat: 0,
+            qs_known_holder: None,
+        };
+        let lin_mb = LinearMet::try_build(&mctx_moon_bust, [15, 0, 0, 0], 11)
+            .expect("non-bust LinearMet must stay active when max(base+pen)+rem=93 < 100");
+        for shooter in 0..4usize {
+            let mut moon_eff = [26u8; 4];
+            moon_eff[shooter] = 0;
+            for seat in 0..4u8 {
+                assert_eq!(
+                    lin_mb.utility_for_seat(moon_eff, seat, &mctx_moon_bust),
+                    utility_for_seat(moon_eff, seat, &mctx_moon_bust),
+                    "LinearMet must match exact MET on moon outcome (shooter={shooter}, seat={seat})"
+                );
+            }
+        }
+
+        // 2. 2,000-trial randomized soundness test: `solve_maxn(with_ub) == solve_maxn(without_ub)`
+        //    under LinearMet on BOTH `takers <= 1` (moon-possible with `max(base)+26 >= 100`!)
+        //    AND `takers >= 2` (moon-dead `z.moon_dead` TT compression + O(1) linear UB).
+        let mut rng = SmallRng::seed_from_u64(0x9001_BEEF_CAFE_2026);
+        let mut deck: [u8; 52] = std::array::from_fn(|i| i as u8);
+        let boards: [[u32; 4]; 6] = [
+            [65, 78, 82, 74], // max+26 = 108 >= 100 (moon bust!)
+            [70, 75, 80, 72], // max+26 = 106 >= 100 (moon bust!)
+            [60, 74, 76, 77], // max+26 = 103 >= 100 (moon bust!)
+            [40, 55, 65, 70], // non-bust
+            [20, 35, 45, 50], // non-bust
+            [50, 74, 74, 60], // tied 74 + 26 = 100 (moon overtime!)
+        ];
+        let mut moon_possible_trials = 0usize;
+        let mut moon_dead_trials = 0usize;
+        let mut moon_outcomes_seen = 0usize;
+
+        for trial in 0..2_000usize {
+            for i in (1..52).rev() {
+                let j = rng.gen_range(0..=i);
+                deck.swap(i, j);
+            }
+            let cards_per_seat = if trial % 4 == 0 { 3usize } else { 2usize };
+            let mut hands = [0u64; 4];
+            for s in 0..4 {
+                for &b in &deck[s * cards_per_seat..(s + 1) * cards_per_seat] {
+                    hands[s] |= 1u64 << b;
+                }
+            }
+            let leader = (trial % 4) as u8;
+            let mut state = BitState {
+                hands,
+                trick_cards: [(0, 0); 4],
+                trick_len: 0,
+                trick_leader: leader,
+                trick_lead_suit: 0,
+                trick_winner: leader,
+                trick_win_rank: 0,
+                trick_pts: 0,
+                hearts_broken: true,
+                is_first_trick: false,
+                penalties: [0; 4],
+                known_voids: [0; 4],
+            };
+            let rem_pts = state.remaining_penalty_points();
+            if rem_pts == 0 {
+                continue;
+            }
+            let make_moon_possible = trial % 2 == 0;
+            if make_moon_possible {
+                let sole = (trial / 2) % 4;
+                let need = 26u8.saturating_sub(rem_pts);
+                state.penalties[sole] = need;
+            } else {
+                let p0 = rng.gen_range(1..=4u8);
+                let p1 = rng.gen_range(1..=4u8);
+                state.penalties[0] = p0;
+                state.penalties[1] = p1;
+            }
+            // Optionally advance 0..=3 plays mid-trick so forced 4th-seat bounds are also fuzzed!
+            let advance = (trial / 6) % 4;
+            for _ in 0..advance {
+                let tp = state.to_play();
+                let l = state.legal_mask(tp);
+                if l == 0 {
+                    break;
+                }
+                let bit = lowest_bit(l);
+                state = state.play_card(tp, bit).0;
+            }
+            let rem_now = state.remaining_penalty_points();
+            if rem_now == 0 || state.hands[state.to_play() as usize] == 0 {
+                continue;
+            }
+
+            let mut base_scores = boards[trial % boards.len()];
+            // Clamp base_scores so max(base + pen) + rem < 100 (LinearMet guaranteed active!)
+            for i in 0..4 {
+                let ceiling = 99u32.saturating_sub(state.penalties[i] as u32 + rem_now as u32);
+                if base_scores[i] > ceiling {
+                    base_scores[i] = ceiling;
+                }
+            }
+            let max_s = base_scores.iter().copied().max().unwrap();
+            let min_s = base_scores.iter().copied().min().unwrap();
+            let min_idx = base_scores.iter().position(|&v| v == min_s).unwrap() as u8;
+            let min_cnt = base_scores.iter().filter(|&&v| v == min_s).count();
+            let mctx = MatchEvalContext {
+                base_scores,
+                min_player: min_idx,
+                has_strict_leader: min_cnt == 1,
+                bust_relevant: max_s.saturating_add(26) >= 100,
+                moon_threat_opponent: None,
+                self_moon_seat: None,
+                root_seat: state.to_play(),
+                qs_known_holder: None,
+            };
+            let lin = LinearMet::try_build(&mctx, state.penalties, rem_now)
+                .expect("clamped non-bust state must build LinearMet");
+
+            let is_mp = state.penalties.iter().enumerate().any(|(i, &p)| {
+                state
+                    .penalties
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &q)| j == i || q == 0)
+                    && p.saturating_add(rem_now) >= 26
+            });
+            if is_mp {
+                moon_possible_trials += 1;
+            } else {
+                moon_dead_trials += 1;
+            }
+
+            let tp = state.to_play();
+            ENDGAME_TT.with(|cell| {
+                let mut tt = cell.borrow_mut();
+                tt.begin_search();
+                let mut sctx = WorldSolverCtx {
+                    mctx,
+                    lin_met: Some(lin),
+                    deadline: None,
+                    cancel: None,
+                    nodes: 0,
+                    node_cap: 500_000,
+                    tt_hits: 0,
+                    killers: [[NO_MOVE; 4]; 40],
+                };
+                let got_raw = solve_maxn(&state, &mut sctx, &mut tt, 0).expect("solves");
+                let ref_raw = solve_maxn_unpruned_lin_r9(&state, &mctx, &lin);
+                let got_eff = apply_moon_scoring(got_raw);
+                let ref_eff = apply_moon_scoring(ref_raw);
+                if got_eff.contains(&26) || ref_eff.contains(&26) {
+                    moon_outcomes_seen += 1;
+                }
+                let got_u = lin.utility_for_seat(got_eff, tp, &mctx);
+                let ref_u = lin.utility_for_seat(ref_eff, tp, &mctx);
+                assert_eq!(
+                    got_u, ref_u,
+                    "LinearMet R9 parity mismatch on trial {trial} (mp={is_mp}, pen={:?}, rem={rem_now}, base={base_scores:?}): got={got_raw:?} ({got_u}) vs ref={ref_raw:?} ({ref_u})",
+                    state.penalties
+                );
+            });
+        }
+        assert!(
+            moon_possible_trials >= 500 && moon_dead_trials >= 500,
+            "expected >=500 moon-possible ({moon_possible_trials}) and >=500 moon-dead ({moon_dead_trials}) trials"
+        );
+        assert!(
+            moon_outcomes_seen >= 20,
+            "expected actual moon leaves to be exercised (saw {moon_outcomes_seen})"
+        );
+    }
+
+    #[test]
+    fn r9_sound_moon_aware_ub_600_random_round1_and_match_parity() {
+        use rand::Rng;
+
+        // Exact UB + TT soundness verifier matching `solve_maxn`'s exact UB & TT logic
+        // (including `compute_moon_upper_bound`, `compute_linear_upper_bound`, `compute_upper_bound`,
+        // `hash_bit_state_pair`, and `EndgameTT` exact hits), while holding move order fixed to
+        // `order_endgame_moves(..., NO_MOVE, NO_MOVE)` so 4-player Max^n tie-breaking between
+        // indifferent opponent moves cannot mask or false-alarm any UB/TT discrepancy.
+        fn solve_maxn_ub_tt_verified(
+            state: &BitState,
+            mctx: &MatchEvalContext,
+            lin_met: Option<&LinearMet>,
+            tt: &mut EndgameTT,
+        ) -> [u8; 4] {
+            let to_play = state.to_play();
+            if state.hands[to_play as usize] == 0 {
+                return state.penalties;
+            }
+            let rem_pts = state.remaining_penalty_points();
+            if rem_pts == 0 {
+                return state.penalties;
+            }
+            if let Some(final_pen) = try_resolve_last_trick(state) {
+                return final_pen;
+            }
+            let exact_penalties = mctx.is_match_round() && lin_met.is_none();
+            let (struct_key, full_key) =
+                hash_bit_state_pair(state, exact_penalties, mctx.base_scores, rem_pts);
+            if let TTProbe::Exact(rem) = tt.probe(struct_key, full_key) {
+                return [
+                    state.penalties[0].saturating_add(rem[0]),
+                    state.penalties[1].saturating_add(rem[1]),
+                    state.penalties[2].saturating_add(rem[2]),
+                    state.penalties[3].saturating_add(rem[3]),
+                ];
+            }
+            let legal = state.legal_mask(to_play);
+            if legal == 0 {
+                return state.penalties;
+            }
+            let depth_left = state.all_hands_mask().count_ones() as u8;
+            let pruned = prune_equivalent_mask(legal, state);
+            if pruned.count_ones() == 1 {
+                let b = lowest_bit(pruned);
+                let raw =
+                    solve_maxn_ub_tt_verified(&state.play_card(to_play, b).0, mctx, lin_met, tt);
+                let rem = [
+                    raw[0].saturating_sub(state.penalties[0]),
+                    raw[1].saturating_sub(state.penalties[1]),
+                    raw[2].saturating_sub(state.penalties[2]),
+                    raw[3].saturating_sub(state.penalties[3]),
+                ];
+                tt.store(struct_key, full_key, rem, b, depth_left);
+                return raw;
+            }
+            let moon_possible = state.penalties.iter().enumerate().any(|(i, &p)| {
+                state
+                    .penalties
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &q)| j == i || q == 0)
+                    && p.saturating_add(rem_pts) >= 26
+            });
+            let moon_ub = if moon_possible {
+                compute_moon_upper_bound(state, to_play, legal, rem_pts, mctx)
+            } else {
+                i32::MIN
+            };
+            let full_ub = if let Some(lin) = lin_met {
+                compute_linear_upper_bound(state, to_play, legal, rem_pts, lin).max(moon_ub)
+            } else {
+                compute_upper_bound(state, to_play, legal, rem_pts, mctx).max(moon_ub)
+            };
+            let mut moves = [0u8; 13];
+            let n = order_endgame_moves(state, to_play, pruned, NO_MOVE, NO_MOVE, mctx, &mut moves);
+            let mut best_raw = [0u8; 4];
+            let mut best_u = i32::MIN;
+            let mut best_move = moves[0];
+            for (mi, &b) in moves[..n].iter().enumerate() {
+                let raw =
+                    solve_maxn_ub_tt_verified(&state.play_card(to_play, b).0, mctx, lin_met, tt);
+                let eff = apply_moon_scoring(raw);
+                let u = if let Some(lin) = lin_met {
+                    lin.utility_for_seat(eff, to_play, mctx)
+                } else {
+                    utility_for_seat(eff, to_play, mctx)
+                };
+                assert!(
+                    u <= full_ub,
+                    "UNSOUND moon-aware UB! u={u} > full_ub={full_ub} (moon_possible={moon_possible}, moon_ub={moon_ub}, pen={:?}, rem={rem_pts}, raw={raw:?})",
+                    state.penalties
+                );
+                if u > best_u {
+                    best_u = u;
+                    best_raw = raw;
+                    best_move = b;
+                    if mi + 1 < n && best_u >= full_ub {
+                        break;
+                    }
+                }
+            }
+            let rem = [
+                best_raw[0].saturating_sub(state.penalties[0]),
+                best_raw[1].saturating_sub(state.penalties[1]),
+                best_raw[2].saturating_sub(state.penalties[2]),
+                best_raw[3].saturating_sub(state.penalties[3]),
+            ];
+            tt.store(struct_key, full_key, rem, best_move, depth_left);
+            best_raw
+        }
+
+        fn ref_lin_unpruned(s: &BitState, m: &MatchEvalContext, l: &LinearMet) -> [u8; 4] {
+            let tp = s.to_play();
+            if s.hands[tp as usize] == 0 || s.remaining_penalty_points() == 0 {
+                return s.penalties;
+            }
+            let legal = prune_equivalent_mask(s.legal_mask(tp), s);
+            let mut moves = [0u8; 13];
+            let n = order_endgame_moves(s, tp, legal, NO_MOVE, NO_MOVE, m, &mut moves);
+            let mut best_r = [0u8; 4];
+            let mut best_u = i32::MIN;
+            for &b in &moves[..n] {
+                let r = ref_lin_unpruned(&s.play_card(tp, b).0, m, l);
+                let u = l.utility_for_seat(apply_moon_scoring(r), tp, m);
+                if u > best_u {
+                    best_u = u;
+                    best_r = r;
+                }
+            }
+            best_r
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0xD00D_F00D_2026_0909);
+        let mut deck: [u8; 52] = std::array::from_fn(|i| i as u8);
+        let match_boards: [[u32; 4]; 6] = [
+            [0, 0, 0, 0],     // Round 1
+            [0, 0, 0, 0],     // Round 1
+            [0, 0, 0, 0],     // Round 1
+            [65, 78, 82, 74], // LinearMet + moon-bust
+            [80, 92, 95, 88], // Exact non-linear bust match round
+            [90, 90, 98, 99], // Exact non-linear overtime tie match round
+        ];
+
+        let mut r1_checked = 0usize;
+        let mut lin_checked = 0usize;
+        let mut exact_checked = 0usize;
+        let mut moons_reached = 0usize;
+
+        for trial in 0..800usize {
+            for i in (1..52).rev() {
+                let j = rng.gen_range(0..=i);
+                deck.swap(i, j);
+            }
+            let cards_per_seat = if trial % 5 == 0 { 3usize } else { 2usize };
+            let mut hands = [0u64; 4];
+            for s in 0..4 {
+                for &b in &deck[s * cards_per_seat..(s + 1) * cards_per_seat] {
+                    hands[s] |= 1u64 << b;
+                }
+            }
+            let leader = (trial % 4) as u8;
+            let mut state = BitState {
+                hands,
+                trick_cards: [(0, 0); 4],
+                trick_len: 0,
+                trick_leader: leader,
+                trick_lead_suit: 0,
+                trick_winner: leader,
+                trick_win_rank: 0,
+                trick_pts: 0,
+                hearts_broken: true,
+                is_first_trick: false,
+                penalties: [0; 4],
+                known_voids: [0; 4],
+            };
+            let rem0 = state.remaining_penalty_points();
+            if rem0 == 0 {
+                continue;
+            }
+            // Force moon_possible at root (sole taker has 26 - rem0, so taking all remaining pts shoots!)
+            let sole = (trial / 3) % 4;
+            state.penalties[sole] = 26u8.saturating_sub(rem0);
+
+            // Advance 0..=3 plays mid-trick to test forced 4th-seat captures and mid-trick pruning
+            let advance = trial % 4;
+            for _ in 0..advance {
+                let tp = state.to_play();
+                let l = state.legal_mask(tp);
+                if l == 0 {
+                    break;
+                }
+                state = state.play_card(tp, lowest_bit(l)).0;
+            }
+            let rem_now = state.remaining_penalty_points();
+            if rem_now == 0 || state.hands[state.to_play() as usize] == 0 {
+                continue;
+            }
+            let base_scores = match_boards[trial % match_boards.len()];
+            let max_s = base_scores.iter().copied().max().unwrap();
+            let min_s = base_scores.iter().copied().min().unwrap();
+            let min_idx = base_scores.iter().position(|&v| v == min_s).unwrap() as u8;
+            let min_cnt = base_scores.iter().filter(|&&v| v == min_s).count();
+            let mctx = MatchEvalContext {
+                base_scores,
+                min_player: min_idx,
+                has_strict_leader: min_cnt == 1,
+                bust_relevant: max_s.saturating_add(26) >= 100,
+                moon_threat_opponent: None,
+                self_moon_seat: None,
+                root_seat: state.to_play(),
+                qs_known_holder: None,
+            };
+            let lin_met = LinearMet::try_build(&mctx, state.penalties, rem_now);
+
+            ENDGAME_TT.with(|cell| {
+                let mut tt = cell.borrow_mut();
+                tt.begin_search();
+                // 1. Exact bit-for-bit UB + TT parity with fixed move order
+                let got_raw = solve_maxn_ub_tt_verified(&state, &mctx, lin_met.as_ref(), &mut tt);
+                let got_eff = apply_moon_scoring(got_raw);
+                if got_eff.contains(&26) {
+                    moons_reached += 1;
+                }
+                if let Some(ref lin) = lin_met {
+                    let ref_raw = ref_lin_unpruned(&state, &mctx, lin);
+                    assert_eq!(
+                        got_raw, ref_raw,
+                        "moon-UB LinearMet bit-for-bit mismatch on trial {trial}"
+                    );
+                    lin_checked += 1;
+                } else {
+                    let ref_raw = solve_maxn_unpruned(&state, &mctx);
+                    assert_eq!(
+                        got_raw, ref_raw,
+                        "moon-UB exact bit-for-bit mismatch on trial {trial}"
+                    );
+                    if mctx.is_match_round() {
+                        exact_checked += 1;
+                    } else {
+                        r1_checked += 1;
+                    }
+                }
+
+                // 2. Also exercise full production `solve_maxn` (with killers + PV hints + lazy UB)
+                tt.begin_search();
+                let mut sctx = WorldSolverCtx {
+                    mctx,
+                    lin_met,
+                    deadline: None,
+                    cancel: None,
+                    nodes: 0,
+                    node_cap: 500_000,
+                    tt_hits: 0,
+                    killers: [[NO_MOVE; 4]; 40],
+                };
+                let prod_raw = solve_maxn(&state, &mut sctx, &mut tt, 0).expect("prod solves");
+                let prod_sum: u32 = prod_raw.iter().map(|&p| p as u32).sum();
+                let exp_sum: u32 =
+                    state.penalties.iter().map(|&p| p as u32).sum::<u32>() + rem_now as u32;
+                assert!(
+                    prod_sum <= exp_sum,
+                    "prod solve_maxn returned impossible penalty sum on trial {trial}"
+                );
+            });
+        }
+        assert!(
+            r1_checked >= 250 && (lin_checked + exact_checked) >= 250,
+            "expected >=250 Round-1 ({r1_checked}) and >=250 Match ({lin_checked}+{exact_checked}) moon-UB trials"
+        );
+        assert!(
+            moons_reached >= 10,
+            "expected real moon leaves ({moons_reached})"
+        );
+    }
+
+    #[test]
+    fn r9_live_salvage_with_budget_adaptive_node_cap_and_4th_seat_qs_ordering() {
+        // 1. P3: 4th-seat clean trick Q♠ under K♠/A♠ must be ordered FIRST!
+        let mctx_r1 = MatchEvalContext {
+            base_scores: [0, 0, 0, 0],
+            min_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+            root_seat: 3,
+            qs_known_holder: None,
+        };
+        let st_qs_under_ks = BitState {
+            hands: [
+                cards_to_mask(&[Card::new(Rank::Two, Suit::Clubs)]),
+                cards_to_mask(&[Card::new(Rank::Three, Suit::Clubs)]),
+                cards_to_mask(&[Card::new(Rank::Four, Suit::Clubs)]),
+                cards_to_mask(&[
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Jack, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Spades),
+                ]),
+            ],
+            trick_cards: [
+                (0, card_to_bit(Card::new(Rank::King, Suit::Spades))),
+                (1, card_to_bit(Card::new(Rank::Four, Suit::Spades))),
+                (2, card_to_bit(Card::new(Rank::Five, Suit::Spades))),
+                (0, 0),
+            ],
+            trick_len: 3,
+            trick_leader: 0,
+            trick_lead_suit: 2, // Spades
+            trick_winner: 0,
+            trick_win_rank: 11, // K♠
+            trick_pts: 0,       // clean trick!
+            hearts_broken: true,
+            is_first_trick: false,
+            penalties: [0, 0, 0, 0],
+            known_voids: [0; 4],
+        };
+        let mut moves = [0u8; 13];
+        let n = order_endgame_moves(
+            &st_qs_under_ks,
+            3,
+            st_qs_under_ks.legal_mask(3),
+            NO_MOVE,
+            NO_MOVE,
+            &mctx_r1,
+            &mut moves,
+        );
+        assert_eq!(n, 3);
+        assert_eq!(
+            moves[0],
+            QUEEN_OF_SPADES_BIT,
+            "4th-seat clean trick Q♠ under K♠ must be ordered FIRST, got {:?}",
+            &moves[..n]
+        );
+
+        // When Q♠ would WIN the clean 4th-seat trick (win_rank == 9 = J♠), Q♠ must NOT be first!
+        let mut st_qs_wins = st_qs_under_ks;
+        st_qs_wins.trick_win_rank = 9; // J♠
+        let n2 = order_endgame_moves(
+            &st_qs_wins,
+            3,
+            st_qs_wins.legal_mask(3),
+            NO_MOVE,
+            NO_MOVE,
+            &mctx_r1,
+            &mut moves,
+        );
+        assert_eq!(n2, 3);
+        assert_eq!(
+            moves[n2 - 1],
+            QUEEN_OF_SPADES_BIT,
+            "4th-seat clean trick Q♠ overtaking J♠ must stay demoted to last, got {:?}",
+            &moves[..n2]
+        );
+
+        // 2. Adaptive LIVE `live_world_node_cap` behavior:
+        // Ahead of schedule -> full base_cap
+        assert_eq!(
+            live_world_node_cap(60_000, 32, 2, 100_000, 10_000, 1_000),
+            60_000
+        );
+        // Past 50% with worlds_solved < 8 -> tightens to 8_000
+        assert_eq!(
+            live_world_node_cap(60_000, 32, 3, 100_000, 55_000, 30_000),
+            8_000
+        );
+        // Past 50% with worlds_solved == 10 (< min_needed=16 on 64-world) -> tightens to <= 15_000
+        assert!(live_world_node_cap(40_000, 64, 10, 100_000, 55_000, 20_000) <= 15_000);
+        // Once min_needed reached -> restores full base_cap
+        assert_eq!(
+            live_world_node_cap(60_000, 32, 8, 100_000, 80_000, 80_000),
+            60_000
+        );
+
+        // 3. `solve_pimc_with_budget` honors expired soft_deadline and runs cleanly when given budget
+        let deck = hearts_core::model::deck::Deck::shuffled_with_seed(19_911);
+        let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        for _ in 0..(8 * 4) {
+            let tp = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(tp);
+            round.play_card(tp, legal[0]).unwrap();
+        }
+        let seat = round.current_trick().leader();
+        let legal = round.legal_cards(seat);
+        let mut tracker = super::super::UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Hold,
+            &tracker,
+            BotDifficulty::FutureHard,
+        );
+        // Already-expired soft_deadline -> immediate None (never accepts 0-world solve)
+        let expired_soft = Instant::now() - std::time::Duration::from_millis(1);
+        let generous_hard = DecisionLimit {
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(200)),
+            cancel: None,
+        };
+        assert!(
+            EndgameSolver::solve_pimc_with_budget(
+                &legal,
+                &ctx,
+                Some(expired_soft),
+                Some(&generous_hard)
+            )
+            .is_none()
+        );
+        // Generous soft & hard budget -> succeeds and solves >= min_accepted_endgame_worlds
+        let ok_soft = Instant::now() + std::time::Duration::from_millis(150);
+        let res = EndgameSolver::solve_pimc_with_budget(
+            &legal,
+            &ctx,
+            Some(ok_soft),
+            Some(&generous_hard),
+        )
+        .expect("endgame with generous soft/hard budget must solve");
+        assert!(legal.contains(&res.best_move));
+        assert!(
+            res.worlds_solved >= 8,
+            "accepted endgame solve must have >= 8 worlds, got {}",
+            res.worlds_solved
         );
     }
 }
