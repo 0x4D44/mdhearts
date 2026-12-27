@@ -2697,6 +2697,9 @@ impl EndgameSolver {
 
         let mctx = MatchEvalContext::from_ctx(ctx);
         warm_up_met(&mctx);
+        // Warm up BeliefNet once before capturing `solve_start` so the first LIVE
+        // endgame call does not burn its 40ms/150ms cap dequantizing NN weights.
+        let _ = super::nn_eval::belief_net();
 
         let deterministic = is_deterministic_mode();
         let default_cap_ms = match ctx.difficulty {
@@ -6618,6 +6621,46 @@ mod tests {
         );
 
         // 3. `solve_pimc_with_budget` honors expired soft_deadline and runs cleanly when given budget
+        let _env_lock = crate::cli::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct LiveBudgetEnvGuard {
+            det: Option<std::ffi::OsString>,
+            search_ms: Option<std::ffi::OsString>,
+            hard_cap_ms: Option<std::ffi::OsString>,
+        }
+        impl LiveBudgetEnvGuard {
+            fn new() -> Self {
+                let guard = Self {
+                    det: std::env::var_os("MDH_HARD_DETERMINISTIC"),
+                    search_ms: std::env::var_os("MDH_SEARCH_TIME_MS"),
+                    hard_cap_ms: std::env::var_os("MDH_HARD_TIME_CAP_MS"),
+                };
+                unsafe {
+                    std::env::remove_var("MDH_HARD_DETERMINISTIC");
+                    std::env::remove_var("MDH_SEARCH_TIME_MS");
+                    // Avoid FutureHard's 40ms default cap starving unoptimized debug CI builds.
+                    std::env::set_var("MDH_HARD_TIME_CAP_MS", "5000");
+                }
+                guard
+            }
+        }
+        impl Drop for LiveBudgetEnvGuard {
+            fn drop(&mut self) {
+                let restore = |k: &str, v: &Option<std::ffi::OsString>| unsafe {
+                    if let Some(val) = v {
+                        std::env::set_var(k, val);
+                    } else {
+                        std::env::remove_var(k);
+                    }
+                };
+                restore("MDH_HARD_DETERMINISTIC", &self.det);
+                restore("MDH_SEARCH_TIME_MS", &self.search_ms);
+                restore("MDH_HARD_TIME_CAP_MS", &self.hard_cap_ms);
+            }
+        }
+        let _live_env = LiveBudgetEnvGuard::new();
+
         let deck = hearts_core::model::deck::Deck::shuffled_with_seed(19_911);
         let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
         for _ in 0..(8 * 4) {
@@ -6645,7 +6688,7 @@ mod tests {
         // Already-expired soft_deadline -> immediate None (never accepts 0-world solve)
         let expired_soft = Instant::now() - std::time::Duration::from_millis(1);
         let generous_hard = DecisionLimit {
-            deadline: Some(Instant::now() + std::time::Duration::from_millis(200)),
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(3_000)),
             cancel: None,
         };
         assert!(
@@ -6658,7 +6701,7 @@ mod tests {
             .is_none()
         );
         // Generous soft & hard budget -> succeeds and solves >= min_accepted_endgame_worlds
-        let ok_soft = Instant::now() + std::time::Duration::from_millis(150);
+        let ok_soft = Instant::now() + std::time::Duration::from_millis(2_000);
         let res = EndgameSolver::solve_pimc_with_budget(
             &legal,
             &ctx,
