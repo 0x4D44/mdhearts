@@ -2395,8 +2395,7 @@ pub(crate) fn run_pimc_search(
     // timed-out endgame attempt NEVER starves the Stage-1 rollout fallback.
     let tried_endgame = should_use_exact_endgame(ctx);
     if tried_endgame {
-        let eg_limit_val;
-        let eg_limit = if !deterministic {
+        let soft_eg_dl = if !deterministic {
             let total_ms = match limit.and_then(|l| l.remaining_millis()) {
                 Some(rem) => rem.min(cap_ms),
                 None => cap_ms,
@@ -2407,20 +2406,15 @@ pub(crate) fn run_pimc_search(
                 ((total_ms as u64) * 3 / 4).max(4)
             };
             let eg_dl = start + std::time::Duration::from_millis(eg_ms);
-            let dl = match ext_deadline {
-                Some(ext) => Some(ext.min(eg_dl)),
-                None => Some(eg_dl),
-            };
-            eg_limit_val = DecisionLimit {
-                deadline: dl,
-                cancel,
-            };
-            Some(&eg_limit_val)
+            Some(match ext_deadline {
+                Some(ext) => ext.min(eg_dl),
+                None => eg_dl,
+            })
         } else {
-            limit
+            None
         };
 
-        if let Some(eg) = EndgameSolver::solve_pimc(legal, ctx, eg_limit) {
+        if let Some(eg) = EndgameSolver::solve_pimc_with_budget(legal, ctx, soft_eg_dl, limit) {
             let elapsed_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
             return Some(DeepSearchResult {
                 best_move: eg.best_move,

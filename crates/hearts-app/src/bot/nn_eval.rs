@@ -1404,20 +1404,14 @@ pub fn extract_belief_features_from_parts(
             }
         } else {
             if let Some(src) = pass_source {
-                for &c in tracker.known_received_cards_from(observer, src) {
-                    rec_suit_cnt[c.suit as usize] += 1;
-                    if c.is_queen_of_spades() {
-                        rec_has_qs = true;
-                    } else if c.suit == Suit::Spades && matches!(c.rank, Rank::Ace | Rank::King) {
-                        rec_has_as_ks = true;
-                    }
+                let rec_mask = tracker.received_pass_mask(observer, src);
+                for (s, &sm) in SUIT_MASKS.iter().enumerate() {
+                    rec_suit_cnt[s] = (rec_mask & sm).count_ones() as u8;
                 }
+                rec_has_qs = (rec_mask & QS_MASK) != 0;
+                rec_has_as_ks = (rec_mask & (AS_MASK | KS_MASK)) != 0;
             }
-            for &c in tracker.known_passed_cards_to(observer, pass_target) {
-                if c.is_queen_of_spades() {
-                    out_has_qs = true;
-                }
-            }
+            out_has_qs = tracker.passed_qs_out(observer);
         }
 
         for s in 0..4 {

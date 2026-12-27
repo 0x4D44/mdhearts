@@ -2606,6 +2606,7 @@ pub struct EndgameSolver;
 impl EndgameSolver {
     /// Solve the endgame via fair PIMC across `K` sampled worlds (Common Random Numbers).
     /// Returns `None` if not in endgame, disabled, timed out before solving any world, or empty legal.
+    #[cfg(test)]
     pub(crate) fn solve_pimc(
         legal: &[Card],
         ctx: &BotContext<'_>,
