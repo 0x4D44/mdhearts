@@ -871,11 +871,12 @@ impl LinearMet {
         }
         let s = seat as usize;
         let w = &self.weights[s];
-        let mut u = self.base_bp[s]
+        let mut u = (self.base_bp[s]
             + w[0] * (eff[0] as i32)
             + w[1] * (eff[1] as i32)
             + w[2] * (eff[2] as i32)
-            + w[3] * (eff[3] as i32);
+            + w[3] * (eff[3] as i32))
+            .min(10_000 - 2 * (eff[s] as i32));
         if let Some(sh) = mctx.moon_threat_opponent
             && sh != seat
             && eff[sh as usize] > 0
@@ -1731,8 +1732,7 @@ fn order_endgame_moves(
                         }
                     } else if is_fourth && state.trick_pts == 0 {
                         // Clean 4th-seat trick: dumping Q♠ under K♠/A♠ is almost always best
-                        // (unless it kingmakes a rival); if bust_target is winning and we hold a
-                        // penalty follow that ducks, prefer ducking; otherwise dump high!
+                        // (unless it kingmakes a rival); otherwise dump high!
                         if rank < win_rank && b == QUEEN_OF_SPADES_BIT {
                             if is_kingmake(13) {
                                 40 - rank
@@ -1741,11 +1741,6 @@ fn order_endgame_moves(
                             } else {
                                 -100
                             }
-                        } else if fourth_winner_is_bust_target
-                            && rank < win_rank
-                            && is_penalty_bit(b)
-                        {
-                            -60 - rank
                         } else if b == QUEEN_OF_SPADES_BIT {
                             50
                         } else {
@@ -2037,7 +2032,8 @@ pub(crate) fn compute_linear_upper_bound(
     } else {
         rem_pts.saturating_sub(forced_self)
     };
-    u + lin.max_opp_weight[s] * (rem_free as i32)
+    let my_min_pen = state.penalties[s].saturating_add(forced_self);
+    (u + lin.max_opp_weight[s] * (rem_free as i32)).min(10_000 - 2 * (my_min_pen as i32))
 }
 
 /// Strictly sound upper bound on `utility_for_seat(final_raw, to_play, mctx)` whenever
@@ -2581,7 +2577,13 @@ fn live_world_node_cap(
     if solve_budget_us == 0 || worlds_solved >= min_needed {
         return base_cap;
     }
-    let mut cap = base_cap;
+    // Conservative initial cap on World 0 so one pathological World 0 cannot burn most of
+    // `solve_dl` before adaptive capping activates on World 1+.
+    let mut cap = if worlds_solved == 0 {
+        base_cap.min((base_cap / 2).max(15_000))
+    } else {
+        base_cap
+    };
     if elapsed_us * 2 >= solve_budget_us {
         let late_cap = if worlds_solved < 8 || elapsed_us * 4 >= solve_budget_us * 3 {
             8_000
@@ -2599,6 +2601,65 @@ fn live_world_node_cap(
         cap = cap.min(fair_share);
     }
     cap
+}
+
+/// Per-world wall-clock slice in LIVE mode while `worlds_solved < min_accepted_endgame_worlds`
+/// so a single pathological early world (especially World 0) cannot burn most of `solve_dl`
+/// before remaining worlds even start. Never called in deterministic mode.
+#[inline]
+fn live_world_deadline_slice_us(
+    world_count: usize,
+    worlds_solved: usize,
+    rem_us: u64,
+) -> Option<u64> {
+    let min_needed = min_accepted_endgame_worlds(world_count);
+    if rem_us == 0 || worlds_solved >= min_needed {
+        return None;
+    }
+    let rem_min = min_needed - worlds_solved;
+    if rem_min <= 1 {
+        return None;
+    }
+    let fair_share = rem_us / (rem_min as u64);
+    Some(fair_share.saturating_mul(2).max(3_000).min(rem_us))
+}
+
+/// Maximum number of LIVE salvage rollout worlds allowed after hitting `solve_dl`.
+/// Requires `exact_worlds_solved >= 4` and caps extra rollouts so salvage only fills up to
+/// `min_accepted_endgame_worlds(world_count)`, adds at most `exact_worlds_solved` rollout worlds,
+/// and preserves a `>= 50%` post-salvage exact-world ratio (`exact_worlds_solved * 2 >= post_worlds`).
+#[inline]
+fn live_salvage_extra_target(
+    hand_len: usize,
+    world_count: usize,
+    worlds_solved: usize,
+    exact_worlds_solved: usize,
+) -> usize {
+    if exact_worlds_solved < 4
+        || accept_endgame_solve(hand_len, world_count, worlds_solved, exact_worlds_solved)
+    {
+        return 0;
+    }
+    let min_needed = min_accepted_endgame_worlds(world_count);
+    let needed = min_needed.saturating_sub(worlds_solved);
+    let ratio_budget = (exact_worlds_solved * 2).saturating_sub(worlds_solved);
+    needed.min(exact_worlds_solved).min(ratio_budget)
+}
+
+/// Post-salvage acceptance guard: exact Max^n worlds must remain `>= 4` and `>= 50%` of solved
+/// worlds, and real salvage rollouts must have lifted `worlds_solved` to the acceptance threshold.
+#[inline]
+fn accept_live_salvage(
+    world_count: usize,
+    worlds_solved: usize,
+    exact_worlds_solved: usize,
+    salvaged_worlds: usize,
+) -> bool {
+    exact_worlds_solved >= 4
+        && exact_worlds_solved * 2 >= worlds_solved
+        && salvaged_worlds > 0
+        && (worlds_solved >= min_accepted_endgame_worlds(world_count)
+            || (salvaged_worlds >= 4 && worlds_solved >= 8))
 }
 
 pub struct EndgameSolver;
@@ -2655,12 +2716,10 @@ impl EndgameSolver {
     /// outer hard limit (`hard_limit`).
     ///
     /// Max^n world solving stops at `solve_dl = min(soft_deadline, cap_dl, hard_limit.deadline)`.
-    /// When LIVE solving expires at `solve_dl` with `4..` worlds (short of `accept_endgame_solve`),
-    /// salvage rollouts run up to `min(world_count, worlds_solved + 12)` within
-    /// `salvage_dl = (now + 6ms).min(cap_dl).min(hard_limit.deadline)` — using the true hard
-    /// deadline rather than the already-expired `soft_deadline` — and accept ONLY if at least
-    /// `4` salvage worlds complete (reaching `>= 8` total worlds) or `min_accepted_endgame_worlds`
-    /// is reached with `salvaged_worlds > 0`.
+    /// When LIVE solving expires at `solve_dl` with `exact_worlds_solved >= 4` (short of
+    /// `accept_endgame_solve`), salvage rollouts fill up to `min_accepted_endgame_worlds(world_count)`
+    /// (at most `exact_worlds_solved` extra rollout worlds, preserving `>= 50%` exact worlds and
+    /// `2x` exact-world voting weight) within `salvage_dl = (now + 6ms).min(cap_dl).min(hard_limit.deadline)`.
     pub(crate) fn solve_pimc_with_budget(
         legal: &[Card],
         ctx: &BotContext<'_>,
@@ -2760,6 +2819,7 @@ impl EndgameSolver {
         let mut rng = SmallRng::seed_from_u64(seed);
 
         let mut score_sums = vec![0i64; legal.len()];
+        let mut score_weight_sum = 0i64;
         let mut worlds_solved = 0usize;
         let mut exact_worlds_solved = 0usize;
         let mut total_nodes = 0usize;
@@ -2808,6 +2868,17 @@ impl EndgameSolver {
                 } else {
                     node_cap_per_world
                 };
+                let world_dl = if !deterministic
+                    && let Some(dl) = solve_dl
+                    && let Some(slice_us) = live_world_deadline_slice_us(
+                        world_count,
+                        worlds_solved,
+                        dl.saturating_duration_since(now).as_micros() as u64,
+                    ) {
+                    Some((now + std::time::Duration::from_micros(slice_us)).min(dl))
+                } else {
+                    solve_dl
+                };
 
                 let hands = sampler.sample_masks(&mut rng);
                 let root_state =
@@ -2818,7 +2889,7 @@ impl EndgameSolver {
                 let mut sctx = WorldSolverCtx {
                     mctx,
                     lin_met,
-                    deadline: solve_dl,
+                    deadline: world_dl,
                     cancel,
                     nodes: 0,
                     node_cap: world_node_cap,
@@ -2863,7 +2934,11 @@ impl EndgameSolver {
                         None => {
                             let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
                             let dl_hit = solve_dl.is_some_and(|dl| Instant::now() >= dl);
-                            if !cancelled && !dl_hit && sctx.nodes > sctx.node_cap {
+                            let world_slice_hit = world_dl.is_some_and(|wdl| Instant::now() >= wdl);
+                            if !cancelled
+                                && !dl_hit
+                                && (sctx.nodes > sctx.node_cap || world_slice_hit)
+                            {
                                 hit_node_cap = true;
                             } else {
                                 if dl_hit && !cancelled {
@@ -2903,15 +2978,19 @@ impl EndgameSolver {
                 }
 
                 if !timed_out {
+                    // Weight exact Max^n worlds 2x vs non-exact rollout worlds (1x) so greedy
+                    // rollouts can never outvote exact solutions while all-exact averages stay bit-exact.
+                    let world_w: i64 = if hit_node_cap { 1 } else { 2 };
                     let mut best_sum = i64::MIN;
                     for (idx, &bit) in legal_bits.iter().enumerate() {
                         let rep = reps[bit as usize];
-                        score_sums[idx] += rep_scores[rep as usize].unwrap_or(0) as i64;
+                        score_sums[idx] += world_w * (rep_scores[rep as usize].unwrap_or(0) as i64);
                         if score_sums[idx] > best_sum {
                             best_sum = score_sums[idx];
                             root_pv_move = bit;
                         }
                     }
+                    score_weight_sum += world_w;
                     worlds_solved += 1;
                     if !hit_node_cap {
                         exact_worlds_solved += 1;
@@ -2937,28 +3016,23 @@ impl EndgameSolver {
             }
         });
 
-        // LIVE cap salvage: never throw away 4..7 exact solved Max^n worlds when hitting the soft
-        // `solve_dl` (not cancelled)! Merge solved exact worlds with fast policy rollouts on
-        // remaining worlds (up to `min(world_count, worlds_solved + 12)` within `salvage_dl =
-        // (now + 6ms).min(hard_dl)` — using the true hard deadline, NOT the expired `soft_deadline`)
-        // and accept ONLY if real salvage worlds ran (`salvaged_worlds >= 4 && worlds_solved >= 8`,
-        // or `salvaged_worlds > 0 && worlds_solved >= min_accepted_endgame_worlds`). Never accept
-        // a raw 4-world solve with 0 salvage rollouts!
+        // LIVE cap salvage: preserve >= 4 exact Max^n worlds when hitting `solve_dl` (not
+        // cancelled) without letting greedy rollouts dilute or outvote exact solutions.
+        // Only fill up to `min_accepted_endgame_worlds(world_count)` (at most `exact_worlds_solved`
+        // extra rollout worlds, preserving `>= 50%` exact worlds and `>= 2/3` exact voting weight);
+        // otherwise return `None` to fall back cleanly to PlayNet SO-ISMCTS!
         let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-        let salvaged_live = if !deterministic
-            && !cancelled
-            && hit_deadline
-            && worlds_solved >= 4
-            && !accept_endgame_solve(hand_len, world_count, worlds_solved, exact_worlds_solved)
-            && ((hand_len <= 5 && exact_worlds_solved * 3 >= worlds_solved)
-                || (hand_len >= 6 && exact_worlds_solved * 2 >= worlds_solved))
-        {
+        let extra_target = if !deterministic && !cancelled && hit_deadline {
+            live_salvage_extra_target(hand_len, world_count, worlds_solved, exact_worlds_solved)
+        } else {
+            0
+        };
+        let salvaged_live = if extra_target > 0 {
             let base_salvage_dl = Instant::now() + std::time::Duration::from_millis(6);
             let salvage_dl = match hard_dl {
                 Some(h) => base_salvage_dl.min(h),
                 None => base_salvage_dl,
             };
-            let extra_target = world_count.saturating_sub(worlds_solved).min(12);
             let mut salvaged_worlds = 0usize;
             for _ in 0..extra_target {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -2990,12 +3064,16 @@ impl EndgameSolver {
                     let rep = reps[bit as usize];
                     score_sums[idx] += rep_scores[rep as usize].unwrap_or(0) as i64;
                 }
+                score_weight_sum += 1;
                 worlds_solved += 1;
                 salvaged_worlds += 1;
             }
-            (salvaged_worlds >= 4 && worlds_solved >= 8)
-                || (salvaged_worlds > 0
-                    && worlds_solved >= min_accepted_endgame_worlds(world_count))
+            accept_live_salvage(
+                world_count,
+                worlds_solved,
+                exact_worlds_solved,
+                salvaged_worlds,
+            )
         } else {
             false
         };
@@ -3015,8 +3093,9 @@ impl EndgameSolver {
         // strictly as secondary tie-breaker so heuristic noise can NEVER flip a real score gap.
         let base_map: Vec<(Card, i32)> = PlayPlanner::explain_candidates(legal, ctx);
         let mut ranked: Vec<(Card, i32, i32)> = Vec::with_capacity(legal.len());
+        let denom = score_weight_sum.max(1);
         for (idx, &card) in legal.iter().enumerate() {
-            let avg = (score_sums[idx] / (worlds_solved as i64)) as i32;
+            let avg = (score_sums[idx] / denom) as i32;
             let base = base_map
                 .iter()
                 .find(|(c, _)| *c == card)
@@ -6714,6 +6793,162 @@ mod tests {
             res.worlds_solved >= 8,
             "accepted endgame solve must have >= 8 worlds, got {}",
             res.worlds_solved
+        );
+    }
+
+    #[test]
+    fn r10_live_salvage_exactness_floor_world0_cap_and_linear_met_clamp_soundness() {
+        use rand::Rng;
+
+        // 1. LIVE salvage exactness floor (P1-2):
+        // Fewer than 4 exact worlds -> NEVER enter salvage (0 extra target, fall back to SO-ISMCTS).
+        assert_eq!(live_salvage_extra_target(5, 24, 4, 2), 0);
+        assert_eq!(live_salvage_extra_target(5, 32, 4, 3), 0);
+        assert_eq!(live_salvage_extra_target(6, 32, 6, 3), 0);
+        assert!(!accept_live_salvage(24, 8, 2, 4));
+        assert!(!accept_live_salvage(24, 16, 2, 12)); // 12.5% exact must NEVER pass!
+        assert!(!accept_live_salvage(24, 16, 4, 12)); // 3:1 rollout dilution must NEVER pass!
+
+        // 4 exact worlds out of 4 solved (world_count=24/32, min_needed=8):
+        // salvage caps at 4 extra rollouts -> 8 total, 4 exact (50% exact, 2:1 exact vote weight).
+        assert_eq!(live_salvage_extra_target(5, 24, 4, 4), 4);
+        assert_eq!(live_salvage_extra_target(6, 32, 4, 4), 4);
+        assert!(accept_live_salvage(24, 8, 4, 4));
+        assert!(!accept_live_salvage(24, 8, 4, 0)); // 0 salvage worlds never accepted
+
+        // 5 solved (4 exact + 1 node-cap rollout), min_needed=8:
+        // ratio_budget = 2*4 - 5 = 3, needed = 8 - 5 = 3 -> 3 extra -> 8 total, 4 exact (50%).
+        assert_eq!(live_salvage_extra_target(5, 24, 5, 4), 3);
+        assert!(accept_live_salvage(24, 8, 4, 3));
+
+        // 6 solved (4 exact + 2 rollouts), world_count=64 (min_needed=16):
+        // ratio_budget = 2*4 - 6 = 2 -> cannot even reach 8 with 4 salvage, or 16 -> rejected!
+        assert_eq!(live_salvage_extra_target(5, 64, 6, 4), 2);
+        assert!(!accept_live_salvage(64, 8, 4, 2)); // 8 < min_needed(16) and salvaged(2) < 4
+
+        // 6 exact out of 6 solved on world_count=64 (min_needed=16):
+        // capped at exact_worlds_solved (6) -> 12 total (50% exact), accepted since salvaged>=4 && worlds>=8.
+        assert_eq!(live_salvage_extra_target(5, 64, 6, 6), 6);
+        assert!(accept_live_salvage(64, 12, 6, 6));
+
+        // 2. World-0 starvation protection (P2 Perf):
+        // World 0 gets a conservative initial node cap (<= base_cap/2, floor 15k)
+        assert_eq!(live_world_node_cap(60_000, 32, 0, 100_000, 0, 0), 30_000);
+        assert_eq!(live_world_node_cap(40_000, 64, 0, 100_000, 0, 0), 20_000);
+        assert_eq!(live_world_node_cap(25_000, 24, 0, 40_000, 0, 0), 15_000);
+        // World 0 also gets a bounded wall-clock slice (2 / min_needed of remaining budget):
+        // On 40ms with min_needed=8 -> 10ms (25% of budget), so World 0 cannot starve Worlds 1..7!
+        assert_eq!(live_world_deadline_slice_us(24, 0, 40_000), Some(10_000));
+        assert_eq!(live_world_deadline_slice_us(64, 0, 150_000), Some(18_750));
+        // Once min_needed reached -> no per-world slice cap (None)
+        assert_eq!(live_world_deadline_slice_us(24, 8, 40_000), None);
+        assert_eq!(live_world_deadline_slice_us(24, 7, 40_000), None);
+
+        // 3. LinearMet non-moon clamp (<= 10_000 - 2 * eff[s]) + exhaustive UB soundness:
+        let lopsided_boards: [[u32; 4]; 5] = [
+            [0, 50, 70, 70],
+            [0, 60, 70, 70],
+            [5, 65, 70, 72],
+            [10, 68, 70, 72],
+            [20, 45, 60, 70],
+        ];
+        let mut clamp_triggered = 0usize;
+        let mut rng = SmallRng::seed_from_u64(0x1010_5AFE_C1A4_0001);
+        for &base_scores in &lopsided_boards {
+            let mctx = MatchEvalContext {
+                base_scores,
+                min_player: 0,
+                has_strict_leader: true,
+                bust_relevant: false,
+                moon_threat_opponent: None,
+                self_moon_seat: None,
+                root_seat: 0,
+                qs_known_holder: None,
+            };
+            let root_pen = [0u8; 4];
+            let root_rem = 26u8;
+            let Some(lin) = LinearMet::try_build(&mctx, root_pen, root_rem) else {
+                continue;
+            };
+            // Check every non-moon distribution of `root_rem` points across 4 seats!
+            for p0 in 0..=25u8 {
+                for p1 in 0..=(26 - p0).min(25) {
+                    for p2 in 0..=(26 - p0 - p1).min(25) {
+                        let p3 = 26 - p0 - p1 - p2;
+                        if p3 == 26 {
+                            continue;
+                        }
+                        let eff = [p0, p1, p2, p3];
+                        for seat in 0..4u8 {
+                            let u = lin.utility_for_seat(eff, seat, &mctx);
+                            let ceiling = 10_000 - 2 * (eff[seat as usize] as i32);
+                            assert!(
+                                u <= ceiling,
+                                "LinearMet non-moon utility {u} exceeded clamp {ceiling} for board={base_scores:?} eff={eff:?} seat={seat}"
+                            );
+                            let raw = lin.base_bp[seat as usize]
+                                + lin.weights[seat as usize][0] * (p0 as i32)
+                                + lin.weights[seat as usize][1] * (p1 as i32)
+                                + lin.weights[seat as usize][2] * (p2 as i32)
+                                + lin.weights[seat as usize][3] * (p3 as i32);
+                            if raw > ceiling {
+                                clamp_triggered += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Randomized mid-round UB soundness checks across 200 states per board:
+            for _ in 0..200 {
+                let mut cur_pen = [0u8; 4];
+                let taken = rng.gen_range(0..=20u8);
+                for _ in 0..taken {
+                    cur_pen[rng.gen_range(0..4)] += 1;
+                }
+                let rem = 26 - taken;
+                let st = BitState {
+                    hands: [
+                        cards_to_mask(&[Card::new(Rank::Two, Suit::Clubs)]),
+                        cards_to_mask(&[Card::new(Rank::Three, Suit::Clubs)]),
+                        cards_to_mask(&[Card::new(Rank::Four, Suit::Clubs)]),
+                        cards_to_mask(&[Card::new(Rank::Five, Suit::Clubs)]),
+                    ],
+                    trick_cards: [(0, 0); 4],
+                    trick_len: 0,
+                    trick_leader: 0,
+                    trick_lead_suit: 0,
+                    trick_winner: 0,
+                    trick_win_rank: 0,
+                    trick_pts: 0,
+                    hearts_broken: true,
+                    is_first_trick: false,
+                    penalties: cur_pen,
+                    known_voids: [0; 4],
+                };
+                for seat in 0..4u8 {
+                    let ub =
+                        compute_linear_upper_bound(&st, seat, st.hands[seat as usize], rem, &lin);
+                    for _ in 0..25 {
+                        let mut fin = cur_pen;
+                        for _ in 0..rem {
+                            fin[rng.gen_range(0..4)] += 1;
+                        }
+                        if fin.contains(&26) {
+                            continue;
+                        }
+                        let u = lin.utility_for_seat(fin, seat, &mctx);
+                        assert!(
+                            u <= ub,
+                            "compute_linear_upper_bound unsound after clamp: u={u} > ub={ub} (board={base_scores:?} cur={cur_pen:?} fin={fin:?} seat={seat})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            clamp_triggered > 0,
+            "expected lopsided boards to exercise the LinearMet non-moon clamp"
         );
     }
 }

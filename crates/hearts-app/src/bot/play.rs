@@ -392,7 +392,10 @@ fn prob_win_trick(
         return if non_void_after >= total_non_void_opponents {
             0
         } else {
-            4
+            ((1.0 - non_void_after as f64 / total_non_void_opponents as f64)
+                .powi(higher_unseen as i32)
+                * 100.0)
+                .round() as i32
         };
     }
     let avg_len = (unseen_in_suit as f64 / total_non_void_opponents.max(1) as f64).clamp(1.0, 5.0);
@@ -765,6 +768,8 @@ fn score_slough(
 
     let feeding_moon_shooter = info.is_feeding_moon_shooter(ctx, lead);
 
+    let mut hunt_match_bust = false;
+
     // 1. Target feed adjustment (for non-shooter-feed penalties; moon-defense shooter refusal
     //    and kingmaker bust refusal are applied flat below so low `prov_certainty_pct` can
     //    never dilute them below Q♠'s +22,000 danger).
@@ -785,7 +790,25 @@ fn score_slough(
             score += fv.max(20_000);
         } else {
             let fv = feed_value(pw, card_pen, info.table_penalties, ctx, style, info);
-            score += (fv * prov_certainty_pct) / 100;
+            let scaled_fv = (fv * prov_certainty_pct) / 100;
+            let round_penalties = ctx.round.penalty_totals();
+            let winner_before = ctx.scores.score(pw)
+                + round_penalties[pw.index()] as u32
+                + info.table_penalties as u32;
+            let winner_after = winner_before + card_pen as u32;
+            if style == BotStyle::HuntLeader
+                && winner_before < 100
+                && winner_after >= 100
+                && prov_certainty_pct >= 70
+            {
+                // Immediate match-winning bust floor: never discard bare A♠ (+19,400) over a
+                // match-clinching heart slough!
+                hunt_match_bust = true;
+                let bust_floor = (28_000 * prov_certainty_pct) / 100;
+                score += scaled_fv.max(bust_floor);
+            } else {
+                score += scaled_fv;
+            }
         }
     }
 
@@ -839,7 +862,7 @@ fn score_slough(
             } else if higher_h == 1 && lower_h >= 2 {
                 score += 700;
             }
-            if info.moon_threat.is_none() {
+            if info.moon_threat.is_none() && !hunt_match_bust {
                 if lower_h == 0 && higher_h > 0 && card.rank <= Rank::Nine {
                     // Guaranteed live ducking heart: preserve it over risky mid/high cards.
                     score -= 900;
@@ -915,9 +938,9 @@ fn score_slough(
 
     // 4. Void creation bonus (tapered in endgame so we don't discard our last exit card),
     //    and protect our last singleton low exit card (`cards_left <= 6`, `my_low_card_count == 1`).
-    if suit_count == 1 && card.suit != Suit::Hearts {
-        if !feeding_moon_shooter
-            && info.cards_left <= 6
+    //    Skipped under `feeding_moon_shooter` so singleton stoppers (Q♦/J♦) never get a void bonus!
+    if suit_count == 1 && card.suit != Suit::Hearts && !feeding_moon_shooter {
+        if info.cards_left <= 6
             && info.my_low_card_count == 1
             && !card.is_queen_of_spades()
             && info.lower_unseen(card.suit, card.rank.value()) == 0
@@ -1390,7 +1413,7 @@ fn score_lead(card: Card, ctx: &BotContext<'_>, style: BotStyle, info: &PublicTr
         }
         if ctx.tracker.is_void(shooter, card.suit) {
             // Don't give the shooter a free discard!
-            score -= 4_000;
+            score -= 7_500;
         }
         // Lead a low card in a suit where shooter must follow to test/strip their winners.
         score += (100 - p_win) * 35 - rank_val * 80;
@@ -2977,7 +3000,7 @@ mod tests {
     #[test]
     fn prob_win_trick_is_monotonic_at_full_higher_unseen() {
         assert_eq!(prob_win_trick(4, 4, 2, 2), 0);
-        assert_eq!(prob_win_trick(4, 4, 1, 2), 4);
+        assert_eq!(prob_win_trick(4, 4, 1, 2), 6);
         let mut prev = 100;
         for higher in 0..=6 {
             let p = prob_win_trick(higher, 6, 2, 2);
@@ -3158,5 +3181,347 @@ mod tests {
         assert_eq!(prob_win_trick(1, 1, 1, 2), 50);
         // When all non-void opponents act after us, whoever holds the higher card MUST beat us -> 0%.
         assert_eq!(prob_win_trick(1, 1, 3, 3), 0);
+    }
+
+    #[test]
+    fn r10_hunt_leader_match_bust_heart_slough_beats_bare_ace_spades() {
+        // Exact [20, 99, 50, 50] counterexample:
+        // North (us, 20) is sole leader; East (99) is winning a Diamonds trick with A♦ (100% certain).
+        // North is void in Diamonds and holds bare A♠ (with Q♠ unseen -> +19,400 w/ void bonus),
+        // 2♥ (lowest unseen heart, with K♥ in hand -> previously penalized -900/-1,200), and K♥.
+        // Sloughing a heart busts East from 99 -> 100 and CLINCHES THE MATCH immediately!
+        let seat = PlayerPosition::North;
+        let round = build_round(
+            PlayerPosition::East,
+            [
+                // North (8 cards so void bonus +2,800 is active on bare A♠!)
+                vec![
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::King, Suit::Hearts),
+                    Card::new(Rank::Two, Suit::Clubs),
+                    Card::new(Rank::Three, Suit::Clubs),
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Five, Suit::Clubs),
+                    Card::new(Rank::Six, Suit::Clubs),
+                ],
+                // East (7 cards remaining after leading A♦)
+                vec![
+                    Card::new(Rank::Queen, Suit::Spades),
+                    Card::new(Rank::Three, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Clubs),
+                    Card::new(Rank::Nine, Suit::Clubs),
+                    Card::new(Rank::Ten, Suit::Clubs),
+                ],
+                // South (7 cards remaining after following 4♦)
+                vec![
+                    Card::new(Rank::Two, Suit::Spades),
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Five, Suit::Hearts),
+                    Card::new(Rank::Six, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                    Card::new(Rank::Jack, Suit::Clubs),
+                    Card::new(Rank::Queen, Suit::Clubs),
+                ],
+                // West (7 cards remaining after following 5♦)
+                vec![
+                    Card::new(Rank::Four, Suit::Spades),
+                    Card::new(Rank::Five, Suit::Spades),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Hearts),
+                    Card::new(Rank::King, Suit::Clubs),
+                    Card::new(Rank::Ace, Suit::Clubs),
+                ],
+            ],
+            &[
+                (PlayerPosition::East, Card::new(Rank::Ace, Suit::Diamonds)),
+                (PlayerPosition::South, Card::new(Rank::Four, Suit::Diamonds)),
+                (PlayerPosition::West, Card::new(Rank::Five, Suit::Diamonds)),
+            ],
+            true,
+        );
+        let scores = build_scores([20, 99, 50, 50]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        assert_eq!(determine_style(&ctx), BotStyle::HuntLeader);
+
+        // Even if North only holds bare A♠ and 2♥ (+ non-heart fillers), 2♥ MUST beat bare A♠!
+        let info = PublicTrickInfo::build(&ctx);
+        let s_2h = score_candidate(
+            Card::new(Rank::Two, Suit::Hearts),
+            &ctx,
+            BotStyle::HuntLeader,
+            &info,
+        );
+        let s_as = score_candidate(
+            Card::new(Rank::Ace, Suit::Spades),
+            &ctx,
+            BotStyle::HuntLeader,
+            &info,
+        );
+        assert!(
+            s_2h > s_as,
+            "match-clinching 2♥ ({s_2h}) must strictly beat bare A♠ ({s_as}) in HuntLeader [20, 99, 50, 50]"
+        );
+        let chosen = PlayPlanner::choose(&round.legal_cards(seat), &ctx).unwrap();
+        assert_eq!(
+            chosen.suit,
+            Suit::Hearts,
+            "PlayPlanner must slough a match-clinching Heart over bare A♠, got {chosen}"
+        );
+    }
+
+    #[test]
+    fn r10_moon_defense_slough_does_not_give_void_bonus_to_singleton_stopper() {
+        // West is a moon shooter (committed) winning a Clubs trick with A♣.
+        // North (us) is void in Clubs with 8 cards: singleton Q♦ stopper vs multi-card low 3♠/4♠.
+        // Under feeding_moon_shooter, Q♦ must NOT get a +2,800 void-creation bonus!
+        let seat = PlayerPosition::North;
+        let round = build_round(
+            PlayerPosition::West,
+            [
+                vec![
+                    Card::new(Rank::Queen, Suit::Diamonds), // singleton stopper!
+                    Card::new(Rank::Three, Suit::Spades),
+                    Card::new(Rank::Four, Suit::Spades),
+                    Card::new(Rank::Five, Suit::Spades),
+                    Card::new(Rank::Two, Suit::Hearts),
+                    Card::new(Rank::Three, Suit::Hearts),
+                    Card::new(Rank::Four, Suit::Hearts),
+                    Card::new(Rank::Five, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Spades),
+                    Card::new(Rank::Seven, Suit::Spades),
+                    Card::new(Rank::Eight, Suit::Spades),
+                    Card::new(Rank::Six, Suit::Hearts),
+                    Card::new(Rank::Seven, Suit::Hearts),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Diamonds),
+                    Card::new(Rank::Nine, Suit::Spades),
+                    Card::new(Rank::Ten, Suit::Spades),
+                    Card::new(Rank::Jack, Suit::Spades),
+                    Card::new(Rank::Nine, Suit::Hearts),
+                    Card::new(Rank::Ten, Suit::Hearts),
+                    Card::new(Rank::Jack, Suit::Hearts),
+                ],
+                vec![
+                    Card::new(Rank::Four, Suit::Diamonds),
+                    Card::new(Rank::Five, Suit::Diamonds),
+                    Card::new(Rank::Six, Suit::Diamonds),
+                    Card::new(Rank::King, Suit::Spades),
+                    Card::new(Rank::Ace, Suit::Spades),
+                    Card::new(Rank::Queen, Suit::Hearts),
+                    Card::new(Rank::King, Suit::Hearts),
+                ],
+            ],
+            &[(PlayerPosition::West, Card::new(Rank::Ace, Suit::Clubs))],
+            true,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        // Mark West as committed moon shooter with sole penalties via trick history simulation:
+        // Directly construct a round with West having taken 6 pts in trick history.
+        let mut trick_hist = Trick::new(PlayerPosition::West);
+        trick_hist
+            .play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        trick_hist
+            .play(PlayerPosition::North, Card::new(Rank::Six, Suit::Hearts))
+            .unwrap();
+        trick_hist
+            .play(PlayerPosition::East, Card::new(Rank::Seven, Suit::Hearts))
+            .unwrap();
+        trick_hist
+            .play(PlayerPosition::South, Card::new(Rank::Eight, Suit::Hearts))
+            .unwrap();
+        let mut trick_hist2 = Trick::new(PlayerPosition::West);
+        trick_hist2
+            .play(PlayerPosition::West, Card::new(Rank::King, Suit::Hearts))
+            .unwrap();
+        trick_hist2
+            .play(PlayerPosition::North, Card::new(Rank::Nine, Suit::Hearts))
+            .unwrap();
+        trick_hist2
+            .play(PlayerPosition::East, Card::new(Rank::Ten, Suit::Hearts))
+            .unwrap();
+        trick_hist2
+            .play(PlayerPosition::South, Card::new(Rank::Jack, Suit::Hearts))
+            .unwrap();
+        let mut cur = Trick::new(PlayerPosition::West);
+        cur.play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Clubs))
+            .unwrap();
+        let round_moon = RoundState::from_hands_with_state(
+            [
+                round.hand(PlayerPosition::North).clone(),
+                round.hand(PlayerPosition::East).clone(),
+                round.hand(PlayerPosition::South).clone(),
+                round.hand(PlayerPosition::West).clone(),
+            ],
+            PlayerPosition::West,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            cur,
+            vec![trick_hist, trick_hist2],
+            true,
+        );
+        tracker.reset_for_round(&round_moon);
+        let ctx = make_ctx(
+            seat,
+            &round_moon,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let info = PublicTrickInfo::build(&ctx);
+        assert_eq!(info.moon_threat, Some(PlayerPosition::West));
+        assert!(info.is_feeding_moon_shooter(&ctx, Suit::Clubs));
+        let s_qd = score_candidate(
+            Card::new(Rank::Queen, Suit::Diamonds),
+            &ctx,
+            BotStyle::Cautious,
+            &info,
+        );
+        let s_3s = score_candidate(
+            Card::new(Rank::Three, Suit::Spades),
+            &ctx,
+            BotStyle::Cautious,
+            &info,
+        );
+        assert!(
+            s_3s > s_qd,
+            "under feeding_moon_shooter, low garbage 3♠ ({s_3s}) must beat singleton stopper Q♦ ({s_qd})"
+        );
+    }
+
+    #[test]
+    fn r10_moon_defense_lead_penalizes_shooter_void_suit_strongly() {
+        // West is moon shooter (8 pts sole taker) and is KNOWN VOID in Diamonds, NOT void in Clubs.
+        // North (us) is on lead holding 2♦ (low, shooter void) and K♣ (high, p_win=100, shooter must follow).
+        // With -7,500 void penalty, North MUST lead K♣ to force West to follow rather than giving
+        // West a free discard on 2♦!
+        let seat = PlayerPosition::North;
+        let mut hist1 = Trick::new(PlayerPosition::West);
+        hist1
+            .play(PlayerPosition::West, Card::new(Rank::Ace, Suit::Hearts))
+            .unwrap();
+        hist1
+            .play(PlayerPosition::North, Card::new(Rank::Two, Suit::Hearts))
+            .unwrap();
+        hist1
+            .play(PlayerPosition::East, Card::new(Rank::Three, Suit::Hearts))
+            .unwrap();
+        hist1
+            .play(PlayerPosition::South, Card::new(Rank::Four, Suit::Hearts))
+            .unwrap();
+        let mut hist2 = Trick::new(PlayerPosition::West);
+        hist2
+            .play(PlayerPosition::West, Card::new(Rank::King, Suit::Hearts))
+            .unwrap();
+        hist2
+            .play(PlayerPosition::North, Card::new(Rank::Five, Suit::Hearts))
+            .unwrap();
+        hist2
+            .play(PlayerPosition::East, Card::new(Rank::Six, Suit::Hearts))
+            .unwrap();
+        hist2
+            .play(PlayerPosition::South, Card::new(Rank::Seven, Suit::Hearts))
+            .unwrap();
+        let round = RoundState::from_hands_with_state(
+            [
+                Hand::with_cards(vec![
+                    Card::new(Rank::Two, Suit::Diamonds),
+                    Card::new(Rank::King, Suit::Clubs),
+                ]),
+                Hand::with_cards(vec![
+                    Card::new(Rank::Ace, Suit::Diamonds),
+                    Card::new(Rank::Two, Suit::Clubs),
+                ]),
+                Hand::with_cards(vec![
+                    Card::new(Rank::King, Suit::Diamonds),
+                    Card::new(Rank::Three, Suit::Clubs),
+                ]),
+                Hand::with_cards(vec![
+                    Card::new(Rank::Four, Suit::Clubs),
+                    Card::new(Rank::Eight, Suit::Hearts),
+                ]),
+            ],
+            seat,
+            PassingDirection::Hold,
+            RoundPhase::Playing,
+            Trick::new(seat),
+            vec![hist1, hist2],
+            true,
+        );
+        let scores = build_scores([10, 10, 10, 10]);
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        tracker.note_void(PlayerPosition::West, Suit::Diamonds);
+        let ctx = make_ctx(
+            seat,
+            &round,
+            &scores,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        let info = PublicTrickInfo::build(&ctx);
+        assert_eq!(info.moon_threat, Some(PlayerPosition::West));
+        let s_2d = score_candidate(
+            Card::new(Rank::Two, Suit::Diamonds),
+            &ctx,
+            BotStyle::Cautious,
+            &info,
+        );
+        let s_kc = score_candidate(
+            Card::new(Rank::King, Suit::Clubs),
+            &ctx,
+            BotStyle::Cautious,
+            &info,
+        );
+        assert!(
+            s_kc > s_2d,
+            "moon defense lead must force shooter to follow K♣ ({s_kc}) rather than leading shooter-void 2♦ ({s_2d})"
+        );
+    }
+
+    #[test]
+    fn r10_prob_win_trick_is_continuous_at_higher_unseen_2_vs_3() {
+        // Previously `higher_unseen >= unseen_in_suit` collapsed from 33%/44% straight to 4%!
+        let p_2_of_3 = prob_win_trick(2, 3, 1, 3);
+        let p_3_of_3 = prob_win_trick(3, 3, 1, 3);
+        let p_2_of_2 = prob_win_trick(2, 2, 1, 3);
+        assert_eq!(p_2_of_2, 44);
+        assert_eq!(p_2_of_3, 33);
+        assert_eq!(p_3_of_3, 30); // (2/3)^3 = 29.6% -> 30% (no 11x cliff to 4%!)
+        assert!(
+            p_3_of_3 <= p_2_of_3 && p_2_of_3 - p_3_of_3 <= 10,
+            "expected smooth monotonicity between higher=2 ({p_2_of_3}) and higher=3 ({p_3_of_3})"
+        );
+        // Also monotonic for `after = 1, total = 2` across all `higher <= unseen`
+        let mut prev = 100;
+        for higher in 0..=4 {
+            let p = prob_win_trick(higher, 4, 1, 2);
+            assert!(
+                p <= prev,
+                "prob_win_trick(higher={higher}, 4, 1, 2) = {p} > prev {prev}"
+            );
+            prev = p;
+        }
     }
 }

@@ -31,9 +31,10 @@ const QS_MASK: u64 = 1u64 << QS_BIT;
 const SPADE_GUARDS_MASK: u64 = SUIT_MASKS[Suit::Spades as usize] & !QS_MASK;
 // Mild post-pass minor-suit void potential (in nats) for Joint Energy Metropolis on passing rounds.
 const POST_PASS_MINOR_VOID_NATS: f32 = 2.0;
-// Default log-linear blend weight alpha in [0.0, 1.0] for BeliefNet inside WorldSampler:
-// combined_log_w = (1 - alpha) * base_tracker_log_w + alpha * nn_log_prob + inc_trick_log_w.
-// Empirically tuned across 2,400 unseen 4-Dir & Left hands and 120 paired 2v2 100-pt matches.
+// Default log-linear blend weight alpha in [0.0, 1.0] for BeliefNet v2 inside WorldSampler:
+// combined_log_w = (1 - alpha) * (base_tracker_log_w + inc_r12_log_w) + alpha * nn_log_prob + inc_r89_log_w.
+// BeliefNet v2 ingests current-trick R1/R2 clues ([172..220]), so R1/R2 blend at (1 - alpha), while
+// play-order-dependent Rules 8/9 (prev_win / dirty_before / skipped-rank intervals) remain at 1.0.
 const DEFAULT_NN_BELIEF_WEIGHT: f32 = 0.75;
 
 #[allow(dead_code)]
@@ -1762,9 +1763,10 @@ impl UnseenTracker {
         let use_belief_weights = belief_weighted_sampling_enabled();
 
         // Precompute `weights[opp_slot][card_bit_index]` once per decision.
-        // Keep `base_weights` (completed-trick tracker weights, which BeliefNet already sees via
-        // features [76..88]) separate from current-trick incremental Rule 1/2/8/9 multipliers
-        // (which BeliefNet does not see) so high `alpha` never washes out fresh current-trick clues.
+        // Snapshot `r12_weights` after completed-trick weights + current-trick Rules 1 & 2
+        // (which BeliefNet v2 observes via [76..88] and [160..220]) so R1/R2 blend uniformly at
+        // `(1 - alpha)` without double-counting, while keeping play-order-dependent Rules 8 & 9
+        // (`prev_win` / `dirty_before` / skipped-rank intervals not observed by BeliefNet v2) at 1.0.
         let mut weights = [[0.0f32; 52]; 3];
         for (slot, &seat) in opponents.iter().enumerate() {
             for suit in Suit::ALL {
@@ -1782,7 +1784,6 @@ impl UnseenTracker {
                 }
             }
         }
-        let base_weights = weights;
         let mut r12_weights = weights;
 
         if use_belief_weights {
@@ -1855,8 +1856,8 @@ impl UnseenTracker {
                     }
                 }
 
-                // Snapshot after Rules 1 & 2 (partially visible to BeliefNet via current-trick
-                // played/void features) before applying play-order-dependent Rules 8 & 9.
+                // Snapshot after Rules 1 & 2 (observed by BeliefNet v2 via current-trick card,
+                // slough, and low-spade-lead features [160..220]) before applying play-order Rules 8 & 9.
                 r12_weights = weights;
 
                 // Incremental Rule 8 (with dirty_before parity) & Rule 9 (clean 2nd/3rd-seat duck).
@@ -1952,13 +1953,18 @@ impl UnseenTracker {
                 opp_unseen_mask |= bit;
             }
         }
-        // Only apply BeliefNet on full, self-consistent deals with unlocked opponent cards left
-        // (`cards_needed > 0`) where the unseen opponent card count matches total opponent hand
-        // capacity. Synthetic partial-hand unit-test fixtures omit cards from `hands` without
-        // playing them, making BeliefNet's `opp_unseen` and `hand_sizes` inputs mutually
-        // contradictory (out of distribution).
+        // Only apply BeliefNet on full, self-consistent deals with >= 2 unlocked opponents
+        // (`active_unlocked_opps >= 2`, `cards_needed > 0`) where the unseen opponent card count
+        // matches total opponent hand capacity. When `active_unlocked_opps < 2` (e.g. Trick-13
+        // 3rd seat), the remaining world is 100% forced so BeliefNet & MH sampling are skipped.
+        // Synthetic partial-hand unit-test fixtures omit cards from `hands` without playing them,
+        // making BeliefNet's `opp_unseen` and `hand_sizes` inputs mutually contradictory (OOD).
+        let active_unlocked_opps = (0..3usize)
+            .filter(|&slot| opp_caps[slot] > locked_counts[slot])
+            .count() as u8;
         let nn_alpha = if use_belief_weights
             && cards_needed > 0
+            && active_unlocked_opps >= 2
             && opp_unseen_mask.count_ones() as usize == total_capacity
         {
             nn_alpha.clamp(0.0, 1.0)
@@ -1986,11 +1992,11 @@ impl UnseenTracker {
             let belief_eval = super::nn_eval::belief_net().eval_features(&feats);
             let nn_log_probs = belief_eval.masked_log_probs(opp_unseen_mask, opp_voids_rel);
             let one_minus_alpha = 1.0 - nn_alpha;
-            // BeliefNet partially sees current-trick Rules 1 & 2 via `played_per_seat` and
-            // `known_voids` from `round.current_trick().plays()`; attenuate R1/R2 to prevent
-            // double-counting while keeping play-order-dependent Rules 8 & 9 at full weight.
-            let r12_scale = 1.0 - 0.5 * nn_alpha;
-
+            // BeliefNet v2 explicitly ingests current-trick cards, sloughs, and low-spade leads
+            // ([160..220]), so completed-trick + current-trick Rules 1 & 2 (`r12_weights`) blend
+            // uniformly at `(1 - alpha)` to eliminate double-counting. Play-order-dependent Rules
+            // 8 & 9 (`prev_win` before seat's turn, `dirty_before`, and skipped-rank intervals) are
+            // not directly represented in BeliefNet v2's inputs and stay at full weight (`1.0`).
             for b in 0..52 {
                 let has_nn = (opp_unseen_mask & (1u64 << b)) != 0;
                 let mut max_log = f32::NEG_INFINITY;
@@ -2001,14 +2007,8 @@ impl UnseenTracker {
                         weights[slot][b] = 0.0;
                         continue;
                     }
-                    let base_w = base_weights[slot][b];
                     let r12_w = r12_weights[slot][b];
-                    let base_log_w = base_w.ln();
-                    let inc_r12_log_w = if (r12_w - base_w).abs() > 1e-7 {
-                        (r12_w / base_w).ln()
-                    } else {
-                        0.0
-                    };
+                    let r12_log_w = r12_w.ln();
                     let inc_r89_log_w = if (tw - r12_w).abs() > 1e-7 {
                         (tw / r12_w).ln()
                     } else {
@@ -2017,10 +2017,7 @@ impl UnseenTracker {
                     let combined_log = if has_nn {
                         let nn_lp = nn_log_probs[slot_to_rel[slot]][b];
                         if nn_lp.is_finite() {
-                            one_minus_alpha * base_log_w
-                                + nn_alpha * nn_lp
-                                + r12_scale * inc_r12_log_w
-                                + inc_r89_log_w
+                            one_minus_alpha * r12_log_w + nn_alpha * nn_lp + inc_r89_log_w
                         } else {
                             tw.ln()
                         }
@@ -2165,8 +2162,10 @@ impl UnseenTracker {
             locked_masks,
             locked_counts,
             cards_needed,
+            active_unlocked_opps,
             use_belief_weights,
-            has_passes_this_round: self.has_passes_this_round,
+            has_passes_this_round: self.has_passes_this_round
+                || round.passing_direction().requires_selection(),
             pass_source_slot,
             pass_source_suit_counts,
             our_pass_target_slot,
@@ -2507,6 +2506,7 @@ pub(crate) struct WorldSampler<'a> {
     locked_masks: [u64; 3],
     locked_counts: [u8; 3],
     cards_needed: usize,
+    active_unlocked_opps: u8,
     use_belief_weights: bool,
     has_passes_this_round: bool,
     pass_source_slot: Option<usize>,
@@ -2864,6 +2864,26 @@ impl<'a> WorldSampler<'a> {
             return masks;
         }
 
+        // Fast path for 100%-forced single-world positions (e.g., Trick-13 3rd seat where only
+        // one opponent has unlocked capacity left): place all remaining unlocked unseen cards
+        // directly into that opponent without allocation, trial loops, or MH swaps.
+        if self.active_unlocked_opps == 1 && self.pool_len == self.cards_needed {
+            let mut hands = self.locked_masks;
+            if let Some(only_slot) =
+                (0..3usize).find(|&slot| self.opp_caps[slot] > self.locked_counts[slot])
+            {
+                for &card_bit_u8 in &self.base_order[..self.pool_len] {
+                    hands[only_slot] |= 1u64 << card_bit_u8;
+                }
+            }
+            let mut masks = [0u64; 4];
+            masks[self.our_seat.index()] = self.our_mask;
+            for slot in 0..3 {
+                masks[self.opp_indices[slot]] = hands[slot];
+            }
+            return masks;
+        }
+
         let max_attempts = 16usize;
         let mut best_violations = usize::MAX;
         let mut best_hands = self.locked_masks;
@@ -2948,7 +2968,7 @@ impl<'a> WorldSampler<'a> {
             }
         }
 
-        if best_violations == 0 {
+        if best_violations == 0 && self.active_unlocked_opps >= 2 {
             self.metropolis_refine_fast(rng, &mut best_hands);
         }
 
@@ -4337,8 +4357,8 @@ mod tests {
         let smp_r1 = tr_r1.world_sampler_with_nn_alpha(PlayerPosition::West, &round_r1, alpha);
         let north_slot = smp_r1.seat_to_opp_slot[PlayerPosition::North.index()] as usize;
         let qs_bit = card_bit_index(qs);
-        // Verify exact formula for Rule 1 attenuation:
-        // combined_log = (1-a)*ln(base_w) + a*nn_lp + (1 - 0.5*a)*ln(0.15)
+        // Verify exact BeliefNet v2 uniform blend formula for Rule 1:
+        // combined_log = (1-a)*ln(base_w * 0.15) + a*nn_lp
         let feats_r1 = nn_eval::extract_belief_features_from_parts(
             PlayerPosition::West,
             &round_r1,
@@ -4360,16 +4380,16 @@ mod tests {
             .masked_log_probs(opp_unseen_r1, voids_rel_r1);
         let rel_n = ((PlayerPosition::North.index() + 4 - PlayerPosition::West.index()) & 3) - 1;
         let base_w_n = tr_r1.card_weight(PlayerPosition::West, PlayerPosition::North, qs);
-        let expected_r1_log = (1.0 - alpha) * base_w_n.ln()
-            + alpha * nn_lp_r1[rel_n][qs_bit]
-            + (1.0 - 0.5 * alpha) * 0.15f32.ln();
+        let expected_r1_log = (1.0 - alpha) * (base_w_n * 0.15f32).clamp(0.01, 4.0).ln()
+            + alpha * nn_lp_r1[rel_n][qs_bit];
         assert!(
             (smp_r1.log_weights[north_slot][qs_bit] - expected_r1_log).abs() < 1e-4,
-            "Rule 1 must be attenuated by (1 - 0.5*alpha): got={} expected={expected_r1_log}",
+            "Rule 1 must blend uniformly at (1 - alpha) with BeliefNet v2: got={} expected={expected_r1_log}",
             smp_r1.log_weights[north_slot][qs_bit]
         );
 
-        // Now verify Rule 8 (dirty_before missed Q♠ under A♠) keeps FULL `1.0 * ln(0.08)`!
+        // Now verify Rule 8 (dirty_before missed Q♠ under A♠) keeps FULL `1.0 * ln(0.08)`
+        // (BeliefNet v2 lacks play-order `prev_win` / `dirty_before` features)!
         let rem_r8: Vec<Card> = full_deck_cards()
             .filter(|c| {
                 !r_base.trick_history()[0]
@@ -4439,8 +4459,100 @@ mod tests {
             (1.0 - alpha) * base_w_s.ln() + alpha * nn_lp_r8[rel_s][qs_bit] + 0.08f32.ln();
         assert!(
             (smp_r8.log_weights[south_slot][qs_bit] - expected_r8_log).abs() < 1e-4,
-            "Rule 8 must keep full 1.0 weight: got={} expected={expected_r8_log}",
+            "Rule 8 must keep full 1.0 weight with BeliefNet v2: got={} expected={expected_r8_log}",
             smp_r8.log_weights[south_slot][qs_bit]
+        );
+    }
+
+    #[test]
+    fn r10_trick13_third_seat_fast_path_and_legacy_passing_snapshot() {
+        use super::card_bit_index;
+        use hearts_core::model::hand::Hand;
+        use hearts_core::model::round::RoundPhase;
+        use hearts_core::model::trick::Trick;
+
+        // 1. Trick-13 3rd-seat fast path: play 12 full tricks + 2 plays of Trick 13.
+        //    Only 1 opponent (4th seat) still holds 1 card -> active_unlocked_opps == 1!
+        let deck = Deck::shuffled_with_seed(99_101);
+        let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Hold);
+        for _ in 0..(12 * 4 + 2) {
+            let tp = round
+                .current_trick()
+                .plays()
+                .last()
+                .map(|p| p.position.next())
+                .unwrap_or_else(|| round.current_trick().leader());
+            let legal = round.legal_cards(tp);
+            round.play_card(tp, legal[0]).unwrap();
+        }
+        let seat = round
+            .current_trick()
+            .plays()
+            .last()
+            .map(|p| p.position.next())
+            .unwrap();
+        let fourth_seat = seat.next();
+        assert_eq!(round.hand(seat).len(), 1);
+        assert_eq!(round.hand(fourth_seat).len(), 1);
+        assert_eq!(round.hand(fourth_seat.next()).len(), 0);
+        assert_eq!(round.hand(fourth_seat.next().next()).len(), 0);
+
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        let mut smp = tracker.world_sampler_with_nn_alpha(seat, &round, 0.75);
+        assert_eq!(smp.active_unlocked_opps, 1);
+        assert_eq!(smp.cards_needed, 1);
+
+        // Verify BeliefNet was skipped (log_weights matches pure tracker_weights.ln())
+        let forced_card = round.hand(fourth_seat).cards()[0];
+        let forced_bit = card_bit_index(forced_card);
+        let fourth_slot = smp.seat_to_opp_slot[fourth_seat.index()] as usize;
+        assert!(
+            (smp.log_weights[fourth_slot][forced_bit]
+                - smp.tracker_weights[fourth_slot][forced_bit].ln())
+            .abs()
+                < 1e-6,
+            "Trick-13 3rd-seat fast path must skip BeliefNet blend"
+        );
+
+        // Verify every sample deterministically produces the exact 100%-forced single world
+        let expected_fourth_mask = 1u64 << forced_bit;
+        let expected_our_mask = 1u64 << card_bit_index(round.hand(seat).cards()[0]);
+        let mut rng = StdRng::seed_from_u64(0x1313_0001);
+        for _ in 0..16 {
+            let masks = smp.sample_masks(&mut rng);
+            assert_eq!(masks[seat.index()], expected_our_mask);
+            assert_eq!(masks[fourth_seat.index()], expected_fourth_mask);
+            assert_eq!(masks[fourth_seat.next().index()], 0);
+            assert_eq!(masks[fourth_seat.next().next().index()], 0);
+        }
+
+        // 2. Legacy passing-snapshot fix: RoundState in PassingDirection::Left with NO
+        //    resolved_passes / note_pass_selection calls must still set `has_passes_this_round`.
+        let legacy_round = RoundState::from_hands_with_state(
+            [
+                Hand::with_cards(vec![Card::new(Rank::Two, Suit::Clubs)]),
+                Hand::with_cards(vec![Card::new(Rank::Three, Suit::Clubs)]),
+                Hand::with_cards(vec![Card::new(Rank::Four, Suit::Clubs)]),
+                Hand::with_cards(vec![Card::new(Rank::Five, Suit::Clubs)]),
+            ],
+            PlayerPosition::North,
+            PassingDirection::Left,
+            RoundPhase::Playing,
+            Trick::new(PlayerPosition::North),
+            Vec::new(),
+            false,
+        );
+        let mut legacy_tracker = UnseenTracker::new();
+        legacy_tracker.reset_for_round(&legacy_round);
+        assert!(
+            !legacy_tracker.has_passes_this_round,
+            "precondition: tracker has no recorded passes on legacy snapshot"
+        );
+        let legacy_smp = legacy_tracker.world_sampler(PlayerPosition::North, &legacy_round);
+        assert!(
+            legacy_smp.has_passes_this_round,
+            "WorldSampler must infer has_passes_this_round from PassingDirection::requires_selection()"
         );
     }
 }

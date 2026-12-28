@@ -373,11 +373,34 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
     let eval = evaluate_moon_hand(ctx);
     let trailing = my_score > snapshot.min_score + 15;
 
+    let hunt_threshold = if matches!(
+        ctx.difficulty,
+        BotDifficulty::FutureHard | BotDifficulty::SearchLookahead
+    ) {
+        85
+    } else {
+        90
+    };
+    let sole_leader_with_bustable_opp = snapshot.has_strict_leader
+        && snapshot.min_player == ctx.seat
+        && snapshot.max_score < 100
+        && snapshot.max_score >= hunt_threshold;
+
     if matches!(
         ctx.round.phase(),
         hearts_core::model::round::RoundPhase::Passing(_)
     ) {
         if !eval.has_heart_control {
+            return false;
+        }
+        // Sole leader with a bustable opponent (< 100, >= hunt_threshold): fall through to
+        // HuntLeader instead of gambling a pass-phase moon attempt that risks busting.
+        if sole_leader_with_bustable_opp {
+            return false;
+        }
+        // Late-match competitive guard (`my_score >= 75` while still in contention):
+        // suppress marginal passing moons to avoid an unnecessary 100-point bust.
+        if my_score >= 75 && my_score <= snapshot.min_score + 20 && eval.losers > 2 {
             return false;
         }
         let effective_losers = eval.losers.saturating_sub(3);
@@ -512,6 +535,10 @@ fn should_try_shoot_moon(ctx: &BotContext<'_>, my_score: u32, snapshot: &ScoreSn
     let desperation_trailing = my_score >= 75
         && my_score > snapshot.min_score + 20
         && (rival_near_bust || snapshot.min_score <= 55);
+    if my_round_penalties == 0 && sole_leader_with_bustable_opp {
+        return false;
+    }
+
     if my_score >= 75
         && my_round_penalties == 0
         && my_score <= snapshot.min_score + 20
@@ -1123,5 +1150,94 @@ mod tests {
             determine_style(&ctx)
         };
         assert_eq!(style_90, BotStyle::HuntLeader);
+    }
+
+    #[test]
+    fn r10_passing_phase_moon_guards_sole_leader_hunt_and_late_competitive() {
+        let seat = PlayerPosition::North;
+        // Strong 13-card passing-phase moon hand: 9 winners (A-K-Q-J-10-9-8♥ + A♠ + K♠), 4 losers (2-3♣, 4-5♦)
+        // `effective_losers = 4 - 3 = 1 <= 2`, `has_heart_control = true`.
+        let moon_hand = vec![
+            Card::new(Rank::Ace, Suit::Hearts),
+            Card::new(Rank::King, Suit::Hearts),
+            Card::new(Rank::Queen, Suit::Hearts),
+            Card::new(Rank::Jack, Suit::Hearts),
+            Card::new(Rank::Ten, Suit::Hearts),
+            Card::new(Rank::Nine, Suit::Hearts),
+            Card::new(Rank::Eight, Suit::Hearts),
+            Card::new(Rank::Ace, Suit::Spades),
+            Card::new(Rank::King, Suit::Spades),
+            Card::new(Rank::Two, Suit::Clubs),
+            Card::new(Rank::Three, Suit::Clubs),
+            Card::new(Rank::Four, Suit::Diamonds),
+            Card::new(Rank::Five, Suit::Diamonds),
+        ];
+        let mut hands = [Hand::new(), Hand::new(), Hand::new(), Hand::new()];
+        hands[seat.index()] = Hand::with_cards(moon_hand);
+        let round = RoundState::from_hands(
+            hands,
+            seat,
+            PassingDirection::Left,
+            RoundPhase::Passing(hearts_core::model::passing::PassingState::new(
+                PassingDirection::Left,
+            )),
+        );
+        let tracker = make_tracker(&round);
+
+        // 1. Early round [0, 0, 0, 0]: valid Passing moon -> AggressiveMoon
+        let ctx_early = BotContext::new(
+            seat,
+            &round,
+            build_scores([0, 0, 0, 0]),
+            PassingDirection::Left,
+            &tracker,
+            BotDifficulty::SearchLookahead,
+        );
+        assert_eq!(determine_style(&ctx_early), BotStyle::AggressiveMoon);
+
+        // 2. Exact counterexample [76, 82, 85, 92]: North (76) is sole leader with West (92) bustable.
+        //    MUST pick HuntLeader (never gamble AggressiveMoon during Passing)!
+        for diff in [
+            BotDifficulty::NormalHeuristic,
+            BotDifficulty::FutureHard,
+            BotDifficulty::SearchLookahead,
+        ] {
+            let ctx_hunt = BotContext::new(
+                seat,
+                &round,
+                build_scores([76, 82, 85, 92]),
+                PassingDirection::Left,
+                &tracker,
+                diff,
+            );
+            assert_eq!(
+                determine_style(&ctx_hunt),
+                BotStyle::HuntLeader,
+                "sole leader [76, 82, 85, 92] in Passing must pick HuntLeader for {diff:?}"
+            );
+        }
+
+        // 3. Late-match competitive [76, 78, 80, 82] (my_score >= 75, close to min_score, nobody >= 85):
+        //    suppress marginal 4-loser Passing moon -> Cautious!
+        let ctx_comp = BotContext::new(
+            seat,
+            &round,
+            build_scores([76, 78, 80, 82]),
+            PassingDirection::Left,
+            &tracker,
+            BotDifficulty::NormalHeuristic,
+        );
+        assert_eq!(determine_style(&ctx_comp), BotStyle::Cautious);
+
+        // 4. Badly trailing [90, 50, 55, 60]: desperation Passing moon still allowed!
+        let ctx_desp = BotContext::new(
+            seat,
+            &round,
+            build_scores([90, 50, 55, 60]),
+            PassingDirection::Left,
+            &tracker,
+            BotDifficulty::SearchLookahead,
+        );
+        assert_eq!(determine_style(&ctx_desp), BotStyle::AggressiveMoon);
     }
 }
