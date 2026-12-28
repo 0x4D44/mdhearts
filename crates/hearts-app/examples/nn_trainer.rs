@@ -1,23 +1,23 @@
 //! Multi-threaded pure-Rust self-play dataset generator and AdamW + QAT trainer
 //! for MDHearts v2 neural evaluators (`PassNet` v2, `PlayNet` v2, `BeliefNet` v2).
 //!
-//! Run in release mode (always under `nice -n 19` on FLUX, with `MDH_HARD_DETERMINISTIC=1`
-//! and `MDH_NN_*=0` during pure-search self-play generation):
+//! Expert iteration: self-play uses the bots with the *embedded* weights, so leave every
+//! `MDH_NN_*` override unset. Run in release mode under `nice -n 19` on FLUX:
 //! ```text
-//! MDH_HARD_DETERMINISTIC=1 MDH_NN_BELIEF_WEIGHT=0.0 MDH_NN_PLAY_LEAF_WEIGHT=0.0 \
-//! MDH_NN_PLAY_POLICY=0.0 MDH_NN_PASS_WEIGHT=0.0 \
-//! nice -n 19 cargo run --release -p hearts-app --example nn_trainer -- \
-//!     --threads 16 --rounds 36000 --val-rounds 2000 --seed-start 600000 \
-//!     --val-seed-start 900000 --rollout-k 6 --v1-weights-dir .scratch/v1_weights \
-//!     --out-dir crates/hearts-app/src/bot/weights < /dev/null
+//! MDH_HARD_DETERMINISTIC=1 nice -n 19 cargo run --release -p hearts-app --example nn_trainer -- \
+//!     --threads 16 --rounds 30000 --val-rounds 2000 --seed-start 700000 \
+//!     --val-seed-start 900000 --rollout-k 6 --baseline-dir crates/hearts-app/src/bot/weights \
+//!     --out-dir .scratch/gen3 < /dev/null
 //! ```
+//! `--baseline-dir` scores those weights on the same validation set and adds a warm-started
+//! candidate per net next to the fresh one; the better held-out loss is written to `--out-dir`.
 
 use hearts_app::bot::nn_eval::{
     BELIEF_H1, BELIEF_H2, BELIEF_IN, BELIEF_LAYER_DIMS, BELIEF_OUT, BeliefNet, MODEL_KIND_BELIEF,
     MODEL_KIND_PASS, MODEL_KIND_PLAY, PASS_H1, PASS_H2, PASS_IN, PASS_LAYER_DIMS, PASS_OUT,
     PLAY_H1, PLAY_H2, PLAY_IN, PLAY_LAYER_DIMS, PLAY_OUT, PassNet, PlayNet, PlayStateView,
-    QuantizedLayer, QuantizedMlp, card_to_bit, extract_belief_features, extract_pass_features,
-    extract_play_features, hand_to_mask, relative_scores, sigmoid,
+    QuantizedLayer, QuantizedMlp, belief_net, card_to_bit, extract_belief_features,
+    extract_pass_features, extract_play_features, hand_to_mask, relative_scores, sigmoid,
 };
 use hearts_app::bot::search_deep::{trainer_bootstrap_pass_worlds, trainer_bootstrap_play_worlds};
 use hearts_app::bot::{BotDifficulty, PassPlanner, PlayPlanner, PlayPlannerHard};
@@ -69,7 +69,7 @@ struct Config {
     lr: f32,
     wd: f32,
     out_dir: PathBuf,
-    v1_weights_dir: Option<PathBuf>,
+    baseline_dir: Option<PathBuf>,
     only: TrainTarget,
     benchmark_only: bool,
 }
@@ -80,7 +80,7 @@ impl Default for Config {
             threads: 16,
             rounds: 36_000,
             val_rounds: 2_000,
-            seed_start: 600_000,
+            seed_start: 700_000,
             val_seed_start: 900_000,
             rollout_k: 6,
             epochs_pass: 35,
@@ -91,7 +91,7 @@ impl Default for Config {
             lr: 2.0e-3,
             wd: 1.0e-4,
             out_dir: PathBuf::from("crates/hearts-app/src/bot/weights"),
-            v1_weights_dir: None,
+            baseline_dir: None,
             only: TrainTarget::All,
             benchmark_only: false,
         }
@@ -180,9 +180,9 @@ fn parse_args() -> Config {
                     cfg.out_dir = PathBuf::from(v);
                 }
             }
-            "--v1-weights-dir" => {
+            "--baseline-dir" => {
                 if let Some(v) = args.next() {
-                    cfg.v1_weights_dir = Some(PathBuf::from(v));
+                    cfg.baseline_dir = Some(PathBuf::from(v));
                 }
             }
             "--only" => {
@@ -207,6 +207,29 @@ fn parse_args() -> Config {
     cfg.threads = cfg.threads.max(1);
     cfg.rollout_k = cfg.rollout_k.max(1);
     cfg
+}
+
+/// Self-play strength depends on every `MDH_*` override, so print them all before generating.
+fn log_self_play_env() {
+    let mut vars: Vec<_> = std::env::vars_os()
+        .filter(|(k, _)| k.to_string_lossy().starts_with("MDH_"))
+        .collect();
+    vars.sort();
+    eprintln!("=== EXPERT ITERATION: self-play bots use the embedded weights ===");
+    for (k, v) in &vars {
+        eprintln!("  env {}={}", k.to_string_lossy(), v.to_string_lossy());
+    }
+    if !vars.iter().any(|(k, _)| k == "MDH_HARD_DETERMINISTIC") {
+        eprintln!("  WARNING: MDH_HARD_DETERMINISTIC unset; labels depend on wall-clock load");
+    }
+    if vars
+        .iter()
+        .any(|(k, _)| k.to_string_lossy().starts_with("MDH_NN_"))
+    {
+        eprintln!("  WARNING: MDH_NN_* override active; self-play is NOT the default bot");
+    } else {
+        eprintln!("  MDH_NN_*: none set (default net weights active)");
+    }
 }
 
 fn verify_seed_hygiene(cfg: &Config) {
@@ -267,6 +290,10 @@ struct BeliefSample {
     opp_voids: [u8; 3],
     /// Only populated for validation samples: normalized `tracker.card_weight` probs `[3]` per card.
     tracker_probs: Option<Box<[[f32; 3]; 52]>>,
+    /// Only populated for validation samples: production `WorldSampler` log-weights minus the
+    /// embedded net's `alpha * log_prob` term, i.e. `(1 - alpha) * r12 + 1.0 * r89`. Adding
+    /// `alpha * log_prob` of any candidate net gives the posterior production would sample from.
+    prod_rest: Option<Box<[[f32; 3]; 52]>>,
 }
 
 #[derive(Default)]
@@ -296,13 +323,20 @@ fn synthetic_scoreboard(rng: &mut SmallRng) -> [u32; 4] {
     let roll: f32 = rng.r#gen();
     if roll < 0.40 {
         [0, 0, 0, 0]
-    } else if roll < 0.85 {
+    } else if roll < 0.82 {
         let base = rng.gen_range(8u32..65u32);
         let mut s = [0u32; 4];
         for slot in &mut s {
             let delta = rng.gen_range(0u32..32u32);
             *slot = (base + delta).min(96);
         }
+        s
+    } else if roll < 0.85 {
+        // Overtime: a match only continues past 100 while the lowest score is tied.
+        let low = rng.gen_range(55u32..98u32);
+        let mut s = [low, low, rng.gen_range(100u32..122u32), 0];
+        s[3] = rng.gen_range(low..122u32);
+        s.shuffle(rng);
         s
     } else {
         let mut s = [0u32; 4];
@@ -401,6 +435,9 @@ struct PendingPlay {
     boot_cnt: u32,
 }
 
+/// `DEFAULT_NN_BELIEF_WEIGHT` in `tracker.rs`.
+const PROD_BELIEF_ALPHA: f32 = 0.75;
+
 fn simulate_round(
     seed: u64,
     round_idx: usize,
@@ -427,7 +464,7 @@ fn simulate_round(
             RoundPhase::Passing(_)
         )
     {
-        let explore_seat = if !is_val && rng.gen_ratio(25, 100) {
+        let explore_seat = if !is_val && rng.gen_ratio(35, 100) {
             Some(PlayerPosition::LOOP[rng.gen_range(0..4)])
         } else {
             None
@@ -446,7 +483,7 @@ fn simulate_round(
 
             let pick = if explore_seat == Some(seat) {
                 let cands = PassPlanner::pimc_candidates(hand, &ctx);
-                if cands.len() >= 2 && rng.gen_ratio(65, 100) {
+                if cands.len() >= 2 && rng.gen_ratio(70, 100) {
                     cands[rng.gen_range(0..cands.len())].0
                 } else {
                     pick_random_pass(hand.cards(), &mut rng)
@@ -547,7 +584,7 @@ fn simulate_round(
                 let pen_before = ctx.round.penalty_totals();
                 let policy_valid = is_strong_seat && legal.len() >= 2;
                 let (exact_eg_done, boot_rem, boot_moon, boot_cnt) = if !is_val && rollout_k > 1 {
-                    let use_exact_eg = ctx.hand().len() <= 5;
+                    let use_exact_eg = ctx.hand().len() <= 6;
                     let boot_seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB)
                         ^ ((play_step as u64) * 0xBF58_476D_1CE4_E5B9);
                     let (sr, sm, cnt) =
@@ -570,8 +607,8 @@ fn simulate_round(
             }
         }
 
-        // Record BeliefNet sample on Tricks 1..=11 (steps 1..44).
-        if (1..44).contains(&play_step)
+        // Record BeliefNet sample on Tricks 1..=12 (steps 1..48).
+        if (1..48).contains(&play_step)
             && (if is_val {
                 rng.gen_ratio(45, 100)
             } else {
@@ -650,13 +687,34 @@ fn simulate_round(
                 }
             }
 
-            if uncertain_cnt >= 4 {
+            // Trick 12 has at most 6 hidden cards, so accept its smaller samples too.
+            if uncertain_cnt >= if play_step < 44 { 4 } else { 2 } {
                 let features = extract_belief_features(&ctx);
+                let prod_rest = is_val.then(|| {
+                    let prod = ctx.tracker.world_sampler_log_weights(observer, ctx.round);
+                    let unseen = opp_seats
+                        .iter()
+                        .fold(0u64, |m, &o| m | hand_to_mask(ctx.round.hand(o)));
+                    let nn = belief_net()
+                        .eval_features(&features)
+                        .masked_log_probs(unseen, opp_voids);
+                    let mut rest = Box::new([[0.0f32; 3]; 52]);
+                    for (bit, row) in rest.iter_mut().enumerate() {
+                        for (o, slot) in row.iter_mut().enumerate() {
+                            if nn[o][bit].is_finite() {
+                                *slot = prod[opp_seats[o].index()][bit]
+                                    - PROD_BELIEF_ALPHA * nn[o][bit];
+                            }
+                        }
+                    }
+                    rest
+                });
                 out.belief.push(BeliefSample {
                     features,
                     true_owner_rel,
                     opp_voids,
                     tracker_probs,
+                    prod_rest,
                 });
             }
         }
@@ -839,7 +897,7 @@ impl FloatLayer {
     }
 
     fn quantize(&self) -> QuantizedLayer {
-        QuantizedLayer::quantize_from_f32(self.in_dim, self.out_dim, &self.w, &self.b)
+        QuantizedLayer::quantize_from_f32_mse(self.in_dim, self.out_dim, &self.w, &self.b)
     }
 
     fn fake_quantized_weights(&self) -> Vec<f32> {
@@ -881,6 +939,22 @@ impl FloatMlp {
             layers,
             step: 0,
         }
+    }
+
+    fn from_quantized(q: &QuantizedMlp) -> Self {
+        let mut mlp = Self::new(
+            q.kind,
+            &q.layers
+                .iter()
+                .map(|l| (l.in_dim, l.out_dim))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        for (dst, src) in mlp.layers.iter_mut().zip(&q.layers) {
+            dst.w = src.dequantize_weights();
+            dst.b.clone_from(&src.biases);
+        }
+        mlp
     }
 
     fn zero_grads(&self) -> MlpGrads {
@@ -1116,135 +1190,57 @@ fn compute_roc_auc(pairs: &mut [(f32, bool)]) -> f64 {
 }
 
 // ============================================================================
-// Apples-to-Apples v1 Baseline Evaluator (reads v1 weights on feature prefixes)
+// Quantization Statistics & Baseline Evaluation
 // ============================================================================
 
-struct GenericCompiledMlp {
-    layers: Vec<(usize, usize, Vec<f32>, Vec<f32>)>,
+/// `(avg |q|, max over rows of max|q| / p95|q|)`.
+fn q_spread(l: &QuantizedLayer) -> (f64, f64) {
+    let avg = l.weights.iter().map(|&q| f64::from(q).abs()).sum::<f64>() / l.weights.len() as f64;
+    let worst = l
+        .weights
+        .chunks(l.in_dim)
+        .map(|row| {
+            let mut a: Vec<f64> = row.iter().map(|&q| f64::from(q).abs()).collect();
+            a.sort_by(f64::total_cmp);
+            a[a.len() - 1] / a[(a.len() - 1) * 95 / 100].max(1.0)
+        })
+        .fold(0.0, f64::max);
+    (avg, worst)
 }
 
-impl GenericCompiledMlp {
-    fn from_file(path: &Path, kind: u8, dims: &[(usize, usize)]) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
-        let q = QuantizedMlp::from_bytes(&bytes, kind, dims).ok()?;
-        let layers = q
-            .layers
-            .iter()
-            .map(|l| {
-                (
-                    l.in_dim,
-                    l.out_dim,
-                    l.dequantize_weights(),
-                    l.biases.clone(),
-                )
-            })
-            .collect();
-        Some(Self { layers })
-    }
-
-    fn forward(&self, input: &[f32]) -> Vec<f32> {
-        let mut cur = input.to_vec();
-        let n = self.layers.len();
-        for (li, (in_d, out_d, w, b)) in self.layers.iter().enumerate() {
-            let mut next = vec![0.0f32; *out_d];
-            forward_dense(w, b, *in_d, *out_d, &cur, &mut next, li + 1 < n);
-            cur = next;
-        }
-        cur
+fn log_quant_spread(tag: &str, q: &QuantizedMlp) {
+    for (i, l) in q.layers.iter().enumerate() {
+        let (avg, worst) = q_spread(l);
+        println!("QUANT[{tag}] L{i} | avg|q|={avg:.2} max(max/p95)={worst:.2}");
     }
 }
 
-fn eval_v1_baselines(v1_dir: &Path, val_normal: &DatasetChunk, val_strong: &DatasetChunk) {
-    let mut val_all_pass = Vec::with_capacity(val_normal.pass.len() + val_strong.pass.len());
-    val_all_pass.extend_from_slice(&val_normal.pass);
-    val_all_pass.extend_from_slice(&val_strong.pass);
-
-    let mut val_all_play = Vec::with_capacity(val_normal.play.len() + val_strong.play.len());
-    val_all_play.extend_from_slice(&val_normal.play);
-    val_all_play.extend_from_slice(&val_strong.play);
-
-    if let Some(p1) = GenericCompiledMlp::from_file(
-        &v1_dir.join("pass_net.bin"),
-        MODEL_KIND_PASS,
-        &[(128, 64), (64, 32), (32, 4)],
-    ) {
-        let m = eval_pass_with_fn(&val_all_pass, |f| {
-            let v = p1.forward(&f[..128]);
-            [v[0], v[1], v[2], v[3]]
-        });
+/// Compare absmax against the exported MSE-optimal quantization of the same float weights.
+fn log_quant_gain(tag: &str, mlp: &FloatMlp) {
+    for (i, l) in mlp.layers.iter().enumerate() {
+        let mse = |q: &QuantizedLayer| {
+            let deq = q.dequantize_weights();
+            let sse: f64 =
+                l.w.iter()
+                    .zip(&deq)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum();
+            sse / l.w.len() as f64
+        };
+        let abs = QuantizedLayer::quantize_from_f32(l.in_dim, l.out_dim, &l.w, &l.b);
+        let opt = l.quantize();
+        let ((a_avg, a_worst), (o_avg, o_worst)) = (q_spread(&abs), q_spread(&opt));
         println!(
-            "PASSNET_V1_BASELINE | i8_val={:.5} | rmse_self={:.3} mae_self={:.3} rmse_tgt={:.3} | moon_auc_self={:.4} moon_auc_tgt={:.4} | moon_cal(self={:.4}/{:.4} tgt={:.4}/{:.4})",
-            m.val_loss,
-            m.rmse_self,
-            m.mae_self,
-            m.rmse_target,
-            m.auc_moon_self,
-            m.auc_moon_target,
-            m.mean_pred_moon_self,
-            m.mean_true_moon_self,
-            m.mean_pred_moon_tgt,
-            m.mean_true_moon_tgt
+            "QUANT[{tag}] L{i} | mse {:.4e} -> {:.4e} | avg|q| {a_avg:.2} -> {o_avg:.2} | max(max/p95) {a_worst:.2} -> {o_worst:.2} (absmax -> mse-optimal)",
+            mse(&abs),
+            mse(&opt),
         );
     }
+}
 
-    if let Some(pl1) = GenericCompiledMlp::from_file(
-        &v1_dir.join("play_net.bin"),
-        MODEL_KIND_PLAY,
-        &[(192, 96), (96, 48), (48, 60)],
-    ) {
-        let m = eval_play_with_fn(&val_all_play, |f| {
-            let v = pl1.forward(&f[..192]);
-            let mut out = [0.0f32; PLAY_OUT];
-            out.copy_from_slice(&v);
-            out
-        });
-        println!(
-            "PLAYNET_V1_BASELINE | i8_val={:.5} | rem_rmse_all={:.3} rem_rmse_self={:.3} mae_self={:.3} | moon_auc={:.4} moon_cal={:.4}/{:.4} | pol_ce={:.4} top1={:.2}% top2={:.2}%",
-            m.val_loss,
-            m.rem_pen_rmse_all,
-            m.rem_pen_rmse_self,
-            m.rem_pen_mae_self,
-            m.moon_auc_all,
-            m.mean_pred_moon,
-            m.mean_true_moon,
-            m.policy_ce,
-            m.policy_top1,
-            m.policy_top2
-        );
-    }
-
-    if let Some(b1) = GenericCompiledMlp::from_file(
-        &v1_dir.join("belief_net.bin"),
-        MODEL_KIND_BELIEF,
-        &[(160, 80), (80, 156)],
-    ) {
-        for (tag, samples) in [
-            ("val_normal", &val_normal.belief),
-            ("val_strong", &val_strong.belief),
-        ] {
-            let m = eval_belief_with_fn(samples, |f| {
-                let v = b1.forward(&f[..160]);
-                let mut logits = [[0.0f32; 52]; 3];
-                logits[0].copy_from_slice(&v[0..52]);
-                logits[1].copy_from_slice(&v[52..104]);
-                logits[2].copy_from_slice(&v[104..156]);
-                logits
-            });
-            println!(
-                "BELIEFNET_V1_BASELINE[{tag}] | cards={} | unif={:.5} trk={:.5} nn={:.5} blend@0.50={:.5} blend@0.75={:.5} | qs(trk={:.4} nn={:.4} b75={:.4}) | top1_nn={:.2}%",
-                m.total_cards,
-                m.uniform_ce,
-                m.tracker_ce,
-                m.card_ce,
-                m.blended_ce_50,
-                m.blended_ce_75,
-                m.qs_ce_trk,
-                m.qs_ce_nn,
-                m.qs_ce_blend_75,
-                m.top1_acc
-            );
-        }
-    }
+fn load_quantized(dir: &Path, file: &str, kind: u8, dims: &[(usize, usize)]) -> QuantizedMlp {
+    let bytes = std::fs::read(dir.join(file)).expect("read baseline weights");
+    QuantizedMlp::from_bytes(&bytes, kind, dims).expect("parse baseline weights")
 }
 
 // ============================================================================
@@ -1338,6 +1334,22 @@ fn eval_pass_val(net: &PassNet, val: &[PassSample]) -> PassMetrics {
     eval_pass_with_fn(val, |f| net.eval_raw(f))
 }
 
+fn print_pass_metrics(tag: &str, m: &PassMetrics) {
+    println!(
+        "PASSNET[{tag}] i8_val={:.5} | rmse_self={:.3} mae_self={:.3} rmse_tgt={:.3} | moon_auc_self={:.4} moon_auc_tgt={:.4} | moon_cal(self={:.4}/{:.4} tgt={:.4}/{:.4})",
+        m.val_loss,
+        m.rmse_self,
+        m.mae_self,
+        m.rmse_target,
+        m.auc_moon_self,
+        m.auc_moon_target,
+        m.mean_pred_moon_self,
+        m.mean_true_moon_self,
+        m.mean_pred_moon_tgt,
+        m.mean_true_moon_tgt,
+    );
+}
+
 fn eval_pass_f32_loss(mlp: &FloatMlp, val: &[PassSample]) -> f64 {
     let mut loss_sum = 0.0f64;
     let mut h1 = [0.0f32; PASS_H1];
@@ -1378,7 +1390,12 @@ fn eval_pass_f32_loss(mlp: &FloatMlp, val: &[PassSample]) -> f64 {
     loss_sum / val.len().max(1) as f64
 }
 
-fn train_pass_net(train: &[PassSample], val: &[PassSample], cfg: &Config) -> QuantizedMlp {
+fn train_pass_net(
+    train: &[PassSample],
+    val: &[PassSample],
+    init: Option<&QuantizedMlp>,
+    cfg: &Config,
+) -> (f64, QuantizedMlp) {
     eprintln!(
         "\n=== Training PassNet v2 ({PASS_IN}->{PASS_H1}->{PASS_H2}->{PASS_OUT}) | train={} val={} epochs={} + {} QAT ===",
         train.len(),
@@ -1386,7 +1403,14 @@ fn train_pass_net(train: &[PassSample], val: &[PassSample], cfg: &Config) -> Qua
         cfg.epochs_pass,
         cfg.qat_epochs
     );
-    let mut mlp = FloatMlp::new(MODEL_KIND_PASS, &PASS_LAYER_DIMS, 1001);
+    let (mut mlp, label, lr_peak) = match init {
+        Some(q) => (FloatMlp::from_quantized(q), "warm", cfg.lr * 0.5),
+        None => (
+            FloatMlp::new(MODEL_KIND_PASS, &PASS_LAYER_DIMS, 1001),
+            "fresh",
+            cfg.lr,
+        ),
+    };
     let mut rng = SmallRng::seed_from_u64(2001);
     let mut indices: Vec<usize> = (0..train.len()).collect();
     let batches_per_epoch = train.len().div_ceil(cfg.batch_size);
@@ -1529,7 +1553,7 @@ fn train_pass_net(train: &[PassSample], val: &[PassSample], cfg: &Config) -> Qua
             }
             if (epoch + 1).is_multiple_of(5) || epoch + 1 == epochs {
                 eprintln!(
-                    "[PassNet{}] ep {:>2}/{epochs} | train={:.5} val={:.5} best={:.5}",
+                    "[PassNet:{label}{}] ep {:>2}/{epochs} | train={:.5} val={:.5} best={:.5}",
                     if qat { "-QAT" } else { "" },
                     epoch + 1,
                     train_loss / train_cnt.max(1) as f64,
@@ -1545,7 +1569,7 @@ fn train_pass_net(train: &[PassSample], val: &[PassSample], cfg: &Config) -> Qua
         &mut best_val,
         &mut best_mlp,
         cfg.epochs_pass,
-        cfg.lr,
+        lr_peak,
         false,
         &mut global_step,
         total_steps,
@@ -1559,6 +1583,7 @@ fn train_pass_net(train: &[PassSample], val: &[PassSample], cfg: &Config) -> Qua
     let ptq_m = eval_pass_val(&ptq_net, val);
 
     let mut chosen_q = ptq;
+    let mut chosen_f = best_mlp.clone();
     let mut chosen_m = ptq_m;
 
     if cfg.qat_epochs > 0 {
@@ -1583,27 +1608,15 @@ fn train_pass_net(train: &[PassSample], val: &[PassSample], cfg: &Config) -> Qua
         let qat_m = eval_pass_val(&qat_net, val);
         if qat_m.val_loss < chosen_m.val_loss {
             chosen_q = qat_q;
+            chosen_f = qat_best_mlp;
             chosen_m = qat_m;
         }
     }
 
-    let q_delta_pct = 100.0 * (chosen_m.val_loss - best_f32_val) / best_f32_val.max(1e-9);
-    println!(
-        "PASSNET_V2_SUMMARY | f32_val={:.5} i8_val={:.5} (delta={:+.3}%) | rmse_self={:.3} mae_self={:.3} rmse_tgt={:.3} | moon_auc_self={:.4} moon_auc_tgt={:.4} | moon_cal(self={:.4}/{:.4} tgt={:.4}/{:.4})",
-        best_f32_val,
-        chosen_m.val_loss,
-        q_delta_pct,
-        chosen_m.rmse_self,
-        chosen_m.mae_self,
-        chosen_m.rmse_target,
-        chosen_m.auc_moon_self,
-        chosen_m.auc_moon_target,
-        chosen_m.mean_pred_moon_self,
-        chosen_m.mean_true_moon_self,
-        chosen_m.mean_pred_moon_tgt,
-        chosen_m.mean_true_moon_tgt,
-    );
-    chosen_q
+    print_pass_metrics(label, &chosen_m);
+    println!("PASSNET[{label}] f32_val={best_f32_val:.5}");
+    log_quant_gain(&format!("pass:{label}"), &chosen_f);
+    (chosen_m.val_loss, chosen_q)
 }
 
 // ============================================================================
@@ -1674,6 +1687,7 @@ struct PlayMetrics {
     rem_pen_rmse_all: f64,
     rem_pen_rmse_self: f64,
     rem_pen_mae_self: f64,
+    moon_bce: f64,
     moon_auc_all: f64,
     mean_pred_moon: f64,
     mean_true_moon: f64,
@@ -1692,6 +1706,7 @@ fn eval_play_with_fn(
     let mut abs_self = 0.0f64;
     let mut pred_m = 0.0f64;
     let mut true_m = 0.0f64;
+    let mut moon_bce = 0.0f64;
     let mut moon_pairs = Vec::with_capacity(val.len() * 4);
     let mut pol_ce = 0.0f64;
     let mut pol_top1 = 0usize;
@@ -1713,6 +1728,7 @@ fn eval_play_with_fn(
                 abs_self += err.abs();
             }
             let pm = sigmoid(raw[4 + i]);
+            moon_bce += bce_with_logits(raw[4 + i], s.moon_prob_rel[i]).0 as f64;
             pred_m += pm as f64;
             true_m += s.moon_prob_rel[i] as f64;
             moon_pairs.push((pm, s.moon_prob_rel[i] > 0.5));
@@ -1769,6 +1785,7 @@ fn eval_play_with_fn(
         rem_pen_rmse_all: (sq_all / (4.0 * n)).sqrt(),
         rem_pen_rmse_self: (sq_self / n).sqrt(),
         rem_pen_mae_self: abs_self / n,
+        moon_bce: moon_bce / (4.0 * n),
         moon_auc_all: compute_roc_auc(&mut moon_pairs),
         mean_pred_moon: pred_m / (4.0 * n),
         mean_true_moon: true_m / (4.0 * n),
@@ -1780,6 +1797,23 @@ fn eval_play_with_fn(
 
 fn eval_play_val(net: &PlayNet, val: &[PlaySample]) -> PlayMetrics {
     eval_play_with_fn(val, |f| net.eval_raw(f))
+}
+
+fn print_play_metrics(tag: &str, m: &PlayMetrics) {
+    println!(
+        "PLAYNET[{tag}] i8_val={:.5} | rem_rmse_all={:.3} rem_rmse_self={:.3} mae_self={:.3} | moon_bce={:.5} moon_auc={:.4} moon_cal={:.4}/{:.4} | pol_ce={:.4} top1={:.2}% top2={:.2}%",
+        m.val_loss,
+        m.rem_pen_rmse_all,
+        m.rem_pen_rmse_self,
+        m.rem_pen_mae_self,
+        m.moon_bce,
+        m.moon_auc_all,
+        m.mean_pred_moon,
+        m.mean_true_moon,
+        m.policy_ce,
+        m.policy_top1,
+        m.policy_top2,
+    );
 }
 
 fn eval_play_f32_loss(mlp: &FloatMlp, val: &[PlaySample], threads: usize) -> f64 {
@@ -1816,7 +1850,12 @@ fn eval_play_f32_loss(mlp: &FloatMlp, val: &[PlaySample], threads: usize) -> f64
     partial.iter().sum::<f64>() / val.len().max(1) as f64
 }
 
-fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> QuantizedMlp {
+fn train_play_net(
+    train: &[PlaySample],
+    val: &[PlaySample],
+    init: Option<&QuantizedMlp>,
+    cfg: &Config,
+) -> (f64, QuantizedMlp) {
     eprintln!(
         "\n=== Training PlayNet v2 ({PLAY_IN}->{PLAY_H1}->{PLAY_H2}->{PLAY_OUT}) | train={} val={} epochs={} + {} QAT ===",
         train.len(),
@@ -1824,7 +1863,14 @@ fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> Qua
         cfg.epochs_play,
         cfg.qat_epochs
     );
-    let mut mlp = FloatMlp::new(MODEL_KIND_PLAY, &PLAY_LAYER_DIMS, 1002);
+    let (mut mlp, label, lr_peak) = match init {
+        Some(q) => (FloatMlp::from_quantized(q), "warm", cfg.lr * 0.5),
+        None => (
+            FloatMlp::new(MODEL_KIND_PLAY, &PLAY_LAYER_DIMS, 1002),
+            "fresh",
+            cfg.lr,
+        ),
+    };
     let mut rng = SmallRng::seed_from_u64(2002);
     let mut indices: Vec<usize> = (0..train.len()).collect();
     let batches_per_epoch = train.len().div_ceil(cfg.batch_size);
@@ -1963,7 +2009,7 @@ fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> Qua
             }
             if (epoch + 1).is_multiple_of(4) || epoch + 1 == epochs {
                 eprintln!(
-                    "[PlayNet{}] ep {:>2}/{epochs} | train={:.5} val={:.5} best={:.5} ({:.1}s)",
+                    "[PlayNet:{label}{}] ep {:>2}/{epochs} | train={:.5} val={:.5} best={:.5} ({:.1}s)",
                     if qat { "-QAT" } else { "" },
                     epoch + 1,
                     train_loss / train_cnt.max(1) as f64,
@@ -1980,7 +2026,7 @@ fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> Qua
         &mut best_val,
         &mut best_mlp,
         cfg.epochs_play,
-        cfg.lr,
+        lr_peak,
         false,
         &mut global_step,
         total_steps,
@@ -1994,6 +2040,7 @@ fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> Qua
     let ptq_m = eval_play_val(&ptq_net, val);
 
     let mut chosen_q = ptq;
+    let mut chosen_f = best_mlp.clone();
     let mut chosen_m = ptq_m;
 
     if cfg.qat_epochs > 0 {
@@ -2018,27 +2065,15 @@ fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> Qua
         let qat_m = eval_play_val(&qat_net, val);
         if qat_m.val_loss < chosen_m.val_loss {
             chosen_q = qat_q;
+            chosen_f = qat_best_mlp;
             chosen_m = qat_m;
         }
     }
 
-    let q_delta_pct = 100.0 * (chosen_m.val_loss - best_f32_val) / best_f32_val.max(1e-9);
-    println!(
-        "PLAYNET_V2_SUMMARY | f32_val={:.5} i8_val={:.5} (delta={:+.3}%) | rem_rmse_all={:.3} rem_rmse_self={:.3} mae_self={:.3} | moon_auc={:.4} moon_cal={:.4}/{:.4} | pol_ce={:.4} top1={:.2}% top2={:.2}%",
-        best_f32_val,
-        chosen_m.val_loss,
-        q_delta_pct,
-        chosen_m.rem_pen_rmse_all,
-        chosen_m.rem_pen_rmse_self,
-        chosen_m.rem_pen_mae_self,
-        chosen_m.moon_auc_all,
-        chosen_m.mean_pred_moon,
-        chosen_m.mean_true_moon,
-        chosen_m.policy_ce,
-        chosen_m.policy_top1,
-        chosen_m.policy_top2,
-    );
-    chosen_q
+    print_play_metrics(label, &chosen_m);
+    println!("PLAYNET[{label}] f32_val={best_f32_val:.5}");
+    log_quant_gain(&format!("play:{label}"), &chosen_f);
+    (chosen_m.val_loss, chosen_q)
 }
 
 // ============================================================================
@@ -2046,7 +2081,7 @@ fn train_play_net(train: &[PlaySample], val: &[PlaySample], cfg: &Config) -> Qua
 // ============================================================================
 
 /// Returns unnormalized `(loss_sum, grad_out, card_cnt)` so minibatch gradients divide by total
-/// uncertain cards in the minibatch (equal per-card weight across Tricks 1..11!).
+/// uncertain cards in the minibatch (equal per-card weight across Tricks 1..12!).
 fn belief_sample_loss_and_grad(
     raw: &[f32; BELIEF_OUT],
     s: &BeliefSample,
@@ -2102,44 +2137,26 @@ struct BeliefMetrics {
     card_ce: f64,
     uniform_ce: f64,
     tracker_ce: f64,
-    blended_ce_50: f64,
     blended_ce_75: f64,
+    prod_ce: f64,
     qs_ce_nn: f64,
     qs_ce_trk: f64,
     qs_ce_blend_75: f64,
+    qs_ce_prod: f64,
     top1_acc: f64,
     tracker_top1_acc: f64,
     total_cards: usize,
 }
 
-fn log_blend_ce(
-    p_trk: [f32; 3],
-    p_nn: [f32; 3],
-    voids: [bool; 3],
-    owner: usize,
-    alpha: f32,
-) -> f64 {
-    let mut b_scores = [f32::NEG_INFINITY; 3];
-    let mut max_b = f32::NEG_INFINITY;
-    for o in 0..3 {
-        if !voids[o] {
-            let v = (1.0 - alpha) * p_trk[o].max(1e-7).ln() + alpha * p_nn[o].max(1e-7).ln();
-            b_scores[o] = v;
-            if v > max_b {
-                max_b = v;
-            }
-        }
-    }
-    let mut sum_b = 0.0f32;
-    let mut p_b = [0.0f32; 3];
-    for o in 0..3 {
-        if !voids[o] {
-            p_b[o] = (b_scores[o] - max_b).exp();
-            sum_b += p_b[o];
-        }
-    }
-    let p_b_owner = (p_b[owner] / sum_b.max(1e-12)).max(1e-7);
-    -(p_b_owner.ln()) as f64
+/// Owner cross-entropy of `softmax(rest + PROD_BELIEF_ALPHA * ln p_nn)` over non-void seats.
+fn blend_ce(rest: [f32; 3], p_nn: [f32; 3], voids: [bool; 3], owner: u8) -> f64 {
+    let score = |o: usize| rest[o] + PROD_BELIEF_ALPHA * p_nn[o].max(1e-7).ln();
+    let own = score(owner as usize);
+    let sum: f32 = (0..3)
+        .filter(|&o| !voids[o])
+        .map(|o| (score(o) - own).exp())
+        .sum();
+    f64::from(sum.ln())
 }
 
 fn eval_belief_with_fn(
@@ -2150,11 +2167,12 @@ fn eval_belief_with_fn(
     let mut ce_nn = 0.0f64;
     let mut ce_unif = 0.0f64;
     let mut ce_trk = 0.0f64;
-    let mut ce_blend_50 = 0.0f64;
     let mut ce_blend_75 = 0.0f64;
     let mut qs_nn = 0.0f64;
     let mut qs_trk = 0.0f64;
     let mut qs_blend_75 = 0.0f64;
+    let mut ce_prod = 0.0f64;
+    let mut qs_prod = 0.0f64;
     let mut qs_cnt = 0usize;
     let mut top1_nn = 0usize;
     let mut top1_trk = 0usize;
@@ -2209,7 +2227,7 @@ fn eval_belief_with_fn(
                 top1_nn += 1;
             }
 
-            if let Some(ref tp) = s.tracker_probs {
+            if let (Some(tp), Some(rest)) = (&s.tracker_probs, &s.prod_rest) {
                 let p_trk = tp[c];
                 let trk_l = -(p_trk[owner as usize].max(1e-7).ln()) as f64;
                 ce_trk += trk_l;
@@ -2221,15 +2239,16 @@ fn eval_belief_with_fn(
                     top1_trk += 1;
                 }
 
-                let bl_50 = log_blend_ce(p_trk, p_nn, voids, owner as usize, 0.50);
-                let bl_75 = log_blend_ce(p_trk, p_nn, voids, owner as usize, 0.75);
-                ce_blend_50 += bl_50;
+                let bl_75 = blend_ce(p_trk.map(|p| 0.25 * p.max(1e-7).ln()), p_nn, voids, owner);
+                let prod = blend_ce(rest[c], p_nn, voids, owner);
                 ce_blend_75 += bl_75;
+                ce_prod += prod;
 
                 if c == QS_BIT_IDX {
                     qs_nn += nn_l;
                     qs_trk += trk_l;
                     qs_blend_75 += bl_75;
+                    qs_prod += prod;
                     qs_cnt += 1;
                 }
             }
@@ -2244,11 +2263,12 @@ fn eval_belief_with_fn(
         card_ce: ce_nn / n,
         uniform_ce: ce_unif / n,
         tracker_ce: ce_trk / n,
-        blended_ce_50: ce_blend_50 / n,
         blended_ce_75: ce_blend_75 / n,
+        prod_ce: ce_prod / n,
         qs_ce_nn: qs_nn / qn,
         qs_ce_trk: qs_trk / qn,
         qs_ce_blend_75: qs_blend_75 / qn,
+        qs_ce_prod: qs_prod / qn,
         top1_acc: 100.0 * top1_nn as f64 / n,
         tracker_top1_acc: 100.0 * top1_trk as f64 / n,
         total_cards: total,
@@ -2257,6 +2277,24 @@ fn eval_belief_with_fn(
 
 fn eval_belief_val(net: &BeliefNet, val: &[BeliefSample]) -> BeliefMetrics {
     eval_belief_with_fn(val, |f| net.eval_features(f).logits)
+}
+
+fn print_belief_metrics(tag: &str, pool: &str, m: &BeliefMetrics) {
+    println!(
+        "BELIEFNET[{tag}][{pool}] cards={} | unif={:.5} trk={:.5} nn={:.5} val_blend_ce_75={:.5} prod_blend={:.5} | qs(trk={:.4} nn={:.4} b75={:.4} prod={:.4}) | top1_nn={:.2}% top1_trk={:.2}%",
+        m.total_cards,
+        m.uniform_ce,
+        m.tracker_ce,
+        m.card_ce,
+        m.blended_ce_75,
+        m.prod_ce,
+        m.qs_ce_trk,
+        m.qs_ce_nn,
+        m.qs_ce_blend_75,
+        m.qs_ce_prod,
+        m.top1_acc,
+        m.tracker_top1_acc,
+    );
 }
 
 fn eval_belief_f32_loss(mlp: &FloatMlp, val: &[BeliefSample], threads: usize) -> f64 {
@@ -2334,8 +2372,9 @@ fn train_belief_net(
     train: &[BeliefSample],
     val_normal: &[BeliefSample],
     val_strong: &[BeliefSample],
+    init: Option<&QuantizedMlp>,
     cfg: &Config,
-) -> QuantizedMlp {
+) -> (f64, QuantizedMlp) {
     eprintln!(
         "\n=== Training BeliefNet v2 ({BELIEF_IN}->{BELIEF_H1}->{BELIEF_H2}->{BELIEF_OUT}) | train={} val_normal={} val_strong={} epochs={} + {} QAT ===",
         train.len(),
@@ -2344,7 +2383,14 @@ fn train_belief_net(
         cfg.epochs_belief,
         cfg.qat_epochs
     );
-    let mut mlp = FloatMlp::new(MODEL_KIND_BELIEF, &BELIEF_LAYER_DIMS, 1003);
+    let (mut mlp, label, lr_peak) = match init {
+        Some(q) => (FloatMlp::from_quantized(q), "warm", cfg.lr * 0.5),
+        None => (
+            FloatMlp::new(MODEL_KIND_BELIEF, &BELIEF_LAYER_DIMS, 1003),
+            "fresh",
+            cfg.lr,
+        ),
+    };
     let mut rng = SmallRng::seed_from_u64(2003);
     let mut indices: Vec<usize> = (0..train.len()).collect();
     let batches_per_epoch = train.len().div_ceil(cfg.batch_size);
@@ -2502,7 +2548,7 @@ fn train_belief_net(
             }
             if (epoch + 1).is_multiple_of(4) || epoch + 1 == epochs {
                 eprintln!(
-                    "[BeliefNet{}] ep {:>2}/{epochs} | train_ce={:.5} val_norm={:.5} val_str={:.5} comb={:.5} best={:.5} ({:.1}s)",
+                    "[BeliefNet:{label}{}] ep {:>2}/{epochs} | train_ce={:.5} val_norm={:.5} val_str={:.5} comb={:.5} best={:.5} ({:.1}s)",
                     if qat { "-QAT" } else { "" },
                     epoch + 1,
                     train_loss / train_cards.max(1) as f64,
@@ -2521,7 +2567,7 @@ fn train_belief_net(
         &mut best_val,
         &mut best_mlp,
         cfg.epochs_belief,
-        cfg.lr,
+        lr_peak,
         false,
         &mut global_step,
         total_steps,
@@ -2537,6 +2583,7 @@ fn train_belief_net(
     let ptq_ms = eval_belief_val(&ptq_net, val_strong);
 
     let mut chosen_q = ptq;
+    let mut chosen_f = best_mlp.clone();
     let mut chosen_mn = ptq_mn;
     let mut chosen_ms = ptq_ms;
 
@@ -2565,34 +2612,20 @@ fn train_belief_net(
             < 0.35 * chosen_mn.card_ce + 0.65 * chosen_ms.card_ce
         {
             chosen_q = qat_q;
+            chosen_f = qat_best_mlp;
             chosen_mn = qat_mn;
             chosen_ms = qat_ms;
         }
     }
 
-    for (tag, f32_ce, m) in [
-        ("val_normal", best_f32_norm, &chosen_mn),
-        ("val_strong", best_f32_str, &chosen_ms),
-    ] {
-        let q_delta_pct = 100.0 * (m.card_ce - f32_ce) / f32_ce.max(1e-9);
-        println!(
-            "BELIEFNET_V2_SUMMARY[{tag}] | cards={} | unif={:.5} trk={:.5} f32_nn={:.5} i8_nn={:.5} (delta={:+.3}%) blend@0.50={:.5} blend@0.75={:.5} | qs(trk={:.4} nn={:.4} b75={:.4}) | top1_nn={:.2}% top1_trk={:.2}%",
-            m.total_cards,
-            m.uniform_ce,
-            m.tracker_ce,
-            f32_ce,
-            m.card_ce,
-            q_delta_pct,
-            m.blended_ce_50,
-            m.blended_ce_75,
-            m.qs_ce_trk,
-            m.qs_ce_nn,
-            m.qs_ce_blend_75,
-            m.top1_acc,
-            m.tracker_top1_acc,
-        );
-    }
-    chosen_q
+    print_belief_metrics(label, "val_normal", &chosen_mn);
+    print_belief_metrics(label, "val_strong", &chosen_ms);
+    println!("BELIEFNET[{label}] f32_ce normal={best_f32_norm:.5} strong={best_f32_str:.5}");
+    log_quant_gain(&format!("belief:{label}"), &chosen_f);
+    (
+        0.35 * chosen_mn.card_ce + 0.65 * chosen_ms.card_ce,
+        chosen_q,
+    )
 }
 
 // ============================================================================
@@ -2666,6 +2699,7 @@ fn main() {
     }
 
     verify_seed_hygiene(&cfg);
+    log_self_play_env();
     std::fs::create_dir_all(&cfg.out_dir).expect("create out_dir");
 
     let val_norm_rounds = cfg.val_rounds / 2;
@@ -2705,10 +2739,6 @@ fn main() {
         true,
     );
 
-    if let Some(ref v1_dir) = cfg.v1_weights_dir {
-        eval_v1_baselines(v1_dir, &val_normal, &val_strong);
-    }
-
     let mut val_all_pass = Vec::with_capacity(val_normal.pass.len() + val_strong.pass.len());
     val_all_pass.extend_from_slice(&val_normal.pass);
     val_all_pass.extend_from_slice(&val_strong.pass);
@@ -2716,6 +2746,24 @@ fn main() {
     let mut val_all_play = Vec::with_capacity(val_normal.play.len() + val_strong.play.len());
     val_all_play.extend_from_slice(&val_normal.play);
     val_all_play.extend_from_slice(&val_strong.play);
+
+    let baseline = cfg.baseline_dir.as_deref().map(|dir| {
+        let pass = load_quantized(dir, "pass_net.bin", MODEL_KIND_PASS, &PASS_LAYER_DIMS);
+        let play = load_quantized(dir, "play_net.bin", MODEL_KIND_PLAY, &PLAY_LAYER_DIMS);
+        let belief = load_quantized(dir, "belief_net.bin", MODEL_KIND_BELIEF, &BELIEF_LAYER_DIMS);
+        let pass_net = PassNet::from_quantized(&pass).expect("valid pass net");
+        print_pass_metrics("baseline", &eval_pass_val(&pass_net, &val_all_pass));
+        let play_net = PlayNet::from_quantized(&play).expect("valid play net");
+        print_play_metrics("baseline", &eval_play_val(&play_net, &val_all_play));
+        let net = BeliefNet::from_quantized(&belief).expect("valid belief net");
+        for (pool, val) in [("val_normal", &val_normal), ("val_strong", &val_strong)] {
+            print_belief_metrics("baseline", pool, &eval_belief_val(&net, &val.belief));
+        }
+        for (tag, q) in [("pass", &pass), ("play", &play), ("belief", &belief)] {
+            log_quant_spread(&format!("{tag}:baseline"), q);
+        }
+        [pass, play, belief]
+    });
 
     let train_data = generate_dataset(
         "TRAIN",
@@ -2727,34 +2775,64 @@ fn main() {
         false,
     );
 
-    if matches!(cfg.only, TrainTarget::All | TrainTarget::Pass) {
-        let q = train_pass_net(&train_data.pass, &val_all_pass, &cfg);
-        let bytes = q.to_bytes();
-        let path = cfg.out_dir.join("pass_net.bin");
-        std::fs::write(&path, &bytes).expect("write pass_net.bin");
-        eprintln!("Wrote {} ({} bytes)", path.display(), bytes.len());
-    }
+    // Train every selected net (fresh, plus warm-started when a baseline is given) concurrently:
+    // minibatches sync on their slowest thread, so a few small teams beat one wide one.
+    let nets: Vec<usize> = [TrainTarget::Pass, TrainTarget::Play, TrainTarget::Belief]
+        .iter()
+        .enumerate()
+        .filter(|&(_, t)| cfg.only == TrainTarget::All || cfg.only == *t)
+        .map(|(i, _)| i)
+        .collect();
+    let mut inits = vec![None];
+    inits.extend(baseline.as_ref().map(Some));
+    let job_cfg = Config {
+        threads: cfg.threads.div_ceil(nets.len() * inits.len()),
+        ..cfg.clone()
+    };
+    let train = |net: usize, init: Option<&[QuantizedMlp; 3]>| {
+        let init = init.map(|b| &b[net]);
+        match net {
+            0 => train_pass_net(&train_data.pass, &val_all_pass, init, &job_cfg),
+            1 => train_play_net(&train_data.play, &val_all_play, init, &job_cfg),
+            _ => train_belief_net(
+                &train_data.belief,
+                &val_normal.belief,
+                &val_strong.belief,
+                init,
+                &job_cfg,
+            ),
+        }
+    };
+    std::thread::scope(|sc| {
+        let train = &train;
+        let jobs: Vec<_> = nets
+            .iter()
+            .flat_map(|&n| {
+                inits
+                    .iter()
+                    .map(move |&init| (n, sc.spawn(move || train(n, init))))
+            })
+            .collect();
+        let mut best: [Option<(f64, QuantizedMlp)>; 3] = [None, None, None];
+        for (net, job) in jobs {
+            let result = job.join().expect("training thread panicked");
+            if best[net].as_ref().is_none_or(|b| result.0 < b.0) {
+                best[net] = Some(result);
+            }
+        }
+        for (file, result) in ["pass_net.bin", "play_net.bin", "belief_net.bin"]
+            .iter()
+            .zip(best)
+        {
+            if let Some((val, q)) = result {
+                let path = cfg.out_dir.join(file);
+                std::fs::write(&path, q.to_bytes()).expect("write weights");
+                eprintln!("Wrote {} (held-out loss {val:.5})", path.display());
+            }
+        }
+    });
 
-    if matches!(cfg.only, TrainTarget::All | TrainTarget::Play) {
-        let q = train_play_net(&train_data.play, &val_all_play, &cfg);
-        let bytes = q.to_bytes();
-        let path = cfg.out_dir.join("play_net.bin");
-        std::fs::write(&path, &bytes).expect("write play_net.bin");
-        eprintln!("Wrote {} ({} bytes)", path.display(), bytes.len());
+    if cfg.only == TrainTarget::All {
+        benchmark_inference(&cfg.out_dir);
     }
-
-    if matches!(cfg.only, TrainTarget::All | TrainTarget::Belief) {
-        let q = train_belief_net(
-            &train_data.belief,
-            &val_normal.belief,
-            &val_strong.belief,
-            &cfg,
-        );
-        let bytes = q.to_bytes();
-        let path = cfg.out_dir.join("belief_net.bin");
-        std::fs::write(&path, &bytes).expect("write belief_net.bin");
-        eprintln!("Wrote {} ({} bytes)", path.display(), bytes.len());
-    }
-
-    benchmark_inference(&cfg.out_dir);
 }

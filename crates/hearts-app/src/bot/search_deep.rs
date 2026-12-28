@@ -1434,14 +1434,46 @@ pub(crate) fn rollout_to_round_end(
     utility_for_seat(eff, root_seat, mctx)
 }
 
+/// Trainer-only rollout in which every seat in `moon_mask` (bit `s` = seat `s`) may initiate a moon
+/// run, not just the single `mctx.self_moon_seat` that live search supports. Matches
+/// `rollout_raw_penalties` exactly when `moon_mask` holds only `mctx.self_moon_seat`.
+fn trainer_rollout_raw_penalties(
+    state: &BitState,
+    mctx: &MatchEvalContext,
+    moon_mask: u8,
+    nodes: &mut usize,
+) -> [u8; 4] {
+    let mut cur = *state;
+    let mut seat_mctx = *mctx;
+    loop {
+        let to_play = cur.to_play();
+        let legal = cur.legal_mask(to_play);
+        if legal == 0 || (cur.trick_len == 0 && cur.remaining_penalty_points() == 0) {
+            break;
+        }
+        *nodes += 1;
+        seat_mctx.self_moon_seat = ((moon_mask >> to_play) & 1 != 0).then_some(to_play);
+        let card_bit = choose_policy_card(&cur, to_play, legal, &seat_mctx);
+        cur = cur.play_card(to_play, card_bit).0;
+    }
+    cur.penalties
+}
+
+/// Seats whose full 13-card post-pass hand supports a moon attempt.
+fn trainer_moon_mask(opening_hands: &[u64; 4], mctx: &MatchEvalContext) -> u8 {
+    (0..4u8)
+        .filter(|&s| post_pass_hand_supports_moon(opening_hands[s as usize], mctx, s))
+        .fold(0, |mask, s| mask | (1 << s))
+}
+
 /// Offline trainer helper: bootstrap variance-reduced expected remaining raw penalties and moon
 /// frequencies from `ctx` across `extra_worlds` belief-sampled worlds (plus the true world with
 /// exact `EndgameSolver` Max^n when `use_exact_endgame` is true).
 ///
 /// Returns `(sum_rem_pen_rel, sum_moon_rel, worlds_counted)`.
-/// - When `use_exact_endgame == true` (`<= 5` cards): includes `true_bs` + up to `extra_worlds`
+/// - When `use_exact_endgame == true` (`<= 6` cards): includes `true_bs` + up to `extra_worlds`
 ///   sampled consistent worlds solved via exact Max^n (with rollout fallback on node cap).
-/// - When `use_exact_endgame == false` (`> 5` cards): runs fast bitmask rollouts on up to
+/// - When `use_exact_endgame == false` (`> 6` cards): runs fast bitmask rollouts on up to
 ///   `extra_worlds` sampled consistent worlds (caller adds the actual round outcome for `K = extra_worlds + 1`).
 pub fn trainer_bootstrap_play_worlds(
     ctx: &BotContext<'_>,
@@ -1458,6 +1490,22 @@ pub fn trainer_bootstrap_play_worlds(
         .world_sampler_with_nn_alpha(ctx.seat, ctx.round, 0.0);
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut nodes = 0usize;
+
+    // Cards already played by each seat: added to a sampled world, they rebuild its opening hands.
+    let mut played = [0u64; 4];
+    let tricks = ctx.round.trick_history().iter();
+    for play in tricks
+        .chain(std::iter::once(ctx.round.current_trick()))
+        .flat_map(|t| t.plays())
+    {
+        played[play.position.index()] |= 1u64 << card_to_bit(play.card);
+    }
+    let own_moon = mctx.self_moon_seat.map_or(0, |s| 1u8 << s);
+    let mut rollout = |world: &BitState| {
+        let opening = std::array::from_fn(|s| world.hands[s] | played[s]);
+        let moon_mask = own_moon | trainer_moon_mask(&opening, &mctx);
+        trainer_rollout_raw_penalties(world, &mctx, moon_mask, &mut nodes)
+    };
 
     let mut sum_rem = [0.0f32; 4];
     let mut sum_moon = [0.0f32; 4];
@@ -1484,7 +1532,7 @@ pub fn trainer_bootstrap_play_worlds(
         }
         let solved = super::endgame::solve_worlds_raw(&worlds, &mctx, 12_000);
         for (w, res) in worlds.iter().zip(solved) {
-            let final_raw = res.unwrap_or_else(|| rollout_raw_penalties(w, &mctx, &mut nodes));
+            let final_raw = res.unwrap_or_else(|| rollout(w));
             for rel in 0..4 {
                 let abs = ((seat as usize) + rel) & 3;
                 sum_rem[rel] += final_raw[abs].saturating_sub(pen_before[abs]) as f32;
@@ -1498,7 +1546,7 @@ pub fn trainer_bootstrap_play_worlds(
         for _ in 0..extra_worlds {
             let hands = sampler.sample_masks(&mut rng);
             let bs = BitState::from_masks_round_and_voids(hands, ctx.round, known_voids);
-            let final_raw = rollout_raw_penalties(&bs, &mctx, &mut nodes);
+            let final_raw = rollout(&bs);
             for rel in 0..4 {
                 let abs = ((seat as usize) + rel) & 3;
                 sum_rem[rel] += final_raw[abs].saturating_sub(pen_before[abs]) as f32;
@@ -1640,10 +1688,8 @@ pub fn trainer_bootstrap_pass_worlds(
             known_voids: [0; 4],
         };
 
-        let mut mctx = base_mctx;
-        mctx.self_moon_seat = post_pass_hand_supports_moon(hands[our_seat], &mctx, our_seat_u8)
-            .then_some(our_seat_u8);
-        let raw = rollout_raw_penalties(&state, &mctx, &mut nodes);
+        let moon_mask = trainer_moon_mask(&hands, &base_mctx);
+        let raw = trainer_rollout_raw_penalties(&state, &base_mctx, moon_mask, &mut nodes);
         let eff = apply_moon_scoring(raw);
         sum_eff_self += eff[our_seat] as f32;
         sum_eff_tgt += eff[pass_target] as f32;
@@ -7505,6 +7551,75 @@ mod tests {
         assert_eq!(
             cm_keep_qs.qs_known_holder, None,
             "Pass PIMC must clear qs_known_holder when candidate does not pass Q♠"
+        );
+    }
+
+    #[test]
+    fn trainer_rollout_lets_any_masked_seat_shoot_and_matches_live_for_self_only() {
+        let mctx = MatchEvalContext {
+            base_scores: [0; 4],
+            min_player: 0,
+            has_strict_leader: false,
+            bust_relevant: false,
+            moon_threat_opponent: None,
+            self_moon_seat: None,
+            root_seat: 0,
+            qs_known_holder: None,
+        };
+        let self_east = MatchEvalContext {
+            self_moon_seat: Some(1),
+            ..mctx
+        };
+        let mut rng = SmallRng::seed_from_u64(77);
+        let mut deck: Vec<u8> = (0..52).collect();
+        let (mut nodes, mut supported) = (0usize, 0);
+        let (mut masked_moons, mut unmasked_moons) = (0, 0);
+        for _ in 0..100_000 {
+            for i in (1..52).rev() {
+                let j = rng.gen_range(0..=i);
+                deck.swap(i, j);
+            }
+            let hands: [u64; 4] = std::array::from_fn(|s| {
+                deck[s * 13..(s + 1) * 13]
+                    .iter()
+                    .fold(0, |h, &b| h | (1u64 << b))
+            });
+            let mask = trainer_moon_mask(&hands, &mctx);
+            // Only East, an opponent of `root_seat` (North), can shoot.
+            if mask != 0b0010 {
+                continue;
+            }
+            supported += 1;
+            let leader = (0..4u8)
+                .find(|&s| hands[s as usize] & TWO_OF_CLUBS_MASK != 0)
+                .unwrap();
+            let state = BitState {
+                hands,
+                trick_cards: [(0, 0); 4],
+                trick_len: 0,
+                trick_leader: leader,
+                trick_lead_suit: 0,
+                trick_winner: leader,
+                trick_win_rank: 0,
+                trick_pts: 0,
+                hearts_broken: false,
+                is_first_trick: true,
+                penalties: [0; 4],
+                known_voids: [0; 4],
+            };
+            let live = rollout_raw_penalties(&state, &mctx, &mut nodes);
+            let live_east = rollout_raw_penalties(&state, &self_east, &mut nodes);
+            let unmasked = trainer_rollout_raw_penalties(&state, &mctx, 0, &mut nodes);
+            let masked = trainer_rollout_raw_penalties(&state, &mctx, mask, &mut nodes);
+            assert_eq!(unmasked, live);
+            assert_eq!(masked, live_east);
+            masked_moons += u32::from(masked[1] == 26);
+            unmasked_moons += u32::from(unmasked[1] == 26);
+        }
+        assert!(supported >= 50, "too few shootable deals: {supported}");
+        assert!(
+            masked_moons > unmasked_moons,
+            "masked opponent must moon more often: {masked_moons} vs {unmasked_moons} of {supported}"
         );
     }
 }
