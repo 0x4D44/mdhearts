@@ -2092,6 +2092,7 @@ impl PlayNet {
         self.eval_view(&view)
     }
 
+    #[allow(dead_code)] // Retained for parity tests; search_deep uses split-head eval_value/eval_policy.
     #[inline]
     pub(crate) fn eval_bit_state(
         &self,
@@ -2137,7 +2138,6 @@ impl PlayNet {
     }
 
     /// Split-head value evaluation directly from a `BitState` (skips all 52 policy rows).
-    #[allow(dead_code)] // Wired into search_deep.rs in Wave 2A.
     #[inline]
     pub(crate) fn eval_value_bit_state(
         &self,
@@ -2195,7 +2195,6 @@ impl PlayNet {
     }
 
     /// Split-head policy evaluation directly from a `BitState` for only the bits in `legal_mask`.
-    #[allow(dead_code)] // Wired into search_deep.rs in Wave 2A.
     #[inline]
     pub(crate) fn eval_policy_bit_state(
         &self,

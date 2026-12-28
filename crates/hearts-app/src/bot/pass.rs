@@ -1,4 +1,5 @@
-use super::nn_eval::{PassEval, card_to_bit, pass_net, relative_scores};
+use super::endgame::{MatchEvalContext, match_leverage_bp_per_pt, match_win_prob, warm_up_met};
+use super::nn_eval::{PassEval, card_to_bit, pass_net};
 use super::{
     BotContext, BotDifficulty, BotStyle, ScoreSnapshot, card_sort_key, determine_style,
     snapshot_scores,
@@ -89,43 +90,107 @@ pub(crate) fn nn_pass_weight() -> f32 {
     }
 }
 
-/// Convert `PassNet` outputs into a match-aware utility in expected penalty points saved
+/// Convert `PassNet` v2 outputs into a match-aware utility in expected penalty points saved
 /// (higher is better).
 ///
-/// `PassEval.expected_pen_self` and `expected_pen_target` are trained on post-moon-scoring
-/// effective penalties with Huber loss (`delta = 3.9` pts), which clips rare ±26 moon spikes.
-/// Explicit `p_moon_self` (attenuated to avoid double-counting `expected_pen_self` and its 2x
-/// positive BCE training weight) and `p_moon_target` (gifting a moon costs +26 to us) restore
-/// crisp tail sensitivity (`moon_auc = 0.9141`).
+/// `PassNet` v2 trains `expected_pen_self` and `expected_pen_target` on post-moon-scoring
+/// effective penalties with Huber loss (`delta = 3.9` pts, which clips rare ±26 moon spikes),
+/// and trains `p_moon_self` / `p_moon_target` with unweighted BCE so both are calibrated
+/// probabilities:
+/// - `AggressiveMoon`: rewards `p_moon_self` positively (and penalizes `p_moon_target`) so
+///   PassNet reinforces `score_moon_pass` instead of fighting it with `-expected_pen_self`.
+/// - Round 1 / non-match (`max_score == 0`): clean round-expected utility plus calibrated
+///   moon tail terms.
+/// - Match rounds (`max_score > 0`): true 4-player `endgame::match_win_prob` evaluation over
+///   `(E[self], E[target], split(26 - E[self] - E[target]) across other 2 seats)` plus exact
+///   moon-flip `match_win_prob` weighted by calibrated `p_moon_self` & `p_moon_target`,
+///   converted to penalty-point equivalent units via local match leverage.
 #[inline]
 fn nn_pass_utility_pts(ev: PassEval, eval: &PassEvalContext) -> f32 {
-    let mut utility = -ev.expected_pen_self;
-
-    const MOON_SELF_PTS: f32 = 3.5;
-    const MOON_TARGET_PTS: f32 = 12.0;
-    utility += MOON_SELF_PTS * ev.p_moon_self;
-    utility -= MOON_TARGET_PTS * ev.p_moon_target;
-
-    // Match-round target penalty shaping (skip on Round 1 / tied scores where opponents are symmetric).
-    if eval.snapshot.max_score > eval.snapshot.min_score {
-        if eval.passing_to_kingmaker_target {
-            // Never push a near-100 kingmaker target over 100 when we trail a third seat.
-            utility -= 1.25 * ev.expected_pen_target;
-        } else if eval.passing_to_bust_target {
-            // Leading and target is near 100: reward hurting target to end the match.
-            utility += 0.45 * ev.expected_pen_target;
-        } else if eval.passing_to_leader {
-            // Target is the match leader (lowest score): reward hurting them, scaled by gap.
-            let gap = eval
-                .my_score
-                .saturating_sub(eval.snapshot.min_score)
-                .min(40) as f32;
-            let leader_w = 0.20 + (gap / 40.0) * 0.20;
-            utility += leader_w * ev.expected_pen_target;
-        }
+    let mut p_moon_self = ev.p_moon_self.clamp(0.0, 1.0);
+    let mut p_moon_target = ev.p_moon_target.clamp(0.0, 1.0);
+    let sum_moon = p_moon_self + p_moon_target;
+    if sum_moon > 1.0 {
+        let inv = 1.0 / sum_moon;
+        p_moon_self *= inv;
+        p_moon_target *= inv;
     }
 
-    utility
+    if eval.style == BotStyle::AggressiveMoon {
+        // Align with `score_moon_pass`: reward calibrated `p_moon_self` positively (and penalize
+        // gifting a moon to target) without fighting `score_moon_pass` via `-expected_pen_self`.
+        return 6.5 * p_moon_self - 16.0 * p_moon_target;
+    }
+
+    let is_match = eval.snapshot.max_score > 0 && eval.self_seat != eval.target_seat;
+    if !is_match {
+        const MOON_SELF_PTS: f32 = 6.5;
+        const MOON_TARGET_PTS: f32 = 18.0;
+        return -ev.expected_pen_self + MOON_SELF_PTS * p_moon_self
+            - MOON_TARGET_PTS * p_moon_target;
+    }
+
+    let p_no_moon = (1.0 - p_moon_self - p_moon_target).max(0.0);
+    let e_self_raw = ev.expected_pen_self.clamp(0.0, 26.0);
+    let e_tgt_raw = ev.expected_pen_target.clamp(0.0, 26.0);
+    let sum_st = e_self_raw + e_tgt_raw;
+    let (es, et, eo) = if sum_st <= 26.0 {
+        (e_self_raw, e_tgt_raw, (26.0 - sum_st) * 0.5)
+    } else {
+        let scale = 26.0 / sum_st;
+        (e_self_raw * scale, e_tgt_raw * scale, 0.0)
+    };
+
+    let mut exp_pen = [eo; 4];
+    exp_pen[eval.self_seat] = es;
+    exp_pen[eval.target_seat] = et;
+
+    // Smooth sub-point MET evaluation for the no-moon branch
+    let mut base_int = [0u32; 4];
+    let mut frac = [0.0f32; 4];
+    for s in 0..4usize {
+        let fl = exp_pen[s].floor();
+        base_int[s] = eval.base_scores[s].saturating_add(fl as u32);
+        frac[s] = exp_pen[s] - fl;
+    }
+    let self_u8 = eval.self_seat as u8;
+    let p0 = match_win_prob(base_int, self_u8);
+    let mut p_nomoon = p0;
+    for s in 0..4usize {
+        if frac[s] > 1e-4 {
+            let mut bumped = base_int;
+            bumped[s] = bumped[s].saturating_add(1);
+            let p1 = match_win_prob(bumped, self_u8);
+            p_nomoon += frac[s] * (p1 - p0);
+        }
+    }
+    let mut expected_win_prob = p_no_moon * p_nomoon.clamp(0.0, 1.0);
+
+    // Exact moon-flip MET utilities weighted by calibrated unweighted v2 moon probabilities
+    if p_moon_self > 1e-4 {
+        let mut self_moon_scores = eval.base_scores;
+        for (s, sc) in self_moon_scores.iter_mut().enumerate() {
+            if s != eval.self_seat {
+                *sc = sc.saturating_add(26);
+            }
+        }
+        expected_win_prob += p_moon_self * match_win_prob(self_moon_scores, self_u8);
+    }
+    if p_moon_target > 1e-4 {
+        let mut tgt_moon_scores = eval.base_scores;
+        for (s, sc) in tgt_moon_scores.iter_mut().enumerate() {
+            if s != eval.target_seat {
+                *sc = sc.saturating_add(26);
+            }
+        }
+        expected_win_prob += p_moon_target * match_win_prob(tgt_moon_scores, self_u8);
+    }
+
+    // Convert MET basis-point delta into penalty-point equivalent units via local match leverage,
+    // with a mild own-penalty tie-breaker when MET is flat near 0.0 / 1.0.
+    let bp_delta = (expected_win_prob - eval.base_win_prob) * 10_000.0;
+    let denom = eval.bp_per_pt.clamp(45.0, 350.0);
+    (bp_delta / denom) - 0.10 * e_self_raw
 }
 
 struct PassPlanEval {
@@ -203,18 +268,14 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
     };
     let n = cards.len();
 
-    let eval_ctx = PassEvalContext {
-        direction: ctx.passing_direction,
-        style,
-        passing_to_leader,
-        passing_to_bust_target,
-        passing_to_kingmaker_target,
-        my_score,
-        target_score,
-        snapshot,
-        orig_counts,
-        orig_spade_guards,
-    };
+    let self_seat = ctx.seat.index();
+    let target_seat = passing_target.index();
+    let base_scores = [
+        ctx.scores.score(PlayerPosition::North),
+        ctx.scores.score(PlayerPosition::East),
+        ctx.scores.score(PlayerPosition::South),
+        ctx.scores.score(PlayerPosition::West),
+    ];
 
     let use_pimc_pass = matches!(
         ctx.difficulty,
@@ -233,7 +294,36 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
         nn_weight * NORMAL_NN_BLEND_SCALE
     };
 
-    let (pnet, hand_mask, rel_scores, card_bits) = if use_nn_pass {
+    let (bp_per_pt, base_win_prob) = if use_nn_pass && snapshot.max_score > 0 {
+        let mctx = MatchEvalContext::from_ctx(ctx);
+        warm_up_met(&mctx);
+        (
+            match_leverage_bp_per_pt(&mctx, self_seat as u8) as f32,
+            match_win_prob(base_scores, self_seat as u8),
+        )
+    } else {
+        (100.0f32, 0.25f32)
+    };
+
+    let eval_ctx = PassEvalContext {
+        direction: ctx.passing_direction,
+        style,
+        passing_to_leader,
+        passing_to_bust_target,
+        passing_to_kingmaker_target,
+        my_score,
+        target_score,
+        snapshot,
+        orig_counts,
+        orig_spade_guards,
+        self_seat,
+        target_seat,
+        base_scores,
+        bp_per_pt,
+        base_win_prob,
+    };
+
+    let (pass_precomp, card_bits) = if use_nn_pass {
         let mut bits = [0u8; 13];
         let mut mask = 0u64;
         for (idx, &c) in cards.iter().enumerate() {
@@ -242,13 +332,11 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
             mask |= 1u64 << b;
         }
         (
-            Some(pass_net()),
-            mask,
-            relative_scores(ctx.scores, ctx.seat),
+            Some(pass_net().prepare_hand(mask, ctx.passing_direction, ctx.scores, ctx.seat)),
             bits,
         )
     } else {
-        (None, 0u64, [0u32; 4], [0u8; 13])
+        (None, [0u8; 13])
     };
 
     let moon_eval = if use_pimc_pass {
@@ -298,11 +386,10 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
                 let mut ordered = triple;
                 ordered.sort_by_key(|card| card_sort_key(*card));
 
-                if let Some(net) = pnet {
+                if let Some(ref precomp) = pass_precomp {
                     let pass_mask =
                         (1u64 << card_bits[i]) | (1u64 << card_bits[j]) | (1u64 << card_bits[k]);
-                    let rem_mask = hand_mask ^ pass_mask;
-                    let ev = net.eval(rem_mask, pass_mask, ctx.passing_direction, rel_scores);
+                    let ev = precomp.eval_pass(pass_mask);
                     let nn_u = nn_pass_utility_pts(ev, &eval_ctx);
                     let nn_blend =
                         (nn_u * NN_PTS_TO_PLANNER_SCALE * effective_nn_blend_weight).round() as i32;
@@ -569,6 +656,11 @@ struct PassEvalContext {
     snapshot: ScoreSnapshot,
     orig_counts: [usize; 4],
     orig_spade_guards: usize,
+    self_seat: usize,
+    target_seat: usize,
+    base_scores: [u32; 4],
+    bp_per_pt: f32,
+    base_win_prob: f32,
 }
 
 fn score_pass_triple(
@@ -2013,5 +2105,101 @@ mod tests {
         assert_eq!(parse_nn_pass_weight("-inf"), DEFAULT_NN_PASS_WEIGHT);
         assert_eq!(parse_nn_pass_weight("1e40"), DEFAULT_NN_PASS_WEIGHT);
         assert_eq!(parse_nn_pass_weight(""), DEFAULT_NN_PASS_WEIGHT);
+    }
+
+    #[test]
+    fn r10_nn_pass_utility_met_kingmaker_bust_and_aggressive_moon() {
+        let mk_ctx = |base_scores: [u32; 4], style: BotStyle| {
+            let sb = build_scores(base_scores);
+            let snap = snapshot_scores(sb);
+            let mctx = MatchEvalContext {
+                base_scores,
+                min_player: snap.min_player.index() as u8,
+                has_strict_leader: snap.has_strict_leader,
+                bust_relevant: snap.max_score.saturating_add(26) >= 100,
+                moon_threat_opponent: None,
+                self_moon_seat: None,
+                root_seat: 0,
+                qs_known_holder: None,
+            };
+            warm_up_met(&mctx);
+            let bp = if snap.max_score > 0 {
+                match_leverage_bp_per_pt(&mctx, 0) as f32
+            } else {
+                100.0
+            };
+            let base_p = if snap.max_score > 0 {
+                match_win_prob(base_scores, 0)
+            } else {
+                0.25
+            };
+            PassEvalContext {
+                direction: PassingDirection::Left,
+                style,
+                passing_to_leader: false,
+                passing_to_bust_target: false,
+                passing_to_kingmaker_target: false,
+                my_score: base_scores[0],
+                target_score: base_scores[1],
+                snapshot: snap,
+                orig_counts: [3, 3, 4, 3],
+                orig_spade_guards: 2,
+                self_seat: 0,
+                target_seat: 1,
+                base_scores,
+                bp_per_pt: bp,
+                base_win_prob: base_p,
+            }
+        };
+
+        // 1. Kingmaker match round: North=70, East(target)=92, South=50, West=75.
+        // Hurting East (e_target=13 -> busts East, hands match to South=50) must score WORSE
+        // than keeping East below 100 (e_target=3).
+        let km_ctx = mk_ctx([70, 92, 50, 75], BotStyle::Cautious);
+        let ev_bust_km = PassEval {
+            expected_pen_self: 5.0,
+            expected_pen_target: 13.0,
+            p_moon_self: 0.0,
+            p_moon_target: 0.0,
+        };
+        let ev_spare_km = PassEval {
+            expected_pen_self: 5.0,
+            expected_pen_target: 3.0,
+            p_moon_self: 0.0,
+            p_moon_target: 0.0,
+        };
+        assert!(
+            nn_pass_utility_pts(ev_spare_km, &km_ctx) > nn_pass_utility_pts(ev_bust_km, &km_ctx),
+            "4-player MET must penalize busting a kingmaker target when a 3rd seat leads"
+        );
+
+        // 2. Bust-target match round: North(sole leader)=55, East(target)=92, South=70, West=75.
+        // Busting East (e_target=13 -> North clinches win!) must score BETTER than sparing East.
+        let bt_ctx = mk_ctx([55, 92, 70, 75], BotStyle::HuntLeader);
+        assert!(
+            nn_pass_utility_pts(ev_bust_km, &bt_ctx) > nn_pass_utility_pts(ev_spare_km, &bt_ctx),
+            "4-player MET must reward busting target when we are sole match leader"
+        );
+
+        // 3. AggressiveMoon mode conflict fix: higher p_moon_self must score strictly HIGHER even
+        // when expected_pen_self is much worse (never penalized by `-expected_pen_self`).
+        let moon_ctx = mk_ctx([0, 0, 0, 0], BotStyle::AggressiveMoon);
+        let ev_high_moon = PassEval {
+            expected_pen_self: 15.0,
+            expected_pen_target: 4.0,
+            p_moon_self: 0.45,
+            p_moon_target: 0.0,
+        };
+        let ev_low_moon = PassEval {
+            expected_pen_self: 4.0,
+            expected_pen_target: 8.0,
+            p_moon_self: 0.05,
+            p_moon_target: 0.0,
+        };
+        assert!(
+            nn_pass_utility_pts(ev_high_moon, &moon_ctx)
+                > nn_pass_utility_pts(ev_low_moon, &moon_ctx),
+            "AggressiveMoon must reward p_moon_self positively without -expected_pen_self penalty"
+        );
     }
 }

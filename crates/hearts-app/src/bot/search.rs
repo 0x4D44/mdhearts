@@ -34,7 +34,7 @@ impl Default for SearchConfig {
         Self {
             branch_limit: 6,
             max_depth: 1,
-            time_cap_ms: 50,
+            time_cap_ms: 40,
             next_branch_limit: 3,
             early_cutoff_margin: 300,
             min_scan_before_cutoff: 1,
@@ -89,7 +89,7 @@ impl PlayPlannerHard {
         let cap = std::env::var("MDH_HARD_TIME_CAP_MS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(50);
+            .unwrap_or(40);
         let nbl = std::env::var("MDH_HARD_NEXT_BRANCH_LIMIT")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -1044,7 +1044,16 @@ impl PlayPlannerHard {
 
             use rand::SeedableRng;
             // Use deterministic seed based on position for reproducibility if needed
-            let seed = if std::env::var("MDH_HARD_DETERMINISTIC").ok().is_some() {
+            let seed = if std::env::var("MDH_HARD_DETERMINISTIC")
+                .map(|v| {
+                    let s = v.trim();
+                    !s.is_empty()
+                        && s != "0"
+                        && !s.eq_ignore_ascii_case("false")
+                        && !s.eq_ignore_ascii_case("off")
+                })
+                .unwrap_or(false)
+            {
                 // Deterministic seed from position
                 let trick_idx = ctx.round.trick_history().len() as u64;
                 let seat_idx = ctx.seat as u8 as u64;
