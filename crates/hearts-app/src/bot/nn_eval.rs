@@ -139,6 +139,15 @@ const fn card_penalty(bit: u8) -> u8 {
 
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            0.5
+        } else if x.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
     if x >= 0.0 {
         let e = (-x).exp();
         1.0 / (1.0 + e)
@@ -146,6 +155,27 @@ pub fn sigmoid(x: f32) -> f32 {
         let e = x.exp();
         e / (1.0 + e)
     }
+}
+
+#[inline]
+fn clamp_pen(x: f32) -> f32 {
+    if x.is_nan() { 0.0 } else { x.clamp(0.0, 26.0) }
+}
+
+/// Upper bound on valid per-channel int8 quantization scale (`scale ∈ 0.0..=1e6`).
+/// Prevents crafted huge finite scales (e.g. `1e35`) from overflowing dot products into `Inf - Inf = NaN`.
+const MAX_QUANT_SCALE: f32 = 1e6;
+/// Upper bound on valid per-channel bias magnitude (`|bias| <= 1e6`).
+const MAX_QUANT_BIAS: f32 = 1e6;
+
+#[inline]
+fn is_valid_scale(s: f32) -> bool {
+    s.is_finite() && (0.0..=MAX_QUANT_SCALE).contains(&s)
+}
+
+#[inline]
+fn is_valid_bias(b: f32) -> bool {
+    b.is_finite() && b.abs() <= MAX_QUANT_BIAS
 }
 
 #[inline]
@@ -224,23 +254,37 @@ pub struct QuantizedLayer {
 
 impl QuantizedLayer {
     /// Symmetric per-output-channel int8 quantization (`scale[o] = max_abs(row) / 127.0`).
+    ///
+    /// Panics if any weight or bias is non-finite (`NaN`/`±Inf`) or if slice lengths do not match
+    /// `(in_dim, out_dim)`.
     pub fn quantize_from_f32(
         in_dim: usize,
         out_dim: usize,
         weights_f32: &[f32],
         biases: &[f32],
     ) -> Self {
-        assert_eq!(weights_f32.len(), out_dim * in_dim);
+        let expected_w = out_dim
+            .checked_mul(in_dim)
+            .expect("QuantizedLayer::quantize_from_f32: dimension overflow");
+        assert_eq!(weights_f32.len(), expected_w);
         assert_eq!(biases.len(), out_dim);
+        assert!(
+            weights_f32.iter().all(|w| w.is_finite()),
+            "QuantizedLayer::quantize_from_f32: non-finite weight"
+        );
+        assert!(
+            biases.iter().all(|b| b.is_finite()),
+            "QuantizedLayer::quantize_from_f32: non-finite bias"
+        );
 
         let mut scales = Vec::with_capacity(out_dim);
-        let mut weights = Vec::with_capacity(out_dim * in_dim);
+        let mut weights = Vec::with_capacity(expected_w);
 
         for o in 0..out_dim {
             let row = &weights_f32[o * in_dim..(o + 1) * in_dim];
             let max_abs = row.iter().fold(0.0f32, |acc, &w| acc.max(w.abs()));
             let scale = if max_abs > 1e-12 {
-                max_abs / 127.0
+                (max_abs / 127.0).min(MAX_QUANT_SCALE)
             } else {
                 0.0
             };
@@ -252,11 +296,151 @@ impl QuantizedLayer {
             }
         }
 
+        let clamped_biases = biases
+            .iter()
+            .map(|&b| b.clamp(-MAX_QUANT_BIAS, MAX_QUANT_BIAS))
+            .collect();
+
         Self {
             in_dim,
             out_dim,
             scales,
-            biases: biases.to_vec(),
+            biases: clamped_biases,
+            weights,
+        }
+    }
+
+    /// MSE-optimal per-output-channel symmetric int8 quantization.
+    ///
+    /// Searches a per-row clip ratio `alpha` (coarse-to-fine grid minimizing
+    /// `||w - deq(q(w))||_2^2`, always evaluating `alpha = 1.0`) to avoid absmax outlier
+    /// collapse on heavy-tailed rows while guaranteeing row MSE `<=` absmax quantization.
+    ///
+    /// Panics if any weight or bias is non-finite (`NaN`/`±Inf`) or if slice lengths do not match
+    /// `(in_dim, out_dim)`.
+    pub fn quantize_from_f32_mse(
+        in_dim: usize,
+        out_dim: usize,
+        weights_f32: &[f32],
+        biases: &[f32],
+    ) -> Self {
+        let expected_w = out_dim
+            .checked_mul(in_dim)
+            .expect("QuantizedLayer::quantize_from_f32_mse: dimension overflow");
+        assert_eq!(weights_f32.len(), expected_w);
+        assert_eq!(biases.len(), out_dim);
+        assert!(
+            weights_f32.iter().all(|w| w.is_finite()),
+            "QuantizedLayer::quantize_from_f32_mse: non-finite weight"
+        );
+        assert!(
+            biases.iter().all(|b| b.is_finite()),
+            "QuantizedLayer::quantize_from_f32_mse: non-finite bias"
+        );
+
+        #[inline]
+        fn row_sse(row: &[f32], scale: f32) -> f64 {
+            let inv_scale = 1.0 / scale;
+            let scale_f64 = scale as f64;
+            let mut sse = 0.0f64;
+            for &w in row {
+                let q = (w * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                let err = (w as f64) - (q as f64) * scale_f64;
+                sse += err * err;
+            }
+            sse
+        }
+
+        const COARSE_ALPHAS: [f32; 31] = [
+            0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50, 0.525, 0.55,
+            0.575, 0.60, 0.625, 0.65, 0.675, 0.70, 0.725, 0.75, 0.775, 0.80, 0.825, 0.85, 0.875,
+            0.90, 0.925, 0.95, 0.975,
+        ];
+
+        let mut scales = Vec::with_capacity(out_dim);
+        let mut weights = Vec::with_capacity(expected_w);
+
+        for o in 0..out_dim {
+            let row = &weights_f32[o * in_dim..(o + 1) * in_dim];
+            let max_abs = row.iter().fold(0.0f32, |acc, &w| acc.max(w.abs()));
+            if max_abs <= 1e-12 {
+                scales.push(0.0);
+                weights.extend(std::iter::repeat_n(0i8, in_dim));
+                continue;
+            }
+
+            let base_scale = (max_abs / 127.0).min(MAX_QUANT_SCALE);
+            let mut best_alpha = 1.0f32;
+            let mut best_scale = base_scale;
+            let mut best_sse = row_sse(row, best_scale);
+
+            // Stage 1: coarse grid covering extreme outliers (0.10..0.35) and [0.35, 1.0).
+            for &alpha in &COARSE_ALPHAS {
+                let scale = (max_abs * alpha / 127.0).min(MAX_QUANT_SCALE);
+                if scale <= 1e-12 {
+                    continue;
+                }
+                let sse = row_sse(row, scale);
+                if sse < best_sse {
+                    best_sse = sse;
+                    best_alpha = alpha;
+                    best_scale = scale;
+                }
+            }
+
+            // Stage 2: fine grid around winning coarse alpha (±0.03, 25 steps).
+            let fine_lo = (best_alpha - 0.03).max(0.05);
+            let fine_hi = (best_alpha + 0.03).min(1.0);
+            for step in 0..=24 {
+                let t = step as f32 / 24.0;
+                let alpha = fine_lo + (fine_hi - fine_lo) * t;
+                let scale = (max_abs * alpha / 127.0).min(MAX_QUANT_SCALE);
+                if scale <= 1e-12 {
+                    continue;
+                }
+                let sse = row_sse(row, scale);
+                if sse < best_sse {
+                    best_sse = sse;
+                    best_alpha = alpha;
+                    best_scale = scale;
+                }
+            }
+
+            // Stage 3: ultra-fine polish around winning fine alpha (±0.004, 33 steps -> 0.00025).
+            let polish_lo = (best_alpha - 0.004).max(0.05);
+            let polish_hi = (best_alpha + 0.004).min(1.0);
+            for step in 0..=32 {
+                let t = step as f32 / 32.0;
+                let alpha = polish_lo + (polish_hi - polish_lo) * t;
+                let scale = (max_abs * alpha / 127.0).min(MAX_QUANT_SCALE);
+                if scale <= 1e-12 {
+                    continue;
+                }
+                let sse = row_sse(row, scale);
+                if sse < best_sse {
+                    best_sse = sse;
+                    best_scale = scale;
+                }
+            }
+
+            let inv_scale = 1.0 / best_scale;
+            scales.push(best_scale);
+            for &w in row {
+                let q = (w * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                weights.push(q);
+            }
+        }
+
+        let clamped_biases = biases
+            .iter()
+            .map(|&b| b.clamp(-MAX_QUANT_BIAS, MAX_QUANT_BIAS))
+            .collect();
+
+        Self {
+            in_dim,
+            out_dim,
+            scales,
+            biases: clamped_biases,
             weights,
         }
     }
@@ -284,6 +468,16 @@ impl QuantizedLayer {
     }
 }
 
+/// Convenience wrapper around [`QuantizedLayer::quantize_from_f32_mse`] for offline trainers.
+pub fn quantize_from_f32_mse(
+    weights: &[f32],
+    biases: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+) -> QuantizedLayer {
+    QuantizedLayer::quantize_from_f32_mse(in_dim, out_dim, weights, biases)
+}
+
 #[derive(Debug, Clone)]
 pub struct QuantizedMlp {
     pub kind: u8,
@@ -302,9 +496,49 @@ impl QuantizedMlp {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        assert!(
+            self.layers.len() <= u8::MAX as usize,
+            "QuantizedMlp::to_bytes: layer count {} exceeds u8::MAX",
+            self.layers.len()
+        );
         let mut total = 8usize;
-        for l in &self.layers {
-            total += 4 + l.out_dim * 8 + l.out_dim * l.in_dim;
+        for (idx, l) in self.layers.iter().enumerate() {
+            assert!(
+                l.in_dim <= u16::MAX as usize && l.out_dim <= u16::MAX as usize,
+                "QuantizedMlp::to_bytes: layer {idx} dims ({}, {}) exceed u16::MAX",
+                l.in_dim,
+                l.out_dim
+            );
+            let weight_count = l
+                .out_dim
+                .checked_mul(l.in_dim)
+                .expect("QuantizedMlp::to_bytes: weight count overflow");
+            assert_eq!(
+                l.scales.len(),
+                l.out_dim,
+                "QuantizedMlp::to_bytes: layer {idx} scales length mismatch"
+            );
+            assert_eq!(
+                l.biases.len(),
+                l.out_dim,
+                "QuantizedMlp::to_bytes: layer {idx} biases length mismatch"
+            );
+            assert_eq!(
+                l.weights.len(),
+                weight_count,
+                "QuantizedMlp::to_bytes: layer {idx} weights length mismatch"
+            );
+            let sb_bytes = l
+                .out_dim
+                .checked_mul(8)
+                .expect("QuantizedMlp::to_bytes: scales+biases byte size overflow");
+            let layer_bytes = 4usize
+                .checked_add(sb_bytes)
+                .and_then(|n| n.checked_add(weight_count))
+                .expect("QuantizedMlp::to_bytes: layer byte size overflow");
+            total = total
+                .checked_add(layer_bytes)
+                .expect("QuantizedMlp::to_bytes: total byte size overflow");
         }
         let mut buf = Vec::with_capacity(total);
         buf.extend_from_slice(&WEIGHT_MAGIC);
@@ -395,9 +629,9 @@ impl QuantizedMlp {
                     bytes[pos + 2],
                     bytes[pos + 3],
                 ]);
-                // Reject extreme finite scales whose int8 dequantization overflows to ±Inf
-                // (e.g. 1e38 * 127 -> Inf -> 0.0 * Inf = NaN in the forward pass).
-                if !val.is_finite() || !(val * 128.0).is_finite() {
+                // Reject negative, non-finite, or extreme scales (> 1e6) so dequantized
+                // dot products can never overflow into `Inf + (-Inf) = NaN`.
+                if !is_valid_scale(val) {
                     return Err(NnFormatError::NonFiniteFloat);
                 }
                 scales.push(val);
@@ -412,7 +646,7 @@ impl QuantizedMlp {
                     bytes[pos + 2],
                     bytes[pos + 3],
                 ]);
-                if !val.is_finite() {
+                if !is_valid_bias(val) {
                     return Err(NnFormatError::NonFiniteFloat);
                 }
                 biases.push(val);
@@ -483,11 +717,8 @@ fn validate_quantized_mlp(
         {
             return Err(NnFormatError::TrailingData);
         }
-        if layer
-            .scales
-            .iter()
-            .any(|&s| !s.is_finite() || !(s * 128.0).is_finite())
-            || layer.biases.iter().any(|&b| !b.is_finite())
+        if layer.scales.iter().any(|&s| !is_valid_scale(s))
+            || layer.biases.iter().any(|&b| !is_valid_bias(b))
         {
             return Err(NnFormatError::NonFiniteFloat);
         }
@@ -496,8 +727,102 @@ fn validate_quantized_mlp(
 }
 
 // ============================================================================
-// Fast Compiled Zero-Allocation Dense Forward Engine
+// Fast Compiled Zero-Allocation Sparse-L0 + SIMD Dense Forward Engine
 // ============================================================================
+
+#[inline]
+fn add_row<const OUT: usize>(dst: &mut [f32; OUT], row: &[f32; OUT]) {
+    for j in 0..OUT {
+        dst[j] += row[j];
+    }
+}
+
+#[inline]
+fn sub_row<const OUT: usize>(dst: &mut [f32; OUT], row: &[f32; OUT]) {
+    for j in 0..OUT {
+        dst[j] -= row[j];
+    }
+}
+
+#[inline]
+fn add_scaled_row<const OUT: usize>(dst: &mut [f32; OUT], row: &[f32; OUT], scale: f32) {
+    for j in 0..OUT {
+        dst[j] += scale * row[j];
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledSparseLayer0 {
+    in_dim: usize,
+    out_dim: usize,
+    /// Transposed pre-dequantized `f32` weights stored in `[in_dim][out_dim]` layout
+    /// (`w0_t[i * out_dim + o] = (q[o * in_dim + i] as f32) * scales[o]`).
+    /// Skipping `x == 0.0` eliminates ~70–85% of Layer-0 MACs and keeps active rows in L1D.
+    w0_t: Vec<f32>,
+    biases: Vec<f32>,
+}
+
+impl CompiledSparseLayer0 {
+    fn from_quantized(layer: &QuantizedLayer) -> Self {
+        let in_dim = layer.in_dim;
+        let out_dim = layer.out_dim;
+        let mut w0_t = vec![0.0f32; in_dim * out_dim];
+        for o in 0..out_dim {
+            let s = layer.scales[o];
+            let row = &layer.weights[o * in_dim..(o + 1) * in_dim];
+            for (i, &q) in row.iter().enumerate() {
+                w0_t[i * out_dim + o] = (q as f32) * s;
+            }
+        }
+        Self {
+            in_dim,
+            out_dim,
+            w0_t,
+            biases: layer.biases.clone(),
+        }
+    }
+
+    #[inline]
+    fn row<const OUT: usize>(&self, feat_idx: usize) -> &[f32; OUT] {
+        debug_assert_eq!(self.out_dim, OUT);
+        let (rows, rem) = self.w0_t.as_chunks::<OUT>();
+        debug_assert!(rem.is_empty());
+        &rows[feat_idx]
+    }
+
+    /// Accumulate `biases + sum_{i: input[i] != 0} input[i] * W0_T[i]` without ReLU.
+    #[inline]
+    fn accumulate_sparse<const OUT: usize>(&self, input: &[f32], out: &mut [f32; OUT]) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(self.out_dim, OUT);
+
+        out.copy_from_slice(&self.biases[..OUT]);
+        let (rows, rem) = self.w0_t.as_chunks::<OUT>();
+        debug_assert!(rem.is_empty());
+
+        for (&x, row) in input.iter().zip(rows.iter()) {
+            if x == 0.0 {
+                continue;
+            }
+            if x == 1.0 {
+                add_row::<OUT>(out, row);
+            } else {
+                add_scaled_row::<OUT>(out, row, x);
+            }
+        }
+    }
+
+    /// Sparse-input Layer-0 affine transform followed by ReLU.
+    #[inline]
+    fn forward_l0_sparse<const OUT: usize>(&self, input: &[f32], out: &mut [f32; OUT]) {
+        self.accumulate_sparse::<OUT>(input, out);
+        for v in out.iter_mut() {
+            if *v < 0.0 {
+                *v = 0.0;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CompiledLayer {
@@ -519,71 +844,110 @@ impl CompiledLayer {
         }
     }
 
+    /// 8-way unrolled dot product with compile-time `IN` (eliminates bounds checks and
+    /// remainder loops for all v2 hidden dims `160, 128, 96, 64`).
     #[inline]
-    fn forward(&self, input: &[f32], output: &mut [f32], relu: bool) {
-        debug_assert_eq!(input.len(), self.in_dim);
-        debug_assert_eq!(output.len(), self.out_dim);
+    fn dot_row<const IN: usize>(input: &[f32; IN], row: &[f32; IN], bias: f32) -> f32 {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut s4 = 0.0f32;
+        let mut s5 = 0.0f32;
+        let mut s6 = 0.0f32;
+        let mut s7 = 0.0f32;
 
-        let in_dim = self.in_dim;
-        for (o, out_slot) in output.iter_mut().enumerate() {
-            let row = &self.weights_f32[o * in_dim..(o + 1) * in_dim];
-            // 8-way unrolled accumulation breaks FMA latency chains and auto-vectorizes
-            // cleanly on ARM64 NEON, x86 AVX2, and WASM SIMD128.
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            let mut s3 = 0.0f32;
-            let mut s4 = 0.0f32;
-            let mut s5 = 0.0f32;
-            let mut s6 = 0.0f32;
-            let mut s7 = 0.0f32;
+        let (in_chunks, in_rem) = input.as_chunks::<8>();
+        let (w_chunks, w_rem) = row.as_chunks::<8>();
 
-            let (in_chunks, in_rem) = input.as_chunks::<8>();
-            let (w_chunks, w_rem) = row.as_chunks::<8>();
+        for (x, w) in in_chunks.iter().zip(w_chunks.iter()) {
+            s0 += x[0] * w[0];
+            s1 += x[1] * w[1];
+            s2 += x[2] * w[2];
+            s3 += x[3] * w[3];
+            s4 += x[4] * w[4];
+            s5 += x[5] * w[5];
+            s6 += x[6] * w[6];
+            s7 += x[7] * w[7];
+        }
 
-            for (x, w) in in_chunks.iter().zip(w_chunks.iter()) {
-                s0 += x[0] * w[0];
-                s1 += x[1] * w[1];
-                s2 += x[2] * w[2];
-                s3 += x[3] * w[3];
-                s4 += x[4] * w[4];
-                s5 += x[5] * w[5];
-                s6 += x[6] * w[6];
-                s7 += x[7] * w[7];
-            }
+        let mut acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + bias;
+        for (&x, &w) in in_rem.iter().zip(w_rem.iter()) {
+            acc += x * w;
+        }
+        acc
+    }
 
-            let mut acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + self.biases[o];
-            for (&x, &w) in in_rem.iter().zip(w_rem.iter()) {
-                acc += x * w;
-            }
+    #[inline]
+    fn forward_const<const IN: usize, const OUT: usize>(
+        &self,
+        input: &[f32; IN],
+        output: &mut [f32; OUT],
+        relu: bool,
+    ) {
+        debug_assert_eq!(self.in_dim, IN);
+        debug_assert_eq!(self.out_dim, OUT);
+
+        let (rows, rem) = self.weights_f32.as_chunks::<IN>();
+        debug_assert!(rem.is_empty());
+        debug_assert_eq!(rows.len(), OUT);
+
+        for ((out_slot, row), &bias) in output.iter_mut().zip(rows.iter()).zip(self.biases.iter()) {
+            let acc = Self::dot_row::<IN>(input, row, bias);
             *out_slot = if relu && acc < 0.0 { 0.0 } else { acc };
         }
+    }
+
+    /// Evaluate a contiguous slice of `N` output rows starting at `row_start` (no ReLU).
+    #[inline]
+    fn forward_range<const IN: usize, const N: usize>(
+        &self,
+        input: &[f32; IN],
+        row_start: usize,
+        output: &mut [f32; N],
+    ) {
+        debug_assert_eq!(self.in_dim, IN);
+        debug_assert!(row_start + N <= self.out_dim);
+
+        let (rows, rem) = self.weights_f32.as_chunks::<IN>();
+        debug_assert!(rem.is_empty());
+
+        for ((out_slot, row), &bias) in output
+            .iter_mut()
+            .zip(rows[row_start..row_start + N].iter())
+            .zip(self.biases[row_start..row_start + N].iter())
+        {
+            *out_slot = Self::dot_row::<IN>(input, row, bias);
+        }
+    }
+
+    /// Evaluate a single output row `row_idx` (no ReLU).
+    #[inline]
+    fn dot_output_row<const IN: usize>(&self, input: &[f32; IN], row_idx: usize) -> f32 {
+        debug_assert_eq!(self.in_dim, IN);
+        debug_assert!(row_idx < self.out_dim);
+
+        let (rows, rem) = self.weights_f32.as_chunks::<IN>();
+        debug_assert!(rem.is_empty());
+        Self::dot_row::<IN>(input, &rows[row_idx], self.biases[row_idx])
     }
 }
 
 #[derive(Debug, Clone)]
 struct CompiledMlp {
-    layers: Vec<CompiledLayer>,
+    l0: CompiledSparseLayer0,
+    l1: CompiledLayer,
+    l2: CompiledLayer,
 }
 
 impl CompiledMlp {
     fn from_quantized(q: &QuantizedMlp) -> Self {
+        debug_assert_eq!(q.layers.len(), 3);
         Self {
-            layers: q.layers.iter().map(CompiledLayer::from_quantized).collect(),
+            l0: CompiledSparseLayer0::from_quantized(&q.layers[0]),
+            l1: CompiledLayer::from_quantized(&q.layers[1]),
+            l2: CompiledLayer::from_quantized(&q.layers[2]),
         }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    fn forward_2<const IN: usize, const H1: usize, const OUT: usize>(
-        &self,
-        input: &[f32; IN],
-    ) -> [f32; OUT] {
-        let mut h1 = [0.0f32; H1];
-        let mut out = [0.0f32; OUT];
-        self.layers[0].forward(input, &mut h1, true);
-        self.layers[1].forward(&h1, &mut out, false);
-        out
     }
 
     #[inline]
@@ -594,15 +958,27 @@ impl CompiledMlp {
         let mut h1 = [0.0f32; H1];
         let mut h2 = [0.0f32; H2];
         let mut out = [0.0f32; OUT];
-        self.layers[0].forward(input, &mut h1, true);
-        self.layers[1].forward(&h1, &mut h2, true);
-        self.layers[2].forward(&h2, &mut out, false);
+        self.l0.forward_l0_sparse::<H1>(input, &mut h1);
+        self.l1.forward_const::<H1, H2>(&h1, &mut h2, true);
+        self.l2.forward_const::<H2, OUT>(&h2, &mut out, false);
+        out
+    }
+
+    #[inline]
+    fn forward_from_h1<const H1: usize, const H2: usize, const OUT: usize>(
+        &self,
+        h1: &[f32; H1],
+    ) -> [f32; OUT] {
+        let mut h2 = [0.0f32; H2];
+        let mut out = [0.0f32; OUT];
+        self.l1.forward_const::<H1, H2>(h1, &mut h2, true);
+        self.l2.forward_const::<H2, OUT>(&h2, &mut out, false);
         out
     }
 }
 
 // ============================================================================
-// 1. PassNet (128 -> 64 -> 32 -> 4)
+// 1. PassNet v2 (160 -> 128 -> 64 -> 4)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -617,7 +993,7 @@ pub struct PassEval {
     pub p_moon_target: f32,
 }
 
-/// Strictly non-peeking feature extractor for `PassNet` (`PASS_IN = 128`).
+/// Strictly non-peeking feature extractor for `PassNet` v2 (`PASS_IN = 160`).
 pub fn extract_pass_features(
     remaining_10_mask: u64,
     passed_3_mask: u64,
@@ -800,14 +1176,18 @@ impl PassNet {
     }
 
     #[inline]
-    pub fn eval_features(&self, features: &[f32; PASS_IN]) -> PassEval {
-        let raw = self.eval_raw(features);
+    fn decode_raw(raw: [f32; PASS_OUT]) -> PassEval {
         PassEval {
-            expected_pen_self: (raw[0] * 26.0).clamp(0.0, 26.0),
-            expected_pen_target: (raw[1] * 26.0).clamp(0.0, 26.0),
+            expected_pen_self: clamp_pen(raw[0] * 26.0),
+            expected_pen_target: clamp_pen(raw[1] * 26.0),
             p_moon_self: sigmoid(raw[2]),
             p_moon_target: sigmoid(raw[3]),
         }
+    }
+
+    #[inline]
+    pub fn eval_features(&self, features: &[f32; PASS_IN]) -> PassEval {
+        Self::decode_raw(self.eval_raw(features))
     }
 
     #[inline]
@@ -820,6 +1200,228 @@ impl PassNet {
     ) -> PassEval {
         let feats = extract_pass_features(remaining_10_mask, passed_3_mask, dir, rel_scores);
         self.eval_features(&feats)
+    }
+
+    /// Precompute the hand-constant Layer-0 accumulator and per-card move deltas ONCE for a
+    /// 13-card hand, accelerating the 286-candidate pass sweep with exact numerical parity.
+    pub fn prepare_hand_rel(
+        &self,
+        hand_mask: u64,
+        dir: PassingDirection,
+        rel_scores: [u32; 4],
+    ) -> PassNetHandPrecomp<'_> {
+        let hand_clean = hand_mask & FULL_DECK_MASK;
+        let base_feats = extract_pass_features(hand_clean, 0, dir, rel_scores);
+        let mut base_h1 = [0.0f32; PASS_H1];
+        self.mlp
+            .l0
+            .accumulate_sparse::<PASS_H1>(&base_feats, &mut base_h1);
+
+        let mut card_deltas = [[0.0f32; PASS_H1]; 13];
+        let mut bit_to_slot = [u8::MAX; 52];
+        let mut slot = 0usize;
+        let mut m = hand_clean;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if slot < 13 {
+                let kept_row = self.mlp.l0.row::<PASS_H1>(bit);
+                let pass_row = self.mlp.l0.row::<PASS_H1>(52 + bit);
+                for j in 0..PASS_H1 {
+                    card_deltas[slot][j] = pass_row[j] - kept_row[j];
+                }
+                bit_to_slot[bit] = slot as u8;
+                slot += 1;
+            }
+        }
+
+        let mut orig_suit_cnt = [0u8; 4];
+        for (s, &smask) in SUIT_MASKS.iter().enumerate() {
+            orig_suit_cnt[s] = (hand_clean & smask).count_ones() as u8;
+        }
+        let orig_ah_kh = (hand_clean & (AH_MASK | KH_MASK)) == (AH_MASK | KH_MASK);
+
+        PassNetHandPrecomp {
+            net: self,
+            hand_mask: hand_clean,
+            dir,
+            rel_scores,
+            orig_suit_cnt,
+            orig_ah_kh,
+            bit_to_slot,
+            base_h1,
+            card_deltas,
+        }
+    }
+
+    /// Precompute the hand-constant Layer-0 state for `(hand_mask, dir, scores, seat)`.
+    #[inline]
+    pub fn prepare_hand(
+        &self,
+        hand_mask: u64,
+        dir: PassingDirection,
+        scores: ScoreBoard,
+        seat: PlayerPosition,
+    ) -> PassNetHandPrecomp<'_> {
+        self.prepare_hand_rel(hand_mask, dir, relative_scores(scores, seat))
+    }
+}
+
+/// Hand-level precomputed Layer-0 state for evaluating all `C(13, 3) = 286` candidate passes
+/// of a single hand without recomputing constant hand/direction/scoreboard features.
+#[derive(Debug, Clone)]
+pub struct PassNetHandPrecomp<'a> {
+    net: &'a PassNet,
+    hand_mask: u64,
+    dir: PassingDirection,
+    rel_scores: [u32; 4],
+    orig_suit_cnt: [u8; 4],
+    orig_ah_kh: bool,
+    bit_to_slot: [u8; 52],
+    base_h1: [f32; PASS_H1],
+    card_deltas: [[f32; PASS_H1]; 13],
+}
+
+impl PassNetHandPrecomp<'_> {
+    /// Score a candidate `pass_mask` (subset of the prepared hand) matching
+    /// [`PassNet::eval`] within floating-point rounding (`< 1e-5`).
+    #[inline]
+    pub fn eval_pass(&self, pass_mask: u64) -> PassEval {
+        let pass_clean = pass_mask & FULL_DECK_MASK;
+        if (pass_clean & !self.hand_mask) != 0 {
+            return self.net.eval(
+                self.hand_mask ^ pass_clean,
+                pass_clean,
+                self.dir,
+                self.rel_scores,
+            );
+        }
+
+        let l0 = &self.net.mlp.l0;
+        let mut h1 = self.base_h1;
+
+        // [0..52] & [52..104]: apply precomputed (W0_T[52+bit] - W0_T[bit]) for each passed card.
+        let mut p = pass_clean;
+        while p != 0 {
+            let bit = p.trailing_zeros() as usize;
+            p &= p - 1;
+            let slot = self.bit_to_slot[bit] as usize;
+            if slot < 13 {
+                add_row::<PASS_H1>(&mut h1, &self.card_deltas[slot]);
+            } else {
+                sub_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(bit));
+                add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(52 + bit));
+            }
+        }
+
+        // Per-suit deltas for suits touched by `pass_clean`.
+        for (s, &smask) in SUIT_MASKS.iter().enumerate() {
+            let pass_suit = pass_clean & smask;
+            if pass_suit == 0 {
+                continue;
+            }
+            let pass_cnt = pass_suit.count_ones() as u8;
+            let orig_cnt = self.orig_suit_cnt[s];
+            let kept_cnt = orig_cnt - pass_cnt;
+
+            // [112..116]: kept suit length / 13.0
+            add_scaled_row::<PASS_H1>(
+                &mut h1,
+                l0.row::<PASS_H1>(112 + s),
+                -(pass_cnt as f32 / 13.0),
+            );
+            // [116..120] (kept void) & [132..136] (void created: orig_cnt > 0 && kept_cnt == 0)
+            if kept_cnt == 0 {
+                add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(116 + s));
+                add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(132 + s));
+            }
+            // [136..140]: kept singleton flag
+            if orig_cnt == 1 {
+                sub_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(136 + s));
+            } else if kept_cnt == 1 {
+                add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(136 + s));
+            }
+            // [140..144]: kept doubleton flag
+            if orig_cnt == 2 {
+                sub_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(140 + s));
+            } else if kept_cnt == 2 {
+                add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(140 + s));
+            }
+            // [144..148] (kept Q/K/A) & [148..152] (passed Q/K/A)
+            let pass_qka = ((pass_clean >> (s * 13)) & HIGH_QKA_SUIT_BITS).count_ones();
+            if pass_qka > 0 {
+                let d = pass_qka as f32 / 3.0;
+                add_scaled_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(144 + s), -d);
+                add_scaled_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(148 + s), d);
+            }
+        }
+
+        // [120..124]: spade / Q♠ structure
+        let pass_qs = (pass_clean & QS_MASK) != 0;
+        if pass_qs {
+            sub_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(120));
+            add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(121));
+        }
+        let pass_low_spades = (pass_clean & LOW_SPADES_MASK).count_ones();
+        if pass_low_spades > 0 {
+            add_scaled_row::<PASS_H1>(
+                &mut h1,
+                l0.row::<PASS_H1>(122),
+                -(pass_low_spades as f32 / 5.0),
+            );
+        }
+        let pass_as_ks = (pass_clean & (AS_MASK | KS_MASK)).count_ones();
+        if pass_as_ks > 0 {
+            add_scaled_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(123), -(pass_as_ks as f32 / 2.0));
+        }
+
+        // [124..128]: heart / high-honor structure
+        let pass_high_hearts = (pass_clean & HIGH_HEARTS_MASK).count_ones();
+        if pass_high_hearts > 0 {
+            add_scaled_row::<PASS_H1>(
+                &mut h1,
+                l0.row::<PASS_H1>(124),
+                -(pass_high_hearts as f32 / 5.0),
+            );
+            add_scaled_row::<PASS_H1>(
+                &mut h1,
+                l0.row::<PASS_H1>(125),
+                pass_high_hearts as f32 / 3.0,
+            );
+        }
+        let pass_aces = (pass_clean & ACES_MASK).count_ones();
+        if pass_aces > 0 {
+            add_scaled_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(126), -(pass_aces as f32 / 4.0));
+            add_scaled_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(127), pass_aces as f32 / 3.0);
+        }
+
+        // [152..156]: moon-gift combos & kept A♥+K♥
+        if pass_high_hearts == 3 {
+            add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(152));
+        }
+        let pass_ah_kh = (pass_clean & (AH_MASK | KH_MASK)) == (AH_MASK | KH_MASK);
+        if pass_ah_kh {
+            add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(153));
+        }
+        if (pass_ah_kh && (pass_aces >= 2 || pass_qs)) || (pass_aces >= 2 && pass_high_hearts >= 1)
+        {
+            add_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(154));
+        }
+        if self.orig_ah_kh && (pass_clean & (AH_MASK | KH_MASK)) != 0 {
+            sub_row::<PASS_H1>(&mut h1, l0.row::<PASS_H1>(155));
+        }
+
+        // ReLU on Layer 0 output, then L1 (128->64) and L2 (64->4).
+        for v in &mut h1 {
+            if *v < 0.0 {
+                *v = 0.0;
+            }
+        }
+        let raw = self
+            .net
+            .mlp
+            .forward_from_h1::<PASS_H1, PASS_H2, PASS_OUT>(&h1);
+        PassNet::decode_raw(raw)
     }
 }
 
@@ -990,6 +1592,15 @@ impl PlayStateView {
     /// of remaining cards, public hand counts, public trick/void/penalty fields, and `mctx`.
     #[inline]
     pub(crate) fn from_bit_state(state: &BitState, seat: u8, mctx: &MatchEvalContext) -> Self {
+        assert!(
+            seat < 4,
+            "PlayStateView::from_bit_state: seat {seat} out of range 0..4"
+        );
+        debug_assert_eq!(
+            seat, mctx.root_seat,
+            "PlayStateView::from_bit_state: seat ({seat}) != mctx.root_seat ({}) would leak hidden opponent hand",
+            mctx.root_seat
+        );
         let all_remaining = state.all_hands_mask();
         let played_mask = FULL_DECK_MASK & !all_remaining;
         let hand_sizes = [
@@ -1029,7 +1640,7 @@ impl PlayStateView {
     }
 }
 
-/// Strictly non-peeking feature extractor for `PlayNet` (`PLAY_IN = 192`).
+/// Strictly non-peeking feature extractor for `PlayNet` v2 (`PLAY_IN = 224`).
 pub fn extract_play_features(view: &PlayStateView) -> [f32; PLAY_IN] {
     let mut f = [0.0f32; PLAY_IN];
     let seat = (view.seat & 3) as usize;
@@ -1332,6 +1943,8 @@ pub struct PlayEval {
 
 impl PlayEval {
     /// Numerically stable masked softmax over legal card bits (`0.0` for illegal bits).
+    /// Non-finite logits are ignored; if all legal logits are non-finite, returns uniform
+    /// probabilities across all legal bits so `NaN` can never be injected.
     pub fn policy_probs(&self, legal_mask: u64) -> [f32; 52] {
         let mut probs = [0.0f32; 52];
         let mask = legal_mask & FULL_DECK_MASK;
@@ -1339,24 +1952,42 @@ impl PlayEval {
             return probs;
         }
         let mut max_logit = f32::NEG_INFINITY;
+        let mut finite_cnt = 0u32;
         let mut m = mask;
         while m != 0 {
             let bit = m.trailing_zeros() as usize;
-            if self.policy_logits[bit] > max_logit {
-                max_logit = self.policy_logits[bit];
+            let val = self.policy_logits[bit];
+            if val.is_finite() {
+                finite_cnt += 1;
+                if val > max_logit {
+                    max_logit = val;
+                }
             }
             m &= m - 1;
+        }
+        if finite_cnt == 0 {
+            let uniform = 1.0 / (mask.count_ones() as f32);
+            m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                probs[bit] = uniform;
+                m &= m - 1;
+            }
+            return probs;
         }
         let mut sum = 0.0f32;
         m = mask;
         while m != 0 {
             let bit = m.trailing_zeros() as usize;
-            let e = (self.policy_logits[bit] - max_logit).exp();
-            probs[bit] = e;
-            sum += e;
+            let val = self.policy_logits[bit];
+            if val.is_finite() {
+                let e = (val - max_logit).exp();
+                probs[bit] = e;
+                sum += e;
+            }
             m &= m - 1;
         }
-        if sum > 0.0 {
+        if sum.is_finite() && sum > 0.0 {
             let inv = 1.0 / sum;
             m = mask;
             while m != 0 {
@@ -1364,23 +1995,37 @@ impl PlayEval {
                 probs[bit] *= inv;
                 m &= m - 1;
             }
+        } else {
+            let uniform = 1.0 / (mask.count_ones() as f32);
+            m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                probs[bit] = uniform;
+                m &= m - 1;
+            }
         }
         probs
     }
 
     /// Return the highest-logit legal card bit, or `None` if `legal_mask == 0`.
+    /// Non-finite logits are ignored; if all legal logits are non-finite, falls back to the
+    /// lowest set legal bit so a valid move is always returned for a non-empty mask.
     pub fn best_legal_bit(&self, legal_mask: u64) -> Option<u8> {
-        let mut m = legal_mask & FULL_DECK_MASK;
+        let mask = legal_mask & FULL_DECK_MASK;
+        if mask == 0 {
+            return None;
+        }
+        let mut m = mask;
         let mut best: Option<(u8, f32)> = None;
         while m != 0 {
             let bit = m.trailing_zeros() as u8;
             let val = self.policy_logits[bit as usize];
-            if best.is_none_or(|(_, b)| val > b) {
+            if val.is_finite() && best.is_none_or(|(_, b)| val > b) {
                 best = Some((bit, val));
             }
             m &= m - 1;
         }
-        best.map(|(bit, _)| bit)
+        Some(best.map_or_else(|| mask.trailing_zeros() as u8, |(bit, _)| bit))
     }
 }
 
@@ -1423,7 +2068,7 @@ impl PlayNet {
         let mut rem_pen_rel = [0.0f32; 4];
         let mut moon_prob_rel = [0.0f32; 4];
         for i in 0..4 {
-            rem_pen_rel[i] = (raw[i] * 26.0).clamp(0.0, 26.0);
+            rem_pen_rel[i] = clamp_pen(raw[i] * 26.0);
             moon_prob_rel[i] = sigmoid(raw[4 + i]);
         }
         let mut policy_logits = [0.0f32; 52];
@@ -1456,6 +2101,111 @@ impl PlayNet {
     ) -> PlayEval {
         let view = PlayStateView::from_bit_state(state, seat, mctx);
         self.eval_view(&view)
+    }
+
+    /// Split-head value evaluation: runs L0 + L1 and ONLY Layer-2 rows `0..8`
+    /// (`rem_pen_rel[4]` + `moon_prob_rel[4]`), skipping all 52 policy rows (~87% less L2 work).
+    /// `policy_logits` is zero-initialized.
+    #[inline]
+    pub fn eval_value_features(&self, features: &[f32; PLAY_IN]) -> PlayEval {
+        let mut h1 = [0.0f32; PLAY_H1];
+        let mut h2 = [0.0f32; PLAY_H2];
+        let mut raw = [0.0f32; 8];
+        self.mlp.l0.forward_l0_sparse::<PLAY_H1>(features, &mut h1);
+        self.mlp
+            .l1
+            .forward_const::<PLAY_H1, PLAY_H2>(&h1, &mut h2, true);
+        self.mlp.l2.forward_range::<PLAY_H2, 8>(&h2, 0, &mut raw);
+        let mut rem_pen_rel = [0.0f32; 4];
+        let mut moon_prob_rel = [0.0f32; 4];
+        for i in 0..4 {
+            rem_pen_rel[i] = clamp_pen(raw[i] * 26.0);
+            moon_prob_rel[i] = sigmoid(raw[4 + i]);
+        }
+        PlayEval {
+            rem_pen_rel,
+            moon_prob_rel,
+            policy_logits: [0.0f32; 52],
+        }
+    }
+
+    /// Split-head value evaluation from a [`PlayStateView`] (skips all 52 policy rows).
+    #[inline]
+    pub fn eval_value_from_view(&self, view: &PlayStateView) -> PlayEval {
+        let feats = extract_play_features(view);
+        self.eval_value_features(&feats)
+    }
+
+    /// Split-head value evaluation directly from a `BitState` (skips all 52 policy rows).
+    #[allow(dead_code)] // Wired into search_deep.rs in Wave 2A.
+    #[inline]
+    pub(crate) fn eval_value_bit_state(
+        &self,
+        state: &BitState,
+        seat: u8,
+        mctx: &MatchEvalContext,
+    ) -> PlayEval {
+        let view = PlayStateView::from_bit_state(state, seat, mctx);
+        self.eval_value_from_view(&view)
+    }
+
+    /// Split-head policy evaluation: runs L0 + L1 once and computes ONLY Layer-2 rows `8 + bit`
+    /// for set bits in `legal_mask` (`<= 13` rows instead of 60). Illegal entries remain `0.0`.
+    #[inline]
+    pub fn eval_policy_logits_for_mask_features(
+        &self,
+        features: &[f32; PLAY_IN],
+        legal_mask: u64,
+    ) -> [f32; 52] {
+        let mut logits = [0.0f32; 52];
+        let mut m = legal_mask & FULL_DECK_MASK;
+        if m == 0 {
+            return logits;
+        }
+        let mut h1 = [0.0f32; PLAY_H1];
+        let mut h2 = [0.0f32; PLAY_H2];
+        self.mlp.l0.forward_l0_sparse::<PLAY_H1>(features, &mut h1);
+        self.mlp
+            .l1
+            .forward_const::<PLAY_H1, PLAY_H2>(&h1, &mut h2, true);
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            logits[bit] = self.mlp.l2.dot_output_row::<PLAY_H2>(&h2, 8 + bit);
+            m &= m - 1;
+        }
+        logits
+    }
+
+    /// Split-head policy logits from a [`PlayStateView`] for only the bits in `legal_mask`.
+    #[inline]
+    pub fn eval_policy_logits_for_mask(&self, view: &PlayStateView, legal_mask: u64) -> [f32; 52] {
+        let feats = extract_play_features(view);
+        self.eval_policy_logits_for_mask_features(&feats, legal_mask)
+    }
+
+    /// Split-head policy evaluation returning a [`PlayEval`] (with zeroed value fields) for
+    /// callers using [`PlayEval::best_legal_bit`] and [`PlayEval::policy_probs`].
+    #[inline]
+    pub fn eval_policy_for_mask(&self, view: &PlayStateView, legal_mask: u64) -> PlayEval {
+        PlayEval {
+            rem_pen_rel: [0.0f32; 4],
+            moon_prob_rel: [0.0f32; 4],
+            policy_logits: self.eval_policy_logits_for_mask(view, legal_mask),
+        }
+    }
+
+    /// Split-head policy evaluation directly from a `BitState` for only the bits in `legal_mask`.
+    #[allow(dead_code)] // Wired into search_deep.rs in Wave 2A.
+    #[inline]
+    pub(crate) fn eval_policy_bit_state(
+        &self,
+        state: &BitState,
+        seat: u8,
+        mctx: &MatchEvalContext,
+        legal_mask: u64,
+    ) -> PlayEval {
+        let view = PlayStateView::from_bit_state(state, seat, mctx);
+        self.eval_policy_for_mask(&view, legal_mask)
     }
 }
 
@@ -1831,16 +2581,23 @@ pub struct BeliefEval {
 
 impl BeliefEval {
     /// Masked 3-way softmax probabilities for `card_bit` across `[left, across, right]`.
+    /// Non-finite logits are ignored; if all non-void logits are non-finite, returns uniform
+    /// probabilities over the non-void opponents so `NaN` can never be injected.
     #[inline]
     pub fn card_probs(&self, card_bit: u8, opp_void: [bool; 3]) -> [f32; 3] {
         let c = (card_bit as usize).min(51);
         let mut max_l = f32::NEG_INFINITY;
         let mut valid_cnt = 0usize;
+        let mut finite_cnt = 0usize;
         for (o, &is_void) in opp_void.iter().enumerate() {
             if !is_void {
                 valid_cnt += 1;
-                if self.logits[o][c] > max_l {
-                    max_l = self.logits[o][c];
+                let val = self.logits[o][c];
+                if val.is_finite() {
+                    finite_cnt += 1;
+                    if val > max_l {
+                        max_l = val;
+                    }
                 }
             }
         }
@@ -1848,18 +2605,35 @@ impl BeliefEval {
             return [1.0 / 3.0; 3];
         }
         let mut probs = [0.0f32; 3];
+        if finite_cnt == 0 {
+            let uniform = 1.0 / (valid_cnt as f32);
+            for (o, &is_void) in opp_void.iter().enumerate() {
+                if !is_void {
+                    probs[o] = uniform;
+                }
+            }
+            return probs;
+        }
         let mut sum = 0.0f32;
         for (o, &is_void) in opp_void.iter().enumerate() {
             if !is_void {
-                let e = (self.logits[o][c] - max_l).exp();
-                probs[o] = e;
-                sum += e;
+                let val = self.logits[o][c];
+                if val.is_finite() {
+                    let e = (val - max_l).exp();
+                    probs[o] = e;
+                    sum += e;
+                }
             }
         }
-        if sum > 0.0 {
+        if sum.is_finite() && sum > 0.0 {
             let inv = 1.0 / sum;
             for p in &mut probs {
                 *p *= inv;
+            }
+        } else {
+            let uniform = 1.0 / (valid_cnt as f32);
+            for (o, &is_void) in opp_void.iter().enumerate() {
+                probs[o] = if !is_void { uniform } else { 0.0 };
             }
         }
         probs
@@ -2272,5 +3046,851 @@ mod tests {
                 assert!(err <= tol, "err={err} > tol={tol}");
             }
         }
+    }
+
+    /// Reference dense 3-layer forward pass (mirrors the pre-Track-C dense L0 implementation)
+    /// for numerical parity tests and release microbenchmarks.
+    struct DenseRefMlp {
+        layers: Vec<CompiledLayer>,
+    }
+
+    impl DenseRefMlp {
+        fn from_quantized(q: &QuantizedMlp) -> Self {
+            Self {
+                layers: q.layers.iter().map(CompiledLayer::from_quantized).collect(),
+            }
+        }
+
+        fn forward_3<const IN: usize, const H1: usize, const H2: usize, const OUT: usize>(
+            &self,
+            input: &[f32; IN],
+        ) -> [f32; OUT] {
+            let mut h1 = [0.0f32; H1];
+            let mut h2 = [0.0f32; H2];
+            let mut out = [0.0f32; OUT];
+            self.layers[0].forward_const::<IN, H1>(input, &mut h1, true);
+            self.layers[1].forward_const::<H1, H2>(&h1, &mut h2, true);
+            self.layers[2].forward_const::<H2, OUT>(&h2, &mut out, false);
+            out
+        }
+    }
+
+    fn make_midgame_state(
+        seed: u64,
+        plays_to_run: usize,
+    ) -> (RoundState, UnseenTracker, PlayerPosition, BitState) {
+        let deck = Deck::shuffled_with_seed(seed);
+        let mut round = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Left);
+        // Complete a deterministic pass when dealing with PassingDirection::Left.
+        let mut passes = [[Card::new(Rank::Two, Suit::Clubs); 3]; 4];
+        for s in PlayerPosition::LOOP {
+            let h = round.hand(s);
+            passes[s.index()] = [h.cards()[0], h.cards()[1], h.cards()[2]];
+        }
+        for s in PlayerPosition::LOOP {
+            round.submit_pass(s, passes[s.index()]).unwrap();
+        }
+        round.resolve_passes().unwrap();
+
+        let mut tracker = UnseenTracker::new();
+        tracker.reset_for_round(&round);
+        for _ in 0..plays_to_run {
+            let trick = round.current_trick();
+            let seat =
+                PlayerPosition::from_index((trick.leader().index() + trick.plays().len()) & 3)
+                    .unwrap();
+            let legal = round.legal_cards(seat);
+            let card = legal[0];
+            let was_broken = round.hearts_broken();
+            let pre_plays: Vec<(PlayerPosition, Card)> = round
+                .current_trick()
+                .plays()
+                .iter()
+                .map(|p| (p.position, p.card))
+                .collect();
+            let out = round.play_card(seat, card).unwrap();
+            tracker.note_card_played(seat, card);
+            if let Some(lead_suit) = pre_plays.first().map(|p| p.1.suit)
+                && card.suit != lead_suit
+            {
+                tracker.note_void(seat, lead_suit);
+            }
+            if let hearts_core::model::round::PlayOutcome::TrickCompleted { winner, penalties } =
+                out
+            {
+                let mut plays = pre_plays;
+                plays.push((seat, card));
+                tracker.note_trick_completion_with_pre_broken(
+                    &plays,
+                    winner,
+                    penalties,
+                    round.hearts_broken(),
+                    was_broken,
+                );
+            }
+        }
+        let trick = round.current_trick();
+        let seat =
+            PlayerPosition::from_index((trick.leader().index() + trick.plays().len()) & 3).unwrap();
+        let mut hands = [0u64; 4];
+        for s in PlayerPosition::LOOP {
+            hands[s.index()] = hand_to_mask(round.hand(s));
+        }
+        let bit_state =
+            BitState::from_masks_round_and_voids(hands, &round, tracker_known_voids(&tracker));
+        (round, tracker, seat, bit_state)
+    }
+
+    #[test]
+    fn sparse_l0_matches_dense_reference_across_all_three_embedded_models() {
+        let q_pass =
+            QuantizedMlp::from_bytes(EMBEDDED_PASS_WEIGHTS, MODEL_KIND_PASS, &PASS_LAYER_DIMS)
+                .unwrap();
+        let q_play =
+            QuantizedMlp::from_bytes(EMBEDDED_PLAY_WEIGHTS, MODEL_KIND_PLAY, &PLAY_LAYER_DIMS)
+                .unwrap();
+        let q_belief = QuantizedMlp::from_bytes(
+            EMBEDDED_BELIEF_WEIGHTS,
+            MODEL_KIND_BELIEF,
+            &BELIEF_LAYER_DIMS,
+        )
+        .unwrap();
+
+        let ref_pass = DenseRefMlp::from_quantized(&q_pass);
+        let ref_play = DenseRefMlp::from_quantized(&q_play);
+        let ref_belief = DenseRefMlp::from_quantized(&q_belief);
+
+        let pnet = pass_net();
+        let plnet = play_net();
+        let bnet = belief_net();
+
+        for seed in [101u64, 202, 303, 404] {
+            let (round, tracker, seat, _) = make_midgame_state(seed, 10);
+            let ctx = BotContext::new(
+                seat,
+                &round,
+                ScoreBoard::new(),
+                PassingDirection::Left,
+                &tracker,
+                BotDifficulty::FutureHard,
+            );
+
+            // PlayNet parity
+            let play_f = extract_play_features(&PlayStateView::from_ctx(&ctx));
+            let fast_play = plnet.eval_raw(&play_f);
+            let dense_play = ref_play.forward_3::<PLAY_IN, PLAY_H1, PLAY_H2, PLAY_OUT>(&play_f);
+            let max_play = fast_play
+                .iter()
+                .zip(dense_play.iter())
+                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_play < 1e-5,
+                "PlayNet sparse L0 diverged from dense ref: max_diff={max_play}"
+            );
+
+            // BeliefNet parity
+            let belief_f = extract_belief_features(&ctx);
+            let fast_belief = bnet.eval_raw(&belief_f);
+            let dense_belief =
+                ref_belief.forward_3::<BELIEF_IN, BELIEF_H1, BELIEF_H2, BELIEF_OUT>(&belief_f);
+            let max_belief = fast_belief
+                .iter()
+                .zip(dense_belief.iter())
+                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_belief < 1e-5,
+                "BeliefNet sparse L0 diverged from dense ref: max_diff={max_belief}"
+            );
+
+            // PassNet parity
+            let deck = Deck::shuffled_with_seed(seed);
+            let deal = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Left);
+            let hand = deal.hand(PlayerPosition::North);
+            let hand_mask = hand_to_mask(hand);
+            let pass_mask = cards_to_mask(&hand.cards()[0..3]);
+            let pass_f = extract_pass_features(
+                hand_mask ^ pass_mask,
+                pass_mask,
+                PassingDirection::Left,
+                [10, 40, 85, 20],
+            );
+            let fast_pass = pnet.eval_raw(&pass_f);
+            let dense_pass = ref_pass.forward_3::<PASS_IN, PASS_H1, PASS_H2, PASS_OUT>(&pass_f);
+            let max_pass = fast_pass
+                .iter()
+                .zip(dense_pass.iter())
+                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_pass < 1e-5,
+                "PassNet sparse L0 diverged from dense ref: max_diff={max_pass}"
+            );
+        }
+    }
+
+    #[test]
+    fn play_net_split_head_value_and_policy_match_full_eval() {
+        let plnet = play_net();
+        for (seed, step) in [(11u64, 1), (22, 6), (33, 17), (44, 29), (55, 38)] {
+            let (round, tracker, seat, bit_state) = make_midgame_state(seed, step);
+            let mut scores = ScoreBoard::new();
+            scores.add_penalty(PlayerPosition::North, 15);
+            scores.add_penalty(PlayerPosition::East, 68);
+            scores.add_penalty(PlayerPosition::South, 84);
+            scores.add_penalty(PlayerPosition::West, 42);
+
+            let ctx = BotContext::new(
+                seat,
+                &round,
+                scores,
+                PassingDirection::Left,
+                &tracker,
+                BotDifficulty::FutureHard,
+            );
+            let mctx = MatchEvalContext::from_ctx(&ctx);
+            let view = PlayStateView::from_ctx(&ctx);
+            let legal_mask = cards_to_mask(&round.legal_cards(seat));
+
+            let full = plnet.eval_view(&view);
+            let val_view = plnet.eval_value_from_view(&view);
+            let val_bs = plnet.eval_value_bit_state(&bit_state, seat.index() as u8, &mctx);
+
+            for i in 0..4 {
+                assert!(
+                    (full.rem_pen_rel[i] - val_view.rem_pen_rel[i]).abs() < 1e-5,
+                    "rem_pen_rel[{i}] mismatch"
+                );
+                assert!(
+                    (full.moon_prob_rel[i] - val_view.moon_prob_rel[i]).abs() < 1e-5,
+                    "moon_prob_rel[{i}] mismatch"
+                );
+                assert!(
+                    (full.rem_pen_rel[i] - val_bs.rem_pen_rel[i]).abs() < 1e-5,
+                    "bit_state rem_pen_rel[{i}] mismatch"
+                );
+                assert!(
+                    (full.moon_prob_rel[i] - val_bs.moon_prob_rel[i]).abs() < 1e-5,
+                    "bit_state moon_prob_rel[{i}] mismatch"
+                );
+            }
+            assert_eq!(val_view.policy_logits, [0.0f32; 52]);
+            assert_eq!(val_bs.policy_logits, [0.0f32; 52]);
+
+            let pol_logits = plnet.eval_policy_logits_for_mask(&view, legal_mask);
+            let pol_eval =
+                plnet.eval_policy_bit_state(&bit_state, seat.index() as u8, &mctx, legal_mask);
+            for bit in 0..52 {
+                if (legal_mask & (1u64 << bit)) != 0 {
+                    assert!(
+                        (full.policy_logits[bit] - pol_logits[bit]).abs() < 1e-5,
+                        "legal bit {bit} logit mismatch"
+                    );
+                    assert!(
+                        (full.policy_logits[bit] - pol_eval.policy_logits[bit]).abs() < 1e-5,
+                        "bit_state legal bit {bit} logit mismatch"
+                    );
+                } else {
+                    assert_eq!(pol_logits[bit], 0.0, "illegal bit {bit} must be 0.0");
+                    assert_eq!(pol_eval.policy_logits[bit], 0.0);
+                }
+            }
+            assert_eq!(
+                full.best_legal_bit(legal_mask),
+                pol_eval.best_legal_bit(legal_mask)
+            );
+            let full_probs = full.policy_probs(legal_mask);
+            let split_probs = pol_eval.policy_probs(legal_mask);
+            for bit in 0..52 {
+                assert!(
+                    (full_probs[bit] - split_probs[bit]).abs() < 1e-5,
+                    "policy_probs[{bit}] mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pass_net_hand_precomp_matches_eval_across_all_286_passes() {
+        let pnet = pass_net();
+        let dirs = [
+            PassingDirection::Left,
+            PassingDirection::Right,
+            PassingDirection::Across,
+            PassingDirection::Hold,
+        ];
+        let score_sets = [
+            [0u32, 0, 0, 0],
+            [45, 12, 88, 73],
+            [18, 84, 52, 91],
+            [86, 20, 30, 85],
+        ];
+
+        let mut max_diff = 0.0f32;
+        for (idx, seed) in [7u64, 42, 1337, 99999, 20261228, 777777].iter().enumerate() {
+            let deck = Deck::shuffled_with_seed(*seed);
+            let dir = dirs[idx % dirs.len()];
+            let round = RoundState::deal(&deck, PlayerPosition::North, dir);
+            let seat = PlayerPosition::from_index(idx & 3).unwrap();
+            let hand = round.hand(seat);
+            let cards = hand.cards();
+            assert_eq!(cards.len(), 13);
+
+            let mut scores = ScoreBoard::new();
+            let sset = score_sets[idx % score_sets.len()];
+            for (pi, &val) in sset.iter().enumerate() {
+                scores.add_penalty(PlayerPosition::from_index(pi).unwrap(), val);
+            }
+
+            let hand_mask = hand_to_mask(hand);
+            let rel = relative_scores(scores, seat);
+            let precomp = pnet.prepare_hand(hand_mask, dir, scores, seat);
+
+            let mut count = 0usize;
+            for i in 0..11 {
+                for j in i + 1..12 {
+                    for k in j + 1..13 {
+                        let pass_mask = (1u64 << card_to_bit(cards[i]))
+                            | (1u64 << card_to_bit(cards[j]))
+                            | (1u64 << card_to_bit(cards[k]));
+                        let rem_mask = hand_mask ^ pass_mask;
+                        let expected = pnet.eval(rem_mask, pass_mask, dir, rel);
+                        let actual = precomp.eval_pass(pass_mask);
+
+                        let d0 = (expected.expected_pen_self - actual.expected_pen_self).abs();
+                        let d1 = (expected.expected_pen_target - actual.expected_pen_target).abs();
+                        let d2 = (expected.p_moon_self - actual.p_moon_self).abs();
+                        let d3 = (expected.p_moon_target - actual.p_moon_target).abs();
+                        max_diff = max_diff.max(d0).max(d1).max(d2).max(d3);
+                        assert!(
+                            d0 < 1e-5 && d1 < 1e-5 && d2 < 1e-5 && d3 < 1e-5,
+                            "seed={seed} pass ({i},{j},{k}) diverged: expected={expected:?} actual={actual:?}"
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 286);
+
+            // Also verify fallback path if pass_mask includes a bit outside hand_mask.
+            let outside_bit = (!hand_mask & FULL_DECK_MASK).trailing_zeros();
+            let foreign_pass = 1u64 << outside_bit;
+            let expected_fb = pnet.eval(hand_mask ^ foreign_pass, foreign_pass, dir, rel);
+            let actual_fb = precomp.eval_pass(foreign_pass);
+            assert_eq!(expected_fb, actual_fb);
+        }
+        assert!(max_diff < 1e-5, "max_diff={max_diff}");
+    }
+
+    #[test]
+    fn deserialization_and_validation_enforce_scale_and_bias_bounds() {
+        let base = QuantizedMlp::zeros(MODEL_KIND_PASS, &[(4, 2)]);
+
+        // Boundary values: scale == 0.0, scale == 1e6, bias == ±1e6 must be accepted.
+        let mut ok_q = base.clone();
+        ok_q.layers[0].scales = vec![0.0, 1e6];
+        ok_q.layers[0].biases = vec![-1e6, 1e6];
+        let ok_bytes = ok_q.to_bytes();
+        assert!(QuantizedMlp::from_bytes(&ok_bytes, MODEL_KIND_PASS, &[(4, 2)]).is_ok());
+
+        // Negative scale rejected in both from_bytes and validate_quantized_mlp.
+        let mut neg_s = base.clone();
+        neg_s.layers[0].scales[0] = -0.01;
+        assert_eq!(
+            QuantizedMlp::from_bytes(&neg_s.to_bytes(), MODEL_KIND_PASS, &[(4, 2)]).unwrap_err(),
+            NnFormatError::NonFiniteFloat
+        );
+        assert_eq!(
+            validate_quantized_mlp(&neg_s, MODEL_KIND_PASS, &[(4, 2)]).unwrap_err(),
+            NnFormatError::NonFiniteFloat
+        );
+
+        // Scale > 1e6 (including 1e35) rejected in both from_bytes and validate_quantized_mlp.
+        for bad_scale in [1e6 + 1.0, 1e35_f32] {
+            let mut big_s = base.clone();
+            big_s.layers[0].scales[1] = bad_scale;
+            assert_eq!(
+                QuantizedMlp::from_bytes(&big_s.to_bytes(), MODEL_KIND_PASS, &[(4, 2)])
+                    .unwrap_err(),
+                NnFormatError::NonFiniteFloat
+            );
+            assert_eq!(
+                validate_quantized_mlp(&big_s, MODEL_KIND_PASS, &[(4, 2)]).unwrap_err(),
+                NnFormatError::NonFiniteFloat
+            );
+        }
+
+        // |bias| > 1e6 rejected in both from_bytes and validate_quantized_mlp.
+        for bad_bias in [1e6 + 1.0, -(1e6 + 1.0), 1e30_f32] {
+            let mut big_b = base.clone();
+            big_b.layers[0].biases[0] = bad_bias;
+            assert_eq!(
+                QuantizedMlp::from_bytes(&big_b.to_bytes(), MODEL_KIND_PASS, &[(4, 2)])
+                    .unwrap_err(),
+                NnFormatError::NonFiniteFloat
+            );
+            assert_eq!(
+                validate_quantized_mlp(&big_b, MODEL_KIND_PASS, &[(4, 2)]).unwrap_err(),
+                NnFormatError::NonFiniteFloat
+            );
+        }
+    }
+
+    #[test]
+    fn nan_and_inf_guards_in_sigmoid_play_eval_and_belief_eval() {
+        assert_eq!(sigmoid(f32::NAN), 0.5);
+        assert_eq!(sigmoid(f32::INFINITY), 1.0);
+        assert_eq!(sigmoid(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_pen(f32::NAN), 0.0);
+        assert_eq!(clamp_pen(f32::INFINITY), 26.0);
+        assert_eq!(clamp_pen(f32::NEG_INFINITY), 0.0);
+
+        let legal = (1u64 << 0) | (1u64 << 5) | (1u64 << 12);
+
+        // Mixed NaN / Inf / finite logits: finite bits survive cleanly, no NaN output.
+        let mut ev = PlayEval {
+            rem_pen_rel: [0.0; 4],
+            moon_prob_rel: [0.0; 4],
+            policy_logits: [0.0; 52],
+        };
+        ev.policy_logits[0] = f32::NAN;
+        ev.policy_logits[5] = 2.0;
+        ev.policy_logits[12] = f32::INFINITY;
+        let probs = ev.policy_probs(legal);
+        assert!(probs.iter().all(|p| p.is_finite() && *p >= 0.0));
+        assert!((probs[5] - 1.0).abs() < 1e-6);
+        assert_eq!(probs[0], 0.0);
+        assert_eq!(probs[12], 0.0);
+        assert_eq!(ev.best_legal_bit(legal), Some(5));
+
+        // All non-finite logits: uniform fallback over legal bits, valid best_legal_bit.
+        ev.policy_logits[5] = f32::NEG_INFINITY;
+        let probs_all_bad = ev.policy_probs(legal);
+        assert!(probs_all_bad.iter().all(|p| p.is_finite()));
+        let sum: f32 = probs_all_bad.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        assert_eq!(ev.best_legal_bit(legal), Some(0));
+        assert_eq!(ev.best_legal_bit(0), None);
+
+        // BeliefEval::card_probs with NaN / Inf logits
+        let mut bev = BeliefEval {
+            logits: [[0.0; 52]; 3],
+        };
+        bev.logits[0][7] = f32::NAN;
+        bev.logits[1][7] = 1.5;
+        bev.logits[2][7] = f32::INFINITY;
+        let cp = bev.card_probs(7, [false, false, false]);
+        assert!(cp.iter().all(|p| p.is_finite() && *p >= 0.0));
+        assert!((cp[1] - 1.0).abs() < 1e-6);
+
+        // All non-finite non-void BeliefEval logits -> uniform over non-void opponents
+        bev.logits[1][7] = f32::NAN;
+        let cp2 = bev.card_probs(7, [true, false, false]);
+        assert!(cp2.iter().all(|p| p.is_finite()));
+        assert_eq!(cp2[0], 0.0);
+        assert!((cp2[1] - 0.5).abs() < 1e-6);
+        assert!((cp2[2] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn quantize_from_f32_rejects_nan_weight() {
+        let w = [0.1, f32::NAN, -0.2, 0.3];
+        let b = [0.0];
+        let _ = QuantizedLayer::quantize_from_f32(4, 1, &w, &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn quantize_from_f32_rejects_inf_weight() {
+        let w = [0.1, f32::INFINITY, -0.2, 0.3];
+        let b = [0.0];
+        let _ = QuantizedLayer::quantize_from_f32(4, 1, &w, &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite bias")]
+    fn quantize_from_f32_mse_rejects_nan_bias() {
+        let w = [0.1, 0.2, -0.2, 0.3];
+        let b = [f32::NAN];
+        let _ = quantize_from_f32_mse(&w, &b, 4, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "scales length mismatch")]
+    fn to_bytes_rejects_mismatched_slice_lengths() {
+        let mut q = QuantizedMlp::zeros(MODEL_KIND_PASS, &[(4, 2)]);
+        q.layers[0].scales.pop();
+        let _ = q.to_bytes();
+    }
+
+    #[test]
+    #[should_panic(expected = "exceed u16::MAX")]
+    fn to_bytes_rejects_oversized_dimensions() {
+        let q = QuantizedMlp {
+            kind: MODEL_KIND_PASS,
+            layers: vec![QuantizedLayer {
+                in_dim: (u16::MAX as usize) + 1,
+                out_dim: 1,
+                scales: vec![0.0],
+                biases: vec![0.0],
+                weights: vec![0; (u16::MAX as usize) + 1],
+            }],
+        };
+        let _ = q.to_bytes();
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn play_state_view_from_bit_state_rejects_invalid_seat() {
+        let (round, tracker, seat, bit_state) = make_midgame_state(901, 4);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Left,
+            &tracker,
+            BotDifficulty::FutureHard,
+        );
+        let mctx = MatchEvalContext::from_ctx(&ctx);
+        let _ = PlayStateView::from_bit_state(&bit_state, 4, &mctx);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "leak hidden opponent hand")]
+    fn play_state_view_from_bit_state_debug_catches_peeking_seat_mismatch() {
+        let (round, tracker, seat, bit_state) = make_midgame_state(902, 4);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Left,
+            &tracker,
+            BotDifficulty::FutureHard,
+        );
+        let mctx = MatchEvalContext::from_ctx(&ctx);
+        let wrong_seat = ((seat.index() + 1) & 3) as u8;
+        let _ = PlayStateView::from_bit_state(&bit_state, wrong_seat, &mctx);
+    }
+
+    #[test]
+    fn mse_optimal_quantization_beats_absmax_on_outlier_rows() {
+        fn row_mse(orig: &[f32], deq: &[f32]) -> f64 {
+            orig.iter()
+                .zip(deq.iter())
+                .map(|(&a, &b)| {
+                    let d = (a as f64) - (b as f64);
+                    d * d
+                })
+                .sum::<f64>()
+                / (orig.len() as f64)
+        }
+
+        let in_d = 224usize;
+        let out_d = 4usize;
+        let mut weights = vec![0.0f32; in_d * out_d];
+        let biases = vec![0.05f32, -0.1, 0.0, 0.2];
+
+        // Deterministic PRNG for realistic bulk + heavy-tailed outlier rows.
+        let mut state: u64 = 0xDEAD_BEEF_1234_5678;
+        let mut next_u = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32) / (u32::MAX as f32) * 2.0 - 1.0
+        };
+
+        // Row 0: heavy-tailed outlier row with 223 bulk weights clustered near half-step of
+        // absmax scale + 1 huge outlier (max/p95 ≈ 20x). Absmax collapses bulk precision to
+        // half-step error; MSE-optimal clip slightly trims the outlier to recover bulk MSE.
+        let outlier0 = 2.0f32;
+        let abs_step0 = outlier0 / 127.0;
+        for (i, w) in weights[..in_d].iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            *w = sign * (6.5 * abs_step0 + next_u() * 0.001);
+        }
+        weights[17] = outlier0;
+
+        // Row 1: heavy-tailed Laplace/cubed distribution across a wide row (max/p95 >> 1).
+        for w in &mut weights[in_d..2 * in_d] {
+            let u = next_u();
+            *w = u * u * u * 1.8;
+        }
+
+        // Row 2: uniform bulk + small outlier tail (160/224 weights in [-0.4, 0.4], 1 outlier at 0.45)
+        for w in &mut weights[2 * in_d..3 * in_d] {
+            *w = next_u() * 0.4;
+        }
+        weights[2 * in_d + 5] = 0.45;
+
+        // Row 3: ordinary uniform row (MSE-optimal must never exceed absmax)
+        for w in &mut weights[3 * in_d..4 * in_d] {
+            *w = next_u() * 0.5;
+        }
+
+        let q_abs = QuantizedLayer::quantize_from_f32(in_d, out_d, &weights, &biases);
+        let q_mse = quantize_from_f32_mse(&weights, &biases, in_d, out_d);
+
+        let deq_abs = q_abs.dequantize_weights();
+        let deq_mse = q_mse.dequantize_weights();
+
+        let mut total_abs = 0.0f64;
+        let mut total_mse = 0.0f64;
+        for o in 0..out_d {
+            let r_orig = &weights[o * in_d..(o + 1) * in_d];
+            let r_abs = &deq_abs[o * in_d..(o + 1) * in_d];
+            let r_mse = &deq_mse[o * in_d..(o + 1) * in_d];
+            let m_abs = row_mse(r_orig, r_abs);
+            let m_mse = row_mse(r_orig, r_mse);
+            assert!(
+                m_mse <= m_abs + 1e-12,
+                "row {o}: MSE-optimal ({m_mse:.6e}) must never exceed absmax ({m_abs:.6e})"
+            );
+            if o == 0 {
+                assert!(
+                    m_mse < m_abs * 0.85,
+                    "row 0 outlier row: expected MSE-optimal ({m_mse:.6e}) to strongly beat absmax ({m_abs:.6e})"
+                );
+            }
+            total_abs += m_abs;
+            total_mse += m_mse;
+        }
+        assert!(
+            total_mse < total_abs,
+            "overall MSE-optimal ({total_mse:.6e}) must strictly beat absmax ({total_abs:.6e})"
+        );
+
+        // Verify clean binary round-trip.
+        let mlp = QuantizedMlp {
+            kind: MODEL_KIND_PASS,
+            layers: vec![q_mse],
+        };
+        let bytes = mlp.to_bytes();
+        assert!(QuantizedMlp::from_bytes(&bytes, MODEL_KIND_PASS, &[(in_d, out_d)]).is_ok());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_r10_track_c_microbenchmarks() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_us(sink: &mut f32, batch_iters: usize, mut f: impl FnMut() -> f32) -> f64 {
+            let batches = 21usize;
+            for _ in 0..(batch_iters / 2).max(50) {
+                *sink += f();
+            }
+            let mut samples = Vec::with_capacity(batches);
+            for _ in 0..batches {
+                let t = Instant::now();
+                for _ in 0..batch_iters {
+                    *sink += f();
+                }
+                samples.push(t.elapsed().as_secs_f64() * 1e6 / batch_iters as f64);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[batches / 2]
+        }
+
+        let q_pass =
+            QuantizedMlp::from_bytes(EMBEDDED_PASS_WEIGHTS, MODEL_KIND_PASS, &PASS_LAYER_DIMS)
+                .unwrap();
+        let q_play =
+            QuantizedMlp::from_bytes(EMBEDDED_PLAY_WEIGHTS, MODEL_KIND_PLAY, &PLAY_LAYER_DIMS)
+                .unwrap();
+        let q_belief = QuantizedMlp::from_bytes(
+            EMBEDDED_BELIEF_WEIGHTS,
+            MODEL_KIND_BELIEF,
+            &BELIEF_LAYER_DIMS,
+        )
+        .unwrap();
+
+        let ref_pass = DenseRefMlp::from_quantized(&q_pass);
+        let ref_play = DenseRefMlp::from_quantized(&q_play);
+        let ref_belief = DenseRefMlp::from_quantized(&q_belief);
+
+        let pnet = pass_net();
+        let plnet = play_net();
+        let bnet = belief_net();
+
+        // Realistic midgame position (trick 4, 2 cards played in current trick).
+        let (round, tracker, seat, bit_state) = make_midgame_state(20261228, 14);
+        let ctx = BotContext::new(
+            seat,
+            &round,
+            ScoreBoard::new(),
+            PassingDirection::Left,
+            &tracker,
+            BotDifficulty::FutureHard,
+        );
+        let mctx = MatchEvalContext::from_ctx(&ctx);
+        let view = PlayStateView::from_ctx(&ctx);
+        let play_f = extract_play_features(&view);
+        let belief_f = extract_belief_features(&ctx);
+
+        // Legal masks: 4 legal cards (typical follow-suit) and 10 legal cards (lead/void).
+        let legal_4 = (1u64 << 2) | (1u64 << 5) | (1u64 << 9) | (1u64 << 11);
+        let legal_10 = bit_state.hands[seat.index()];
+
+        let play_nz = play_f.iter().filter(|&&x| x != 0.0).count();
+        let belief_nz = belief_f.iter().filter(|&&x| x != 0.0).count();
+
+        let mut sink = 0.0f32;
+
+        // 1. PlayNet (raw NN forward + end-to-end BitState; black_box whole outputs to avoid DCE)
+        let play_dense_nn = median_us(&mut sink, 2_000, || {
+            let out = black_box(
+                ref_play.forward_3::<PLAY_IN, PLAY_H1, PLAY_H2, PLAY_OUT>(black_box(&play_f)),
+            );
+            out[0] + out[59]
+        });
+        let play_sparse_nn = median_us(&mut sink, 2_000, || {
+            let out = black_box(plnet.eval_raw(black_box(&play_f)));
+            out[0] + out[59]
+        });
+        let play_val_nn = median_us(&mut sink, 2_000, || {
+            let ev = black_box(plnet.eval_value_features(black_box(&play_f)));
+            ev.rem_pen_rel[0] + ev.moon_prob_rel[3]
+        });
+        let play_pol4_nn = median_us(&mut sink, 2_000, || {
+            let logits = black_box(
+                plnet.eval_policy_logits_for_mask_features(black_box(&play_f), black_box(legal_4)),
+            );
+            logits[2] + logits[11]
+        });
+        let play_full_bs = median_us(&mut sink, 2_000, || {
+            let ev = black_box(plnet.eval_bit_state(
+                black_box(&bit_state),
+                seat.index() as u8,
+                black_box(&mctx),
+            ));
+            ev.rem_pen_rel[0] + ev.policy_logits[51]
+        });
+        let play_val_bs = median_us(&mut sink, 2_000, || {
+            let ev = black_box(plnet.eval_value_bit_state(
+                black_box(&bit_state),
+                seat.index() as u8,
+                black_box(&mctx),
+            ));
+            ev.rem_pen_rel[0] + ev.moon_prob_rel[3]
+        });
+        let play_pol4_bs = median_us(&mut sink, 2_000, || {
+            let ev = black_box(plnet.eval_policy_bit_state(
+                black_box(&bit_state),
+                seat.index() as u8,
+                black_box(&mctx),
+                black_box(legal_4),
+            ));
+            ev.policy_logits[2] + ev.policy_logits[11]
+        });
+        let play_pol10_bs = median_us(&mut sink, 2_000, || {
+            let ev = black_box(plnet.eval_policy_bit_state(
+                black_box(&bit_state),
+                seat.index() as u8,
+                black_box(&mctx),
+                black_box(legal_10),
+            ));
+            ev.policy_logits[0] + ev.policy_logits[51]
+        });
+
+        // 2. BeliefNet (raw NN forward)
+        let belief_dense_nn = median_us(&mut sink, 2_000, || {
+            let out = black_box(
+                ref_belief
+                    .forward_3::<BELIEF_IN, BELIEF_H1, BELIEF_H2, BELIEF_OUT>(black_box(&belief_f)),
+            );
+            out[0] + out[155]
+        });
+        let belief_sparse_nn = median_us(&mut sink, 2_000, || {
+            let out = black_box(bnet.eval_raw(black_box(&belief_f)));
+            out[0] + out[155]
+        });
+
+        // 3. PassNet 286-candidate sweep
+        let deck = Deck::shuffled_with_seed(20261228);
+        let deal = RoundState::deal(&deck, PlayerPosition::North, PassingDirection::Left);
+        let hand = deal.hand(PlayerPosition::North);
+        let cards = hand.cards();
+        let hand_mask = hand_to_mask(hand);
+        let mut pass_masks = Vec::with_capacity(286);
+        for i in 0..11 {
+            for j in i + 1..12 {
+                for k in j + 1..13 {
+                    pass_masks.push(
+                        (1u64 << card_to_bit(cards[i]))
+                            | (1u64 << card_to_bit(cards[j]))
+                            | (1u64 << card_to_bit(cards[k])),
+                    );
+                }
+            }
+        }
+        let scores = ScoreBoard::new();
+        let rel = relative_scores(scores, PlayerPosition::North);
+
+        let pass_dense_286 = median_us(&mut sink, 50, || {
+            let mut acc = 0.0f32;
+            for &pm in black_box(&pass_masks) {
+                let f = extract_pass_features(hand_mask ^ pm, pm, PassingDirection::Left, rel);
+                let out = black_box(ref_pass.forward_3::<PASS_IN, PASS_H1, PASS_H2, PASS_OUT>(&f));
+                acc += out[0] + out[3];
+            }
+            acc
+        });
+        let pass_sparse_286 = median_us(&mut sink, 50, || {
+            let mut acc = 0.0f32;
+            for &pm in black_box(&pass_masks) {
+                let ev = black_box(pnet.eval(hand_mask ^ pm, pm, PassingDirection::Left, rel));
+                acc += ev.expected_pen_self + ev.p_moon_target;
+            }
+            acc
+        });
+        let pass_precomp_286 = median_us(&mut sink, 50, || {
+            let precomp = pnet.prepare_hand(
+                black_box(hand_mask),
+                PassingDirection::Left,
+                scores,
+                PlayerPosition::North,
+            );
+            let mut acc = 0.0f32;
+            for &pm in black_box(&pass_masks) {
+                let ev = black_box(precomp.eval_pass(pm));
+                acc += ev.expected_pen_self + ev.p_moon_target;
+            }
+            acc
+        });
+
+        black_box(sink);
+        println!("\n=== R10 Track C Release Microbenchmarks (median) ===");
+        println!(
+            "Input sparsity: PlayNet {play_nz}/{PLAY_IN} non-zero | BeliefNet {belief_nz}/{BELIEF_IN} non-zero"
+        );
+        println!(
+            "PlayNet   raw NN: dense_L0={play_dense_nn:.2} us | sparse_L0_full={play_sparse_nn:.2} us ({:.2}x) | value_head={play_val_nn:.2} us ({:.2}x) | policy_head(4)={play_pol4_nn:.2} us ({:.2}x)",
+            play_dense_nn / play_sparse_nn,
+            play_dense_nn / play_val_nn,
+            play_dense_nn / play_pol4_nn,
+        );
+        println!(
+            "PlayNet BitState: full={play_full_bs:.2} us | eval_value_bit_state={play_val_bs:.2} us ({:.2}x) | eval_policy(4)={play_pol4_bs:.2} us ({:.2}x) | eval_policy({})={play_pol10_bs:.2} us ({:.2}x)",
+            play_full_bs / play_val_bs,
+            play_full_bs / play_pol4_bs,
+            legal_10.count_ones(),
+            play_full_bs / play_pol10_bs,
+        );
+        println!(
+            "BeliefNet raw NN: dense_L0={belief_dense_nn:.2} us -> sparse_L0={belief_sparse_nn:.2} us ({:.2}x)",
+            belief_dense_nn / belief_sparse_nn
+        );
+        println!(
+            "PassNet  286-sweep: dense_L0={:.2} us ({:.3} ms) | sparse_L0={:.2} us ({:.3} ms, {:.2}x) | PassNetHandPrecomp={:.2} us ({:.3} ms, {:.2}x vs dense, {:.2}x vs sparse)",
+            pass_dense_286,
+            pass_dense_286 / 1000.0,
+            pass_sparse_286,
+            pass_sparse_286 / 1000.0,
+            pass_dense_286 / pass_sparse_286,
+            pass_precomp_286,
+            pass_precomp_286 / 1000.0,
+            pass_dense_286 / pass_precomp_286,
+            pass_sparse_286 / pass_precomp_286,
+        );
     }
 }
