@@ -314,6 +314,74 @@ impl EndgameExport {
             .as_deref()
         {
             None | Some("playing") => {
+                let two_clubs = Card::new(Rank::Two, Suit::Clubs);
+                if let Some(first_trick) = completed_tricks.first() {
+                    let first_play =
+                        first_trick
+                            .plays()
+                            .first()
+                            .ok_or(EndgameLoadError::InvalidTrick(
+                                "completed_tricks[0] has no plays",
+                            ))?;
+                    if first_trick.leader() != first_play.position {
+                        return Err(EndgameLoadError::InvalidTrick(
+                            "completed_tricks[0].leader does not match its first play",
+                        ));
+                    }
+                    if seen_cards.contains(&two_clubs)
+                        && (first_play.card != two_clubs
+                            || first_play.position != first_trick.leader())
+                    {
+                        return Err(EndgameLoadError::InvalidTrick(
+                            "completed_tricks[0] must be led with 2C by completed_tricks[0].leader",
+                        ));
+                    }
+                    for window in completed_tricks.windows(2) {
+                        let prev_winner = window[0].winner().ok_or(
+                            EndgameLoadError::InvalidTrick("completed_tricks entry has no winner"),
+                        )?;
+                        if window[1].leader() != prev_winner {
+                            return Err(EndgameLoadError::InvalidTrick(
+                                "completed_tricks leader does not match previous trick winner",
+                            ));
+                        }
+                    }
+                    let last_winner = completed_tricks.last().and_then(Trick::winner).ok_or(
+                        EndgameLoadError::InvalidTrick("completed_tricks entry has no winner"),
+                    )?;
+                    if current_trick.leader() != last_winner {
+                        return Err(EndgameLoadError::InvalidTrick(
+                            "current_trick leader does not match last completed trick winner",
+                        ));
+                    }
+                } else if seen_cards.contains(&two_clubs) {
+                    let two_clubs_seat = current_trick
+                        .plays()
+                        .iter()
+                        .find(|p| p.card == two_clubs)
+                        .map(|p| p.position)
+                        .or_else(|| {
+                            PlayerPosition::LOOP
+                                .iter()
+                                .copied()
+                                .find(|seat| hands_array[seat.index()].contains(two_clubs))
+                        });
+                    if let Some(two_seat) = two_clubs_seat {
+                        if current_trick.leader() != two_seat {
+                            return Err(EndgameLoadError::InvalidTrick(
+                                "current_trick leader must match 2C seat when no tricks are completed",
+                            ));
+                        }
+                        if let Some(first_play) = current_trick.plays().first()
+                            && first_play.card != two_clubs
+                        {
+                            return Err(EndgameLoadError::InvalidTrick(
+                                "first play of trick 1 must be 2C",
+                            ));
+                        }
+                    }
+                }
+
                 let parsed_resolved_passes = if let Some(raw_passes) = &self.resolved_passes {
                     if !passing_direction.requires_selection() {
                         return Err(EndgameLoadError::InvalidPassingState(
@@ -782,6 +850,93 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
         empty_top_leader.leader = String::new();
         assert!(empty_top_leader.rehydrate().is_ok());
+    }
+
+    #[test]
+    fn test_endgame_rehydrate_rejects_bad_leader_chaining() {
+        let mut controller = GameController::new_with_seed_and_direction(
+            Some(24680),
+            PlayerPosition::North,
+            PassingDirection::Hold,
+        );
+
+        // Case 1: Before any completed tricks, current_trick.leader must match the 2C seat.
+        let trick0_export = EndgameExport::capture(&controller, PlayerPosition::North, Some(24680));
+        assert!(trick0_export.rehydrate().is_ok());
+        let mut bad_trick0_leader: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&trick0_export).unwrap()).unwrap();
+        let wrong_initial_leader = controller.trick_leader().next();
+        bad_trick0_leader.leader = format!("{wrong_initial_leader:?}");
+        bad_trick0_leader.current_trick.as_mut().unwrap().leader =
+            format!("{wrong_initial_leader:?}");
+        bad_trick0_leader.next_to_play = Some(format!("{wrong_initial_leader:?}"));
+        assert!(
+            matches!(
+                bad_trick0_leader.rehydrate(),
+                Err(EndgameLoadError::InvalidTrick(_))
+            ),
+            "current_trick.leader != 2C seat must be rejected when no tricks are completed"
+        );
+
+        // Play 2 full tricks + 0 plays into trick 3 so we have completed_tricks[0], completed_tricks[1],
+        // and an empty current_trick.
+        for _ in 0..8 {
+            let seat = controller.expected_to_play();
+            let card = controller.legal_moves(seat)[0];
+            controller.play(seat, card).unwrap();
+        }
+        let mid_export = EndgameExport::capture(&controller, PlayerPosition::North, Some(24680));
+        assert_eq!(mid_export.completed_tricks.len(), 2);
+        assert!(mid_export.rehydrate().is_ok());
+
+        // Case 2: current_trick.leader != last_completed.winner rejected.
+        let mut bad_current_leader: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&mid_export).unwrap()).unwrap();
+        let wrong_cur = controller.trick_leader().next();
+        bad_current_leader.leader = format!("{wrong_cur:?}");
+        bad_current_leader.current_trick.as_mut().unwrap().leader = format!("{wrong_cur:?}");
+        bad_current_leader.next_to_play = Some(format!("{wrong_cur:?}"));
+        assert!(
+            matches!(
+                bad_current_leader.rehydrate(),
+                Err(EndgameLoadError::InvalidTrick(_))
+            ),
+            "current_trick.leader != completed_tricks.last().winner() must be rejected"
+        );
+
+        // Case 3: completed_tricks[1].leader != completed_tricks[0].winner rejected.
+        let mut bad_chain: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&mid_export).unwrap()).unwrap();
+        let trick1 = &mut bad_chain.completed_tricks[1];
+        trick1.plays.rotate_left(1);
+        trick1.leader = trick1.plays[0].seat.clone();
+        // Update current_trick leader to match the rotated trick1 winner so only trick0->trick1 fails.
+        let rotated_t1 = trick_from_export(trick1).unwrap();
+        let rotated_winner = rotated_t1.winner().unwrap();
+        bad_chain.leader = format!("{rotated_winner:?}");
+        bad_chain.current_trick.as_mut().unwrap().leader = format!("{rotated_winner:?}");
+        bad_chain.next_to_play = Some(format!("{rotated_winner:?}"));
+        assert!(
+            matches!(
+                bad_chain.rehydrate(),
+                Err(EndgameLoadError::InvalidTrick(_))
+            ),
+            "completed_tricks[1].leader != completed_tricks[0].winner() must be rejected"
+        );
+
+        // Case 4: completed_tricks[0] not led by 2C seat rejected.
+        let mut bad_first_trick: EndgameExport =
+            serde_json::from_str(&serde_json::to_string(&mid_export).unwrap()).unwrap();
+        let trick0 = &mut bad_first_trick.completed_tricks[0];
+        trick0.plays.rotate_left(1);
+        trick0.leader = trick0.plays[0].seat.clone();
+        assert!(
+            matches!(
+                bad_first_trick.rehydrate(),
+                Err(EndgameLoadError::InvalidTrick(_))
+            ),
+            "completed_tricks[0] with 2C played out of lead seat must be rejected"
+        );
     }
 
     #[test]

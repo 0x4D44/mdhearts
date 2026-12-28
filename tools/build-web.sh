@@ -47,8 +47,9 @@ if [ "$INSTALLED_WBG_VER" != "$EXPECTED_WBG_VER" ]; then
   exit 1
 fi
 
-echo "[mdhearts] Building hearts-wasm (wasm32-unknown-unknown --release)..."
-cargo build --target wasm32-unknown-unknown --release -p hearts-wasm
+echo "[mdhearts] Building hearts-wasm (wasm32-unknown-unknown --release, simd128)..."
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128" \
+  cargo build --target wasm32-unknown-unknown --release -p hearts-wasm
 
 echo "[mdhearts] Running wasm-bindgen..."
 rm -rf "$ROOT/web/pkg"

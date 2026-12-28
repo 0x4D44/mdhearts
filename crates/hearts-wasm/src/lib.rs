@@ -540,7 +540,11 @@ impl HeartsEngine {
         };
 
         let round = self.controller.match_state().round();
-        let trick_number = (round.trick_history().len() + 1).min(13);
+        let trick_number = if phase == "passing" {
+            0
+        } else {
+            (round.trick_history().len() + 1).min(13)
+        };
         let pass_submitted = match round.phase() {
             hearts_core::model::round::RoundPhase::Passing(ps) => {
                 SeatMap::from_fn(|seat| ps.submissions()[seat.index()].is_some())
@@ -1004,8 +1008,10 @@ mod tests {
             let mut engine = HeartsEngine::new_internal(Some(42), diff);
             let st = engine.build_state_dto();
             assert_eq!(st.phase, "passing");
+            assert_eq!(st.trick_number, 0);
             let st = engine.auto_pass_all_internal().expect("auto pass");
             assert_eq!(st.phase, "playing");
+            assert_eq!(st.trick_number, 1);
 
             let mut plays = 0;
             while !engine.controller.is_round_ready_for_scoring() {

@@ -48,31 +48,148 @@ function saveCardBack(id) {
 }
 
 // ── Worker RPC ────────────────────────────────────────────────────────
-const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+const MAX_WORKER_RECOVERIES = 2;
+let worker = null;
 let nextMsgId = 1;
 const pending = new Map();
+let workerEngineReady = false;
+let workerErrorCount = 0;
+let workerRecovering = false;
 
-worker.onmessage = (event) => {
-  const { id, ok, result, error } = event.data;
-  const entry = pending.get(id);
-  if (!entry) return;
-  pending.delete(id);
-  if (ok) entry.resolve(result);
-  else entry.reject(new Error(error));
-};
-
-worker.onerror = (err) => {
-  const msg = err.message || "failed to load WASM";
-  const workerErr = new Error(`Worker error: ${msg}`);
-  for (const entry of pending.values()) {
-    entry.reject(workerErr);
+function currentSeatDifficulties() {
+  const map = {};
+  for (const seat of SEATS) {
+    map[seat] =
+      ui.state?.seat_difficulties?.[seat] ||
+      $(`seat-diff-${seat}`)?.value ||
+      $("global-difficulty")?.value ||
+      "normal";
   }
-  pending.clear();
-  ui.busy = false;
-  setBanner(`Worker error: ${msg}`);
-};
+  return map;
+}
+
+async function syncEngineConfig(state, epoch, { seatDiffs, humanSeat, thinkLimitMs }) {
+  let nextState = state;
+  if (humanSeat !== undefined && nextState.human_seat !== humanSeat) {
+    nextState = await rpc("set_human_seat", { seat: humanSeat });
+    if (epoch !== ui.stateEpoch) return null;
+  }
+  if (
+    typeof thinkLimitMs === "number" &&
+    nextState.think_limit_ms !== thinkLimitMs
+  ) {
+    nextState = await rpc("set_think_limit_ms", { ms: thinkLimitMs });
+    if (epoch !== ui.stateEpoch) return null;
+  }
+  if (seatDiffs) {
+    for (const seat of SEATS) {
+      const wanted = seatDiffs[seat];
+      if (wanted && nextState.seat_difficulties?.[seat] !== wanted) {
+        nextState = await rpc("set_seat_difficulty", { seat, difficulty: wanted });
+        if (epoch !== ui.stateEpoch) return null;
+      }
+    }
+  }
+  return nextState;
+}
+
+function createWorker() {
+  const w = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+  workerEngineReady = false;
+  w.onmessage = (event) => {
+    if (w !== worker) return;
+    const { id, ok, result, error } = event.data;
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    if (ok) entry.resolve(result);
+    else entry.reject(new Error(error));
+  };
+  w.onerror = (err) => {
+    if (w !== worker) return;
+    const msg = err.message || "failed to load WASM";
+    const workerErr = new Error(`Worker error: ${msg}`);
+    worker = null;
+    workerEngineReady = false;
+    try {
+      w.terminate();
+    } catch {
+      // Ignore terminate errors on an already-terminated worker
+    }
+    for (const entry of pending.values()) {
+      entry.reject(workerErr);
+    }
+    pending.clear();
+    ui.busy = false;
+    ui.loopToken++;
+    setBanner(`Worker error: ${msg} — restarting engine…`);
+    recoverWorker(msg);
+  };
+  worker = w;
+  return w;
+}
+
+async function recoverWorker(errMsg) {
+  if (workerRecovering) return;
+  const epoch = ++ui.stateEpoch;
+  ui.loopToken++;
+  workerErrorCount++;
+  if (workerErrorCount > MAX_WORKER_RECOVERIES) {
+    ui.busy = false;
+    setBanner(`Worker error: ${errMsg} — click New Match to retry.`);
+    return;
+  }
+  workerRecovering = true;
+  ui.busy = true;
+  ui.selectedPass.clear();
+  ui.hintCards.clear();
+  ui.lastExplain = null;
+  ui.displayTrick = null;
+  ui.displayWinner = null;
+  ui.summaryDismissedRound = -1;
+
+  const prevSeatDiffs = currentSeatDifficulties();
+  const prevHumanSeat = ui.state
+    ? ui.state.human_seat
+    : $("select-mode")?.value === "watch"
+      ? null
+      : "south";
+  const prevThinkLimit = ui.state?.think_limit_ms;
+  const prevSeed = ui.state?.seed || null;
+  const diff = $("global-difficulty")?.value || "normal";
+
+  try {
+    createWorker();
+    let nextState = await rpc("init", { seed: prevSeed, difficulty: diff });
+    if (epoch !== ui.stateEpoch) return;
+    workerEngineReady = true;
+    workerErrorCount = 0;
+
+    nextState = await syncEngineConfig(nextState, epoch, {
+      seatDiffs: prevSeatDiffs,
+      humanSeat: prevHumanSeat,
+      thinkLimitMs: prevThinkLimit,
+    });
+    if (!nextState || epoch !== ui.stateEpoch) return;
+
+    applyState(nextState);
+    ui.busy = false;
+    render();
+    setBanner(`Engine restarted after worker error (${errMsg})`);
+    pumpBots();
+  } catch (e) {
+    if (epoch === ui.stateEpoch) {
+      ui.busy = false;
+      render();
+      setBanner(`Worker recovery failed: ${e.message}`);
+    }
+  } finally {
+    workerRecovering = false;
+  }
+}
 
 function rpc(cmd, args = {}) {
+  if (!worker) createWorker();
   return new Promise((resolve, reject) => {
     const id = nextMsgId++;
     pending.set(id, { resolve, reject });
@@ -94,6 +211,7 @@ const ui = {
   displayTrick: null, // holds completed 4-card trick briefly so user sees it
   displayWinner: null,
   lastExplain: null,
+  lastTurnKey: null,
   summaryDismissedRound: -1,
   loopToken: 0,
   stateEpoch: 0,
@@ -160,7 +278,10 @@ function render() {
   if (!st) return;
 
   // Topbar pills
-  $("pill-round").textContent = `Round ${st.round_number} · Trick ${st.trick_number}/13`;
+  $("pill-round").textContent =
+    st.phase === "passing"
+      ? `Round ${st.round_number} · Passing`
+      : `Round ${st.round_number} · Trick ${st.trick_number}/13`;
   $("pill-pass").textContent = `Pass: ${st.passing_direction}`;
   const hp = $("pill-hearts");
   hp.textContent = st.hearts_broken ? "♥ Hearts Broken" : "Hearts Unbroken";
@@ -278,6 +399,32 @@ function render() {
     }
   }
 
+  // Sync Move Evaluator seat dropdown with active turn and annotate non-turn seats
+  const evalSeat = $("eval-seat");
+  if (evalSeat) {
+    for (const opt of evalSeat.options) {
+      const seat = opt.value;
+      const base = SEAT_LABEL[seat] || seat;
+      if (st.phase === "playing") {
+        opt.textContent =
+          seat === st.expected_to_play ? `${base} (to play)` : `${base} (waiting)`;
+      } else {
+        opt.textContent = base;
+      }
+    }
+    if (st.phase === "playing") {
+      const turnKey = `${st.seed}:${st.round_number}:${st.trick_number}:${st.current_trick.length}:${st.expected_to_play}`;
+      if (turnKey !== ui.lastTurnKey) {
+        ui.lastTurnKey = turnKey;
+        if (document.activeElement !== evalSeat) {
+          evalSeat.value = st.expected_to_play;
+        }
+      }
+    } else {
+      ui.lastTurnKey = null;
+    }
+  }
+
   // Inspector panels
   renderExplain(ui.lastExplain || st.last_bot_explain);
   renderTracker(st);
@@ -344,7 +491,7 @@ function renderActionBar(st) {
       hintBtn.className = "btn gold";
       hintBtn.textContent = "AI Pass Hint";
       hintBtn.disabled = ui.busy;
-      hintBtn.addEventListener("click", onPassHint);
+      hintBtn.addEventListener("click", () => onPassHint("south"));
       bar.appendChild(hintBtn);
     } else if (st.human_seat === null) {
       const playPause = document.createElement("button");
@@ -438,7 +585,11 @@ function renderExplain(exp) {
   `;
 
   if (!exp.candidates || exp.candidates.length === 0) {
-    wrap.innerHTML = '<div class="parts-line">No legal candidates for this seat right now.</div>';
+    if (ui.state?.phase === "playing" && exp.seat !== ui.state.expected_to_play) {
+      wrap.innerHTML = `<div class="parts-line">No legal candidates for ${SEAT_LABEL[exp.seat]} — it is ${SEAT_LABEL[ui.state.expected_to_play]}'s turn to play.</div>`;
+    } else {
+      wrap.innerHTML = '<div class="parts-line">No legal candidates for this seat right now.</div>';
+    }
   } else {
     const hasParts = exp.candidates.some((c) => c.parts);
     const rows = exp.candidates
@@ -684,18 +835,28 @@ function togglePassCard(code) {
   render();
 }
 
-async function onPassHint() {
-  if (ui.busy) return;
+async function onPassHint(seat = "south") {
+  if (ui.busy || !ui.state || ui.state.phase !== "passing") return;
+  if (ui.state.pass_submitted?.[seat]) {
+    setBanner(`${SEAT_LABEL[seat]} has already submitted a pass.`);
+    return;
+  }
   const epoch = ui.stateEpoch;
   ui.busy = true;
   render();
-  setBanner("Computing pass hint…", true);
+  setBanner(`Computing pass hint for ${SEAT_LABEL[seat]}…`, true);
   let errMsg = null;
+  let hintMsg = null;
   try {
-    const cards = await rpc("suggest_pass", { seat: "south" });
+    const cards = await rpc("suggest_pass", { seat });
     if (epoch !== ui.stateEpoch) return;
-    ui.selectedPass = new Set(cards);
-    ui.hintCards = new Set(cards);
+    if (ui.state.human_seat === "south" && seat === "south") {
+      ui.selectedPass = new Set(cards);
+      ui.hintCards = new Set(cards);
+    } else {
+      ui.hintCards = seat === "south" ? new Set(cards) : new Set();
+      hintMsg = `${SEAT_LABEL[seat]} pass hint: ${cards.join(", ")}`;
+    }
   } catch (e) {
     if (epoch === ui.stateEpoch) errMsg = `Pass hint error: ${e.message}`;
   } finally {
@@ -703,6 +864,7 @@ async function onPassHint() {
       ui.busy = false;
       render();
       if (errMsg) setBanner(errMsg);
+      else if (hintMsg) setBanner(hintMsg);
       pumpBots();
     }
   }
@@ -922,12 +1084,30 @@ async function startNewMatch(seed) {
   ui.selectedPass.clear();
   ui.hintCards.clear();
   ui.lastExplain = null;
+  ui.lastTurnKey = null;
   ui.displayTrick = null;
   ui.displayWinner = null;
+  workerErrorCount = 0;
+
+  const seatDiffs = currentSeatDifficulties();
+  const prevHumanSeat = ui.state
+    ? ui.state.human_seat
+    : $("select-mode")?.value === "watch"
+      ? null
+      : "south";
+  const prevThinkLimit = ui.state?.think_limit_ms;
   const diff = $("global-difficulty").value;
+  const cmd = workerEngineReady ? "new_match" : "init";
   try {
-    const nextState = await rpc("new_match", { seed, difficulty: diff });
+    let nextState = await rpc(cmd, { seed, difficulty: diff });
     if (epoch !== ui.stateEpoch) return;
+    workerEngineReady = true;
+    nextState = await syncEngineConfig(nextState, epoch, {
+      seatDiffs,
+      humanSeat: cmd === "init" ? prevHumanSeat : undefined,
+      thinkLimitMs: cmd === "init" ? prevThinkLimit : undefined,
+    });
+    if (!nextState || epoch !== ui.stateEpoch) return;
     applyState(nextState);
   } catch (e) {
     if (epoch === ui.stateEpoch) {
@@ -948,7 +1128,7 @@ async function startNewMatch(seed) {
 async function runEvaluate(seat, diffOverride) {
   if (ui.busy || !ui.state) return;
   if (ui.state.phase === "passing") {
-    if (seat === "south" && !ui.state.pass_submitted?.south) await onPassHint();
+    await onPassHint(seat);
     return;
   }
   if (ui.state.phase !== "playing") return;
@@ -1020,8 +1200,17 @@ function wireEvents() {
   $("btn-new-match").addEventListener("click", () => startNewMatch(null));
 
   $("btn-hint").addEventListener("click", () => {
-    const seat = ui.state?.human_seat || ui.state?.expected_to_play || "south";
-    const diff = $("eval-diff").value || $("global-difficulty").value;
+    const st = ui.state;
+    if (!st) return;
+    let seat;
+    if (st.phase === "playing") {
+      seat = st.expected_to_play || st.human_seat || "south";
+    } else if (st.phase === "passing") {
+      seat = st.human_seat || $("eval-seat").value || "south";
+    } else {
+      return;
+    }
+    const diff = $("eval-diff").value || null;
     $("eval-seat").value = seat;
     runEvaluate(seat, diff);
   });
@@ -1257,7 +1446,10 @@ async function boot() {
   const initialDiff = diffSelect?.value || "normal";
   const epoch = ui.stateEpoch;
   try {
+    createWorker();
     const initState = await rpc("init", { difficulty: initialDiff });
+    workerEngineReady = true;
+    workerErrorCount = 0;
     const weightsPromise = rpc("weights_info")
       .then((weights) => {
         $("weights-pre").textContent = `Normal:\n${weights.normal}\n\nHard:\n${weights.hard}`;

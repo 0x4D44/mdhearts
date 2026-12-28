@@ -46,7 +46,10 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromRect, PAINTSTRUCT,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
     IWICFormatConverter, IWICImagingFactory, IWICStream, WICBitmapDitherTypeNone,
@@ -669,6 +672,7 @@ struct ThinkingState {
     started_at: Instant,
     deadline: Option<Instant>,
     cancel: Arc<AtomicBool>,
+    timed_out_by_ui: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     rx: mpsc::Receiver<BotThinkResult>,
     timed_out: bool,
@@ -699,22 +703,24 @@ impl TimeoutBanner {
 fn spawn_bot_worker(
     request: BotThinkRequest,
     cancel: Arc<AtomicBool>,
+    timed_out_by_ui: Arc<AtomicBool>,
     tx: mpsc::Sender<BotThinkResult>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || run_bot_worker(request, cancel, tx, None))
+    thread::spawn(move || run_bot_worker(request, cancel, timed_out_by_ui, tx, None))
 }
 
 #[cfg(test)]
 fn spawn_bot_worker_with_deadline_and_sink(
     request: BotThinkRequest,
     cancel: Arc<AtomicBool>,
+    timed_out_by_ui: Arc<AtomicBool>,
     tx: mpsc::Sender<BotThinkResult>,
     deadline_override: Option<Instant>,
     test_sink: Arc<crate::telemetry::TelemetrySink>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         crate::telemetry::hard::with_scoped_sink(test_sink, || {
-            run_bot_worker(request, cancel, tx, deadline_override);
+            run_bot_worker(request, cancel, timed_out_by_ui, tx, deadline_override);
         });
     })
 }
@@ -722,6 +728,7 @@ fn spawn_bot_worker_with_deadline_and_sink(
 fn run_bot_worker(
     request: BotThinkRequest,
     cancel: Arc<AtomicBool>,
+    timed_out_by_ui: Arc<AtomicBool>,
     tx: mpsc::Sender<BotThinkResult>,
     deadline_override: Option<Instant>,
 ) {
@@ -773,13 +780,21 @@ fn run_bot_worker(
             }
         };
     }
-    let cancelled = cancel.load(Ordering::Relaxed);
+    let cancelled = cancel.load(Ordering::Acquire);
+    let ui_timed_out = timed_out_by_ui.load(Ordering::Acquire);
+    let user_cancelled = cancelled && !ui_timed_out;
     let elapsed = start.elapsed();
-    let timed_out = !cancelled
-        && (deadline.is_some_and(|d| Instant::now() >= d)
-            || (!config.max_duration.is_zero() && elapsed >= config.max_duration));
+    let timed_out = ui_timed_out
+        || (!user_cancelled
+            && (deadline.is_some_and(|d| Instant::now() >= d)
+                || (!config.max_duration.is_zero() && elapsed >= config.max_duration)));
     let mut used_fallback = false;
-    if choice.is_none() && !cancelled {
+    if ui_timed_out {
+        // The UI thread already applied timeout fallback before cancelling the worker;
+        // record the same fallback label in telemetry without duplicating work.
+        used_fallback = true;
+        fallback_label = Some(config.fallback.label());
+    } else if choice.is_none() && !cancelled {
         used_fallback = true;
         match config.fallback {
             TimeoutFallback::HeuristicBest => {
@@ -1018,6 +1033,7 @@ impl AppState {
         };
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let timed_out_by_ui = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
         let deadline = if request.config.max_duration.is_zero() {
             None
@@ -1026,7 +1042,8 @@ impl AppState {
         };
         let limit_duration = request.config.max_duration;
         let worker_cancel = Arc::clone(&cancel);
-        let handle = spawn_bot_worker(request, worker_cancel, tx);
+        let worker_timed_out_by_ui = Arc::clone(&timed_out_by_ui);
+        let handle = spawn_bot_worker(request, worker_cancel, worker_timed_out_by_ui, tx);
         let limit_desc = if limit_duration.is_zero() {
             "unlimited".to_string()
         } else {
@@ -1041,6 +1058,7 @@ impl AppState {
             started_at: start,
             deadline,
             cancel,
+            timed_out_by_ui,
             handle: Some(handle),
             rx,
             timed_out: false,
@@ -1097,7 +1115,8 @@ impl AppState {
                         .unwrap_or(false);
                     if timed_out && !thinking.timed_out {
                         thinking.timed_out = true;
-                        thinking.cancel.store(true, Ordering::Relaxed);
+                        thinking.timed_out_by_ui.store(true, Ordering::Release);
+                        thinking.cancel.store(true, Ordering::Release);
                         self.apply_timeout_fallback(hwnd, thinking.seat);
                         // Drop receiver so the worker notices cancellation.
                         return;
@@ -4646,14 +4665,28 @@ fn restore_window_placement(hwnd: HWND) {
 fn clamp_rect_to_work_area(rect: &mut RECT) {
     unsafe {
         let mut work = RECT::default();
-        let ok = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut work as *mut RECT).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok();
-        if !ok {
+        let mut have_work = false;
+        let hmon = MonitorFromRect(std::ptr::from_ref(rect), MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_invalid() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                work = mi.rcWork;
+                have_work = true;
+            }
+        }
+        if !have_work {
+            have_work = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok();
+        }
+        if !have_work {
             work.left = 0;
             work.top = 0;
             work.right = GetSystemMetrics(SM_CXSCREEN);
@@ -6253,6 +6286,7 @@ mod worker_tests {
         request.config.fallback = TimeoutFallback::FirstLegal;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let timed_out_by_ui = Arc::new(AtomicBool::new(false));
         let expired = Instant::now()
             .checked_sub(Duration::from_millis(1))
             .unwrap_or_else(Instant::now);
@@ -6260,6 +6294,7 @@ mod worker_tests {
         let handle = spawn_bot_worker_with_deadline_and_sink(
             request,
             cancel,
+            timed_out_by_ui,
             tx,
             Some(expired),
             Arc::clone(&sink),
@@ -6295,9 +6330,16 @@ mod worker_tests {
         request.config.fallback = TimeoutFallback::FirstLegal;
 
         let cancel = Arc::new(AtomicBool::new(true));
+        let timed_out_by_ui = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let handle =
-            spawn_bot_worker_with_deadline_and_sink(request, cancel, tx, None, Arc::clone(&sink));
+        let handle = spawn_bot_worker_with_deadline_and_sink(
+            request,
+            cancel,
+            timed_out_by_ui,
+            tx,
+            None,
+            Arc::clone(&sink),
+        );
         let result = rx.recv().expect("worker result");
         handle.join().expect("join worker thread");
         assert!(
@@ -6313,6 +6355,49 @@ mod worker_tests {
         let last = records.last().expect("post decision record");
         assert_eq!(last.timed_out, Some(false));
         assert_eq!(last.fallback, None);
+    }
+
+    #[test]
+    fn spawn_worker_ui_timeout_cancel_logs_timed_out_and_fallback() {
+        let sink = crate::telemetry::hard::new_scoped_sink();
+        let (controller, seat) = setup_mid_trick_bot(424242);
+        let mut request = crate::telemetry::hard::with_scoped_sink(Arc::clone(&sink), || {
+            controller
+                .prepare_bot_think(seat)
+                .expect("prepare bot think request")
+        });
+        assert!(
+            !request.enforce_two,
+            "trick-1 lead must already be played so planner checks cancel"
+        );
+        request.config.max_duration = Duration::from_secs(5);
+        request.config.fallback = TimeoutFallback::HeuristicBest;
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let timed_out_by_ui = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        let handle = spawn_bot_worker_with_deadline_and_sink(
+            request,
+            cancel,
+            timed_out_by_ui,
+            tx,
+            None,
+            Arc::clone(&sink),
+        );
+        let result = rx.recv().expect("worker result");
+        handle.join().expect("join worker thread");
+        assert!(
+            result.timed_out,
+            "UI-timeout cancellation must record timed_out: true"
+        );
+
+        let records = sink.snapshot();
+        let last = records.last().expect("post decision record");
+        assert_eq!(last.timed_out, Some(true));
+        assert_eq!(
+            last.fallback.as_deref(),
+            Some(TimeoutFallback::HeuristicBest.label())
+        );
     }
 
     #[test]
