@@ -31,6 +31,17 @@ const QS_MASK: u64 = 1u64 << QS_BIT;
 const SPADE_GUARDS_MASK: u64 = SUIT_MASKS[Suit::Spades as usize] & !QS_MASK;
 // Mild post-pass minor-suit void potential (in nats) for Joint Energy Metropolis on passing rounds.
 const POST_PASS_MINOR_VOID_NATS: f32 = 2.0;
+
+/// Joint-energy bonus (nats) for an opponent having run dry in a suit they already followed.
+/// Per-card BeliefNet marginals cannot express "all of this suit is gone", so without it the
+/// sampler deals 15% voids where real play shows 20-22% (seeds `23000..23400`).
+const RAN_DRY_NATS: f32 = 0.8;
+
+/// Share of the BeliefNet-attenuated Rule-2 slough evidence on Q♠ handed back to the sampler.
+const SLOUGH_QS_RESTORE: f32 = 0.5;
+
+/// Rule-8 likelihood of holding Q♠ after following below it under K♠/A♠.
+const RULE8_QS_FACTOR: f32 = 0.08;
 // Default log-linear blend weight alpha in [0.0, 1.0] for BeliefNet v2 inside WorldSampler:
 // combined_log_w = (1 - alpha) * (base_tracker_log_w + inc_r12_log_w) + alpha * nn_log_prob + inc_r89_log_w.
 // BeliefNet v2 ingests current-trick R1/R2 clues ([172..220]), so R1/R2 blend at (1 - alpha), while
@@ -523,6 +534,8 @@ pub struct UnseenTracker {
     // can undo ONLY Rule-2 suppression without wiping Rule 1/3/4/5/8 or private pass signals).
     rule2_qs_factor: [f32; 4],
     rule2_high_heart_factor: [f32; 4],
+    // Seat followed below Q♠ under K♠/A♠ on a completed trick while Q♠ was still unseen (Rule 8)
+    ducked_under_high_spade: [bool; 4],
     // Moon attempt state per seat (strictly public opponent inference)
     moon: [MoonState; 4],
     // Penalty points taken per seat this round (public information)
@@ -566,6 +579,7 @@ impl Clone for UnseenTracker {
             soft_weights: self.soft_weights,
             rule2_qs_factor: self.rule2_qs_factor,
             rule2_high_heart_factor: self.rule2_high_heart_factor,
+            ducked_under_high_spade: self.ducked_under_high_spade,
             moon: self.moon,
             penalties_taken: self.penalties_taken,
             non_qs_penalties_taken: self.non_qs_penalties_taken,
@@ -611,6 +625,7 @@ impl UnseenTracker {
             soft_weights: [[[1.0; RANK_COUNT]; SUIT_COUNT]; 4],
             rule2_qs_factor: [1.0; 4],
             rule2_high_heart_factor: [1.0; 4],
+            ducked_under_high_spade: [false; 4],
             moon: [MoonState::Inactive; 4],
             penalties_taken: [0; 4],
             non_qs_penalties_taken: [0; 4],
@@ -692,6 +707,7 @@ impl UnseenTracker {
         self.soft_weights = [[[1.0; RANK_COUNT]; SUIT_COUNT]; 4];
         self.rule2_qs_factor = [1.0; 4];
         self.rule2_high_heart_factor = [1.0; 4];
+        self.ducked_under_high_spade = [false; 4];
         self.moon = [MoonState::Inactive; 4];
         self.penalties_taken = [0; 4];
         self.non_qs_penalties_taken = [0; 4];
@@ -1296,7 +1312,9 @@ impl UnseenTracker {
 
                         if rule8_missed_qs {
                             let idx = seat.index();
-                            dirty_beliefs[idx] |= self.scale_soft_weight_raw(seat, qs, 0.08);
+                            self.ducked_under_high_spade[idx] = true;
+                            dirty_beliefs[idx] |=
+                                self.scale_soft_weight_raw(seat, qs, RULE8_QS_FACTOR);
                             any_soft_update = true;
                             if !dirty_before {
                                 for rank in Rank::ORDERED {
@@ -1887,7 +1905,12 @@ impl UnseenTracker {
 
                             if slot < 3 {
                                 if rule8_missed_qs {
-                                    scale_slot_card(&mut weights, slot as usize, qs, 0.08);
+                                    scale_slot_card(
+                                        &mut weights,
+                                        slot as usize,
+                                        qs,
+                                        RULE8_QS_FACTOR,
+                                    );
                                     let inter_factor = if dirty_before { 0.25 } else { 0.35 };
                                     for rank in Rank::ORDERED {
                                         let rv = rank.value();
@@ -1997,6 +2020,21 @@ impl UnseenTracker {
             // uniformly at `(1 - alpha)` to eliminate double-counting. Play-order-dependent Rules
             // 8 & 9 (`prev_win` before seat's turn, `dirty_before`, and skipped-rank intervals) are
             // not directly represented in BeliefNet v2's inputs and stay at full weight (`1.0`).
+            // Completed-trick Q♠ evidence BeliefNet v2 has no input for: hand back the `alpha` share
+            // that `(1 - alpha)` strips from Rule 8 (in full) and Rule 2 (`SLOUGH_QS_RESTORE`).
+            // Current-trick plays only ever enter `weights`, so nothing is counted twice.
+            let qs_restore: [f32; 3] = array::from_fn(|slot| {
+                let seat = opponents[slot];
+                if self.is_dynamic_moon_shooter(seat) {
+                    return 0.0;
+                }
+                let duck = if self.ducked_under_high_spade[seat.index()] {
+                    RULE8_QS_FACTOR.ln()
+                } else {
+                    0.0
+                };
+                nn_alpha * (duck + SLOUGH_QS_RESTORE * self.rule2_qs_factor[seat.index()].ln())
+            });
             for b in 0..52 {
                 let has_nn = (opp_unseen_mask & (1u64 << b)) != 0;
                 let mut max_log = f32::NEG_INFINITY;
@@ -2014,10 +2052,11 @@ impl UnseenTracker {
                     } else {
                         0.0
                     };
+                    let restore = if b == QS_BIT { qs_restore[slot] } else { 0.0 };
                     let combined_log = if has_nn {
                         let nn_lp = nn_log_probs[slot_to_rel[slot]][b];
                         if nn_lp.is_finite() {
-                            one_minus_alpha * r12_log_w + nn_alpha * nn_lp + inc_r89_log_w
+                            one_minus_alpha * r12_log_w + nn_alpha * nn_lp + inc_r89_log_w + restore
                         } else {
                             tw.ln()
                         }
@@ -2658,9 +2697,20 @@ impl<'a> WorldSampler<'a> {
         false
     }
 
+    /// Joint log-energy of one opponent hand; `full_mask` is remaining plus already-played cards.
     #[inline]
-    fn post_pass_energy(&self, slot: usize, full_mask: u64) -> f32 {
+    fn joint_hand_energy(&self, slot: usize, full_mask: u64) -> f32 {
         let mut e = 0.0f32;
+        // 0. Ran dry in a suit they started with (every round, including Hold).
+        let remaining = full_mask & !self.opp_played_masks[slot];
+        for &suit_mask in &SUIT_MASKS {
+            if (remaining & suit_mask) == 0 && (full_mask & suit_mask) != 0 {
+                e += RAN_DRY_NATS;
+            }
+        }
+        if !self.has_passes_this_round {
+            return e;
+        }
         // 1. Mild minor-suit void potential on Clubs and Diamonds.
         if (full_mask & CLUBS_MASK) == 0 {
             e += POST_PASS_MINOR_VOID_NATS;
@@ -2698,15 +2748,14 @@ impl<'a> WorldSampler<'a> {
     }
 
     /// Exact reversible Create-Void <-> Break-Void Metropolis-Hastings cluster proposal
-    /// on minor suits (Clubs / Diamonds) for post-pass joint energy sampling.
+    /// on minor suits (Clubs / Diamonds) for joint energy sampling.
     fn metropolis_void_cluster_step(&self, rng: &mut impl Rng, rem: &mut [u64; 3]) {
         let a = rng.gen_range(0..3);
         let b = (a + 1 + rng.gen_range(0..2)) % 3;
         let s = rng.gen_range(0..2); // 0 = Clubs, 1 = Diamonds
         let suit_mask = SUIT_MASKS[s];
 
-        if (self.opp_played_masks[a] & suit_mask) != 0
-            || (self.opp_void_mask[a] & (1u8 << s)) != 0
+        if (self.opp_void_mask[a] & (1u8 << s)) != 0
             || (self.locked_masks[a] & suit_mask) != 0
             || (self.opp_void_mask[b] & (1u8 << s)) != 0
         {
@@ -2743,10 +2792,10 @@ impl<'a> WorldSampler<'a> {
                 - (sum_log_weights(&self.log_weights[a], move_a_to_b)
                     + sum_log_weights(&self.log_weights[b], move_b_to_a));
 
-            let e_cur = self.post_pass_energy(a, rem[a] | self.opp_played_masks[a])
-                + self.post_pass_energy(b, rem[b] | self.opp_played_masks[b]);
-            let e_new = self.post_pass_energy(a, new_a | self.opp_played_masks[a])
-                + self.post_pass_energy(b, new_b | self.opp_played_masks[b]);
+            let e_cur = self.joint_hand_energy(a, rem[a] | self.opp_played_masks[a])
+                + self.joint_hand_energy(b, rem[b] | self.opp_played_masks[b]);
+            let e_new = self.joint_hand_energy(a, new_a | self.opp_played_masks[a])
+                + self.joint_hand_energy(b, new_b | self.opp_played_masks[b]);
 
             let log_alpha = d_log_w + (e_new - e_cur) + log_hastings;
             if log_alpha >= 0.0 || rng.r#gen::<f32>().max(1e-30).ln() < log_alpha {
@@ -2770,10 +2819,10 @@ impl<'a> WorldSampler<'a> {
                 - (sum_log_weights(&self.log_weights[a], move_a_to_b)
                     + sum_log_weights(&self.log_weights[b], move_b_to_a));
 
-            let e_cur = self.post_pass_energy(a, rem[a] | self.opp_played_masks[a])
-                + self.post_pass_energy(b, rem[b] | self.opp_played_masks[b]);
-            let e_new = self.post_pass_energy(a, new_a | self.opp_played_masks[a])
-                + self.post_pass_energy(b, new_b | self.opp_played_masks[b]);
+            let e_cur = self.joint_hand_energy(a, rem[a] | self.opp_played_masks[a])
+                + self.joint_hand_energy(b, rem[b] | self.opp_played_masks[b]);
+            let e_new = self.joint_hand_energy(a, new_a | self.opp_played_masks[a])
+                + self.joint_hand_energy(b, new_b | self.opp_played_masks[b]);
 
             let log_alpha = d_log_w + (e_new - e_cur) + log_hastings;
             if log_alpha >= 0.0 || rng.r#gen::<f32>().max(1e-30).ln() < log_alpha {
@@ -2784,6 +2833,8 @@ impl<'a> WorldSampler<'a> {
     }
 
     fn metropolis_refine_fast(&self, rng: &mut impl Rng, rem: &mut [u64; 3]) {
+        // Extra swaps and void-cluster moves target pass-made voids; Hold rounds keep the lighter
+        // schedule and still weigh every swap by `joint_hand_energy`.
         let use_post_pass = self.use_belief_weights && self.has_passes_this_round;
         let swaps = if use_post_pass {
             self.cards_needed.clamp(24, 48)
@@ -2815,19 +2866,15 @@ impl<'a> WorldSampler<'a> {
             }
             let accept = if !self.use_belief_weights {
                 true
-            } else if !use_post_pass {
-                let w_cur = self.weights[i][ba] * self.weights[j][bb];
-                let w_new = self.weights[j][ba] * self.weights[i][bb];
-                w_new >= w_cur || rng.r#gen::<f32>() * w_cur < w_new
             } else {
                 let new_i = (rem[i] ^ ma) | mb;
                 let new_j = (rem[j] ^ mb) | ma;
                 let d_log_w = (self.log_weights[j][ba] + self.log_weights[i][bb])
                     - (self.log_weights[i][ba] + self.log_weights[j][bb]);
-                let e_cur = self.post_pass_energy(i, rem[i] | self.opp_played_masks[i])
-                    + self.post_pass_energy(j, rem[j] | self.opp_played_masks[j]);
-                let e_new = self.post_pass_energy(i, new_i | self.opp_played_masks[i])
-                    + self.post_pass_energy(j, new_j | self.opp_played_masks[j]);
+                let e_cur = self.joint_hand_energy(i, rem[i] | self.opp_played_masks[i])
+                    + self.joint_hand_energy(j, rem[j] | self.opp_played_masks[j]);
+                let e_new = self.joint_hand_energy(i, new_i | self.opp_played_masks[i])
+                    + self.joint_hand_energy(j, new_j | self.opp_played_masks[j]);
                 let log_alpha = d_log_w + (e_new - e_cur);
                 log_alpha >= 0.0 || rng.r#gen::<f32>().max(1e-30).ln() < log_alpha
             };
@@ -2984,6 +3031,9 @@ impl<'a> WorldSampler<'a> {
 #[cfg(test)]
 mod tests {
     use super::UnseenTracker;
+    use super::{
+        CLUBS_MASK, DIAMONDS_MASK, POST_PASS_MINOR_VOID_NATS, QS_BIT, RAN_DRY_NATS, RULE8_QS_FACTOR,
+    };
     use hearts_core::model::card::Card;
     use hearts_core::model::deck::Deck;
     use hearts_core::model::passing::PassingDirection;
@@ -4094,7 +4144,7 @@ mod tests {
     }
 
     #[test]
-    fn r8_incremental_rule8_ks_parity_and_forced_qs_post_pass_energy() {
+    fn r8_incremental_rule8_ks_parity_and_forced_qs_joint_hand_energy() {
         use hearts_core::model::hand::Hand;
         use hearts_core::model::passing::PassingDirection;
         use hearts_core::model::round::RoundPhase;
@@ -4183,8 +4233,8 @@ mod tests {
         let bare_qs_mask = super::QS_MASK
             | (1u64 << super::card_bit_index(Card::new(Rank::Two, Suit::Clubs)))
             | (1u64 << super::card_bit_index(Card::new(Rank::Two, Suit::Diamonds)));
-        let e_west = sampler_forced.post_pass_energy(west_slot, bare_qs_mask);
-        let e_north = sampler_forced.post_pass_energy(north_slot, bare_qs_mask);
+        let e_west = sampler_forced.joint_hand_energy(west_slot, bare_qs_mask);
+        let e_north = sampler_forced.joint_hand_energy(north_slot, bare_qs_mask);
         assert!(
             e_west.abs() < 1e-6,
             "forced Q♠ pass target must have 0 bare-Q♠ energy penalty, got {e_west}"
@@ -4554,5 +4604,167 @@ mod tests {
             legacy_smp.has_passes_this_round,
             "WorldSampler must infer has_passes_this_round from PassingDirection::requires_selection()"
         );
+    }
+
+    /// Autoplay seeded hands with the Normal bot until `stop` accepts a mid-round position.
+    fn autoplay_until(
+        seeds: std::ops::Range<u64>,
+        dir: PassingDirection,
+        stop: impl Fn(&crate::bot::BotContext<'_>) -> bool,
+    ) -> crate::controller::GameController {
+        use crate::bot::{BotDifficulty, PlayPlanner};
+        for seed in seeds {
+            let mut ctrl = crate::controller::GameController::new_with_seed_and_direction(
+                Some(seed),
+                PlayerPosition::North,
+                dir,
+            );
+            ctrl.set_bot_difficulty(BotDifficulty::NormalHeuristic);
+            if ctrl.in_passing_phase() {
+                for seat in PlayerPosition::LOOP {
+                    let pick = ctrl.simple_pass_for(seat).unwrap();
+                    ctrl.submit_pass(seat, pick).unwrap();
+                }
+                ctrl.resolve_passes().unwrap();
+            }
+            for _ in 0..44 {
+                let seat = ctrl.expected_to_play();
+                if stop(&ctrl.bot_context(seat)) {
+                    return ctrl;
+                }
+                let legal = ctrl.legal_moves(seat);
+                let card = PlayPlanner::choose(&legal, &ctrl.bot_context(seat)).unwrap();
+                ctrl.play(seat, card).unwrap();
+            }
+        }
+        panic!("no seed reached the wanted position");
+    }
+
+    #[test]
+    fn r11_completed_duck_under_high_spade_keeps_full_weight_and_never_peeks() {
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        // First moment after a completed duck: next trick not started, Q♠ hidden from the mover.
+        let ducker = |ctx: &crate::bot::BotContext<'_>| {
+            PlayerPosition::LOOP.iter().copied().find(|&s| {
+                s != ctx.seat
+                    && ctx.tracker.ducked_under_high_spade[s.index()]
+                    && !ctx.tracker.is_void(s, Suit::Spades)
+                    && !ctx.tracker.is_dynamic_moon_shooter(s)
+            })
+        };
+        let ctrl = autoplay_until(0..400, PassingDirection::Hold, |ctx| {
+            ctx.round.current_trick().plays().is_empty()
+                && ctx.tracker.is_unseen(qs)
+                && !ctx.round.hand(ctx.seat).contains(qs)
+                && ducker(ctx).is_some()
+        });
+        let seat = ctrl.expected_to_play();
+        let ctx = ctrl.bot_context(seat);
+        let duck = ducker(&ctx).unwrap();
+        let alpha = 0.75f32;
+        let log_w = |t: &UnseenTracker, r: &RoundState| {
+            let sampler = t.world_sampler_with_nn_alpha(seat, r, alpha);
+            let slot = sampler.seat_to_opp_slot[duck.index()] as usize;
+            sampler.log_weights[slot][QS_BIT]
+        };
+
+        let mut forgetful = ctx.tracker.clone();
+        forgetful.ducked_under_high_spade = [false; 4];
+        let kept = log_w(ctx.tracker, ctx.round);
+        let delta = kept - log_w(&forgetful, ctx.round);
+        assert!(
+            (delta - alpha * RULE8_QS_FACTOR.ln()).abs() < 1e-4,
+            "completed duck must regain exactly the BeliefNet-attenuated share, got {delta}"
+        );
+
+        // Hidden hands must not matter: swap two opponents' cards, weights stay identical.
+        let mut hands = PlayerPosition::LOOP.map(|s| ctx.round.hand(s).clone());
+        hands.swap(seat.next().index(), seat.previous().index());
+        let swapped = RoundState::from_hands_with_state(
+            hands,
+            ctx.round.starting_player(),
+            PassingDirection::Hold,
+            hearts_core::model::round::RoundPhase::Playing,
+            ctx.round.current_trick().clone(),
+            ctx.round.trick_history().to_vec(),
+            ctx.round.hearts_broken(),
+        );
+        let mut replayed = UnseenTracker::new();
+        replayed.reset_for_round(&swapped);
+        assert_eq!(
+            replayed.ducked_under_high_spade, ctx.tracker.ducked_under_high_spade,
+            "replaying history must rebuild the live flags"
+        );
+        assert_eq!(kept.to_bits(), log_w(&replayed, &swapped).to_bits());
+
+        replayed.reset_for_round(&RoundState::deal(
+            &hearts_core::model::deck::Deck::shuffled_with_seed(1),
+            PlayerPosition::North,
+            PassingDirection::Hold,
+        ));
+        assert_eq!(replayed.ducked_under_high_spade, [false; 4]);
+    }
+
+    #[test]
+    fn r11_current_trick_duck_is_not_double_counted() {
+        let qs = Card::new(Rank::Queen, Suit::Spades);
+        let ducked_now = |ctx: &crate::bot::BotContext<'_>| {
+            let plays = ctx.round.current_trick().plays();
+            (plays.len() == 2
+                && plays[0].card.suit == Suit::Spades
+                && plays[0].card.rank >= Rank::King
+                && plays[1].card.suit == Suit::Spades
+                && plays[1].card.rank < Rank::Queen)
+                .then(|| plays[1].position)
+        };
+        let ctrl = autoplay_until(0..2000, PassingDirection::Hold, |ctx| {
+            ducked_now(ctx).is_some_and(|s| !ctx.tracker.ducked_under_high_spade[s.index()])
+                && ctx.tracker.is_unseen(qs)
+                && !ctx.round.hand(ctx.seat).contains(qs)
+                && !ctx.tracker.is_moon_defense_active()
+        });
+        let ctx = ctrl.bot_context(ctrl.expected_to_play());
+        let duck = ducked_now(&ctx).unwrap();
+        assert!(!ctx.tracker.ducked_under_high_spade[duck.index()]);
+        let mut flagged = ctx.tracker.clone();
+        flagged.ducked_under_high_spade[duck.index()] = true;
+        let log_w = |t: &UnseenTracker| {
+            let sampler = t.world_sampler_with_nn_alpha(ctx.seat, ctx.round, 0.75);
+            let slot = sampler.seat_to_opp_slot[duck.index()] as usize;
+            sampler.log_weights[slot][QS_BIT]
+        };
+        assert!(
+            log_w(ctx.tracker) > log_w(&flagged) + 1.0,
+            "a live duck is already at full weight and must not also draw the completed-trick share"
+        );
+    }
+
+    #[test]
+    fn r11_ran_dry_energy_rewards_only_suits_already_followed() {
+        let ctrl = autoplay_until(3..4, PassingDirection::Hold, |ctx| {
+            ctx.round.trick_history().len() == 2
+        });
+        let ctx = ctrl.bot_context(ctrl.expected_to_play());
+        let mut sampler = ctx
+            .tracker
+            .world_sampler_with_nn_alpha(ctx.seat, ctx.round, 0.75);
+        let four_suits = (1u64 << 5) | (1u64 << 18) | (1u64 << 31) | (1u64 << 44);
+        sampler.opp_played_masks[0] = 1u64 << 3; // followed Clubs once
+        let played = sampler.opp_played_masks[0];
+
+        let holding_all = sampler.joint_hand_energy(0, played | four_suits);
+        let dry_clubs = sampler.joint_hand_energy(0, played | (four_suits & !CLUBS_MASK));
+        let never_had_diamonds =
+            sampler.joint_hand_energy(0, played | (four_suits & !DIAMONDS_MASK));
+        assert_eq!(holding_all, 0.0);
+        assert!((dry_clubs - RAN_DRY_NATS).abs() < 1e-6);
+        assert_eq!(
+            never_had_diamonds, 0.0,
+            "Hold rounds have no pass-made voids"
+        );
+
+        sampler.has_passes_this_round = true;
+        let pass_void = sampler.joint_hand_energy(0, played | (four_suits & !DIAMONDS_MASK));
+        assert!((pass_void - POST_PASS_MINOR_VOID_NATS).abs() < 1e-6);
     }
 }

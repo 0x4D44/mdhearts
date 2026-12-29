@@ -63,11 +63,17 @@ const DEFAULT_NN_PASS_WEIGHT: f32 = 0.35;
 /// (~2,000 planner units per expected penalty point, matching bare Q♠ = -26,000 / 13 pts).
 const NN_PTS_TO_PLANNER_SCALE: f32 = 2_000.0;
 
-/// Maximum `PassPlanner` score gap below `best_score` for injecting a `PassNet` top-3 candidate
-/// into Pass PIMC (`1.8x` wider than `DIVERSE_WINDOW = 5_000`, so genuine strategic passes
-/// outside `DIVERSE_WINDOW` are injected while extreme tactical guardrails — kingmaker busts
-/// at `-28_000` or hopeless 6w/7l moon passes at `-30_000` — are never bypassed).
-const NN_INJECT_MAX_GAP: i32 = 9_000;
+/// Number of top `PassNet` triples injected into the Pass PIMC pool.
+const NN_INJECT_COUNT: usize = 8;
+
+/// Extra triples injected per structural leak: fewer hearts than the planner's pick, and
+/// shedding a Q♠ the planner keeps.
+const NN_STRUCTURAL_COUNT: usize = 2;
+
+/// Maximum `PassPlanner` score gap below `best_score` for a `PassNet` injection. Wide enough for
+/// strategic disagreements (high-heart and kept-Q♠ scoring), while extreme tactical guardrails
+/// (kingmaker busts at `-28_000`, hopeless 6w/7l moon passes at `-30_000`) are never bypassed.
+const NN_INJECT_MAX_GAP: i32 = 20_000;
 
 /// Attenuation factor for `NormalHeuristic` score blending relative to `MDH_NN_PASS_WEIGHT`.
 /// `Normal` decides directly from the blended heuristic score (without Pass PIMC verification),
@@ -457,26 +463,16 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
             });
             let eligible_nn: Vec<(f32, [Card; 3], [Card; 3], i32)> = nn_scored
                 .iter()
-                .take(3)
+                .take(NN_INJECT_COUNT)
                 .copied()
                 .filter(|&(_, _, _, primary_score)| {
                     best_score.saturating_sub(primary_score) <= NN_INJECT_MAX_GAP
                 })
                 .collect();
             if let Some(&(best_nn_u, _, top_nn_ordered, _)) = eligible_nn.first() {
-                // If PassNet's top eligible pick disagrees with PassPlanner's top pick by a
-                // meaningful margin (>= 0.35 pts), let Pass PIMC arbitrate even when heuristic
-                // scores look like a runaway winner.
-                if top_nn_ordered != best_ordered {
-                    let planner_best_nn_u = nn_scored
-                        .iter()
-                        .find(|item| item.2 == best_ordered)
-                        .map(|item| item.0)
-                        .unwrap_or(best_nn_u);
-                    if best_nn_u - planner_best_nn_u >= 0.35 {
-                        allow_extras_to_force_pimc = true;
-                    }
-                }
+                // If PassNet's top eligible pick disagrees with PassPlanner's, let Pass PIMC
+                // arbitrate even when heuristic scores look like a runaway winner.
+                allow_extras_to_force_pimc |= top_nn_ordered != best_ordered;
                 for (nn_u, triple, ordered, primary_score) in eligible_nn {
                     let nn_delta_pts = (best_nn_u - nn_u).max(0.0);
                     let nn_delta_planner = (nn_delta_pts * NN_PTS_TO_PLANNER_SCALE).round() as i32;
@@ -487,6 +483,31 @@ fn evaluate_pass_plan(hand: &Hand, ctx: &BotContext<'_>) -> Option<PassPlanEval>
                         .min(best_score);
                     extra_candidates.push((calibrated, triple, ordered));
                 }
+            }
+
+            // Passing several hearts or keeping Q♠ is where the best pass most often never
+            // reached the pool, so always let PIMC compare PassNet's best alternatives.
+            let hearts = |t: &[Card; 3]| t.iter().filter(|c| c.suit == Suit::Hearts).count();
+            let sheds_qs = |t: &[Card; 3]| t.iter().any(|c| c.is_queen_of_spades());
+            let best_hearts = hearts(&best_picks);
+            let mut inject = |wanted: &dyn Fn(&[Card; 3]) -> bool| {
+                for &(_, triple, ordered, primary_score) in nn_scored
+                    .iter()
+                    .filter(|item| wanted(&item.1))
+                    .take(NN_STRUCTURAL_COUNT)
+                {
+                    if best_score.saturating_sub(primary_score) <= NN_INJECT_MAX_GAP {
+                        let calibrated = primary_score.max(best_score.saturating_sub(4_800));
+                        extra_candidates.push((calibrated, triple, ordered));
+                        allow_extras_to_force_pimc = true;
+                    }
+                }
+            };
+            if best_hearts >= 2 {
+                inject(&|t| hearts(t) < best_hearts);
+            }
+            if orig_has_qs && !sheds_qs(&best_picks) {
+                inject(&sheds_qs);
             }
         }
         select_pimc_pass_candidates(
@@ -2201,5 +2222,49 @@ mod tests {
                 > nn_pass_utility_pts(ev_low_moon, &moon_ctx),
             "AggressiveMoon must reward p_moon_self positively without -expected_pen_self penalty"
         );
+    }
+
+    fn round1_pool(seed: u64, seat: PlayerPosition) -> Vec<[Card; 3]> {
+        let mut ctrl = crate::controller::GameController::new_with_seed_and_direction(
+            Some(seed),
+            PlayerPosition::North,
+            PassingDirection::CYCLE[(seed % 4) as usize],
+        );
+        ctrl.set_bot_difficulty(BotDifficulty::SearchLookahead);
+        let ctx = ctrl.bot_context(seat);
+        PassPlanner::pimc_candidates(ctx.hand(), &ctx)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    #[test]
+    fn r11_kept_qs_clear_winner_no_longer_skips_pimc() {
+        // Regret-audit seed 23184: the planner's "clear winner" 10♦ J♦ K♦ kept Q♠ K♠ and skipped
+        // Pass PIMC, although shedding K♦ Q♠ K♠ was over 5 pts better.
+        let pool = round1_pool(23_184, PlayerPosition::North);
+        let better = [
+            Card::new(Rank::King, Suit::Diamonds),
+            Card::new(Rank::Queen, Suit::Spades),
+            Card::new(Rank::King, Suit::Spades),
+        ];
+        assert!(!pool[0].iter().any(|c| c.is_queen_of_spades()));
+        assert!(
+            pool.iter().any(|t| better.iter().all(|c| t.contains(c))),
+            "pool must offer K♦ Q♠ K♠, got {pool:?}"
+        );
+    }
+
+    #[test]
+    fn r11_heart_heavy_pick_competes_with_lower_heart_passes() {
+        // Regret-audit seed 23289: a pool of 5 held only heart-heavy passes.
+        let pool = round1_pool(23_289, PlayerPosition::North);
+        let hearts = |t: &[Card; 3]| t.iter().filter(|c| c.suit == Suit::Hearts).count();
+        assert!(hearts(&pool[0]) >= 2, "planner still prefers hearts here");
+        assert!(
+            pool.iter().filter(|t| hearts(t) < 2).count() >= 2,
+            "pool must offer lower-heart passes, got {pool:?}"
+        );
+        assert!(pool.len() <= 16);
     }
 }
